@@ -79,12 +79,6 @@ fn digests(body: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty())
 }
 
-fn contains_digest(digests: &[&str], hash: &str) -> bool {
-    digests
-        .iter()
-        .any(|digest| digest.eq_ignore_ascii_case(hash))
-}
-
 /// Whether a prior acceptance of `license` is already recorded under
 /// `sdk_root`.
 ///
@@ -97,15 +91,14 @@ pub fn is_recorded(sdk_root: &Path, license: &License) -> bool {
         return false;
     };
     let expected = license.hash();
-    let recorded = digests(&contents).any(|digest| digest.eq_ignore_ascii_case(&expected));
-    recorded
+    let mut recorded = digests(&contents);
+    recorded.any(|digest| digest.eq_ignore_ascii_case(&expected))
 }
 
 /// Record acceptance of `license` under `sdk_root`.
 ///
-/// Writes the hash of the current agreement text, appending to any existing
-/// record so that hashes of previously accepted wordings are preserved (the
-/// official tooling tolerates multiple lines).
+/// Merges the hash of the current agreement text into the existing record,
+/// preserving the hashes of previously accepted wordings and removing duplicates.
 pub fn record(sdk_root: &Path, license: &License) -> Result<PathBuf> {
     let path = record_path(sdk_root, &license.id);
     if let Some(parent) = path.parent() {
@@ -113,11 +106,7 @@ pub fn record(sdk_root: &Path, license: &License) -> Result<PathBuf> {
     }
     let hash = license.hash();
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<_> = digests(&existing).collect();
-    if !contains_digest(&lines, &hash) {
-        lines.push(&hash);
-    }
-    let body = format!("{}\n", lines.join("\n"));
+    let body = merge_digests(&existing, &hash);
     std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
     Ok(path)
 }
@@ -187,14 +176,18 @@ fn same_existing_path(source: &Path, target: &Path) -> Result<bool> {
 }
 
 fn merge_digests(existing: &str, incoming: &str) -> String {
-    let mut unique = Vec::new();
+    let mut unique: Vec<&str> = Vec::new();
     let mut body = String::new();
     for digest in digests(existing).chain(digests(incoming)) {
-        if !contains_digest(&unique, digest) {
-            unique.push(digest);
-            body.push_str(digest);
-            body.push('\n');
+        if unique
+            .iter()
+            .any(|prior| prior.eq_ignore_ascii_case(digest))
+        {
+            continue;
         }
+        unique.push(digest);
+        body.push_str(digest);
+        body.push('\n');
     }
     body
 }
@@ -468,16 +461,17 @@ mod tests {
     }
 
     #[test]
-    fn recording_appends_and_preserves_prior_hashes() {
+    fn recording_appends_and_deduplicates_prior_hashes() {
+        const PRIOR: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+
         let root = tempfile::tempdir().unwrap();
         let path = record_path(root.path(), "android-sdk-license");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "0000000000000000000000000000000000000000\n").unwrap();
+        std::fs::write(&path, format!("{PRIOR}\n{}\n", PRIOR.to_ascii_uppercase())).unwrap();
         let current = license("android-sdk-license", "current terms");
         record(root.path(), &current).unwrap();
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.contains("0000000000000000000000000000000000000000"));
-        assert!(body.contains(&current.hash()));
+        assert_eq!(body, format!("{PRIOR}\n{}\n", current.hash()));
         assert!(is_recorded(root.path(), &current));
     }
 
