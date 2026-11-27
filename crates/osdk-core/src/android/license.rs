@@ -168,13 +168,7 @@ pub fn export(sdk_root: &Path, destination: &Path) -> Result<ExportOutcome> {
         };
         let merged = merge_digests(existing.as_deref().unwrap_or_default(), &incoming);
         if existing.as_deref() != Some(merged.as_str()) {
-            // A private temporary directory keeps the staged file on the same
-            // filesystem without colliding with any other license record.
-            let staging =
-                tempfile::tempdir_in(&target).map_err(|error| Error::io(&target, error))?;
-            let temporary = staging.path().join(entry.file_name());
-            std::fs::write(&temporary, merged).map_err(|error| Error::io(&temporary, error))?;
-            crate::fs::atomic_replace(&temporary, &to).map_err(|error| Error::io(&to, error))?;
+            crate::fs::write_atomic(&to, merged.as_bytes()).map_err(|e| Error::io(&to, e))?;
         }
         records += 1;
     }
