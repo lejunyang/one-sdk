@@ -255,11 +255,11 @@ fn android_license_export_merges_records() {
     let source_body = format!("{SHARED}\n{NEW}\n");
     std::fs::write(managed.join(LICENSE), &source_body).unwrap();
     let shared_upper = SHARED.to_ascii_uppercase();
-    std::fs::write(
-        external.join(LICENSE),
-        format!("{PREVIOUS}\n{shared_upper}\n"),
-    )
-    .unwrap();
+    let target_record = external.join(LICENSE);
+    let target_body = format!("{PREVIOUS}\n{shared_upper}\n");
+    std::fs::write(&target_record, &target_body).unwrap();
+    let original_record = root.join("original-license-record");
+    std::fs::hard_link(&target_record, &original_record).unwrap();
     let preview_body = b"3333333333333333333333333333333333333333\r\n";
     std::fs::write(external.join(PREVIEW), preview_body).unwrap();
 
@@ -277,9 +277,11 @@ fn android_license_export_merges_records() {
         );
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stdout).contains("exported 1 license record(s)"));
+        assert_eq!(std::fs::read(&target_record).unwrap(), expected.as_bytes());
         assert_eq!(
-            std::fs::read(external.join(LICENSE)).unwrap(),
-            expected.as_bytes()
+            std::fs::read(&original_record).unwrap(),
+            target_body.as_bytes(),
+            "export rewrote the original license file"
         );
         assert_eq!(std::fs::read(external.join(PREVIEW)).unwrap(), preview_body);
         assert_eq!(
