@@ -71,6 +71,20 @@ pub fn record_path(sdk_root: &Path, license_id: &str) -> PathBuf {
     sdk_root.join(LICENSES_DIR).join(license_id)
 }
 
+fn digests(body: &str) -> impl Iterator<Item = &str> {
+    body.strip_prefix('\u{feff}')
+        .unwrap_or(body)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+fn contains_digest(digests: &[&str], hash: &str) -> bool {
+    digests
+        .iter()
+        .any(|digest| digest.eq_ignore_ascii_case(hash))
+}
+
 /// Whether a prior acceptance of `license` is already recorded under
 /// `sdk_root`.
 ///
@@ -83,9 +97,8 @@ pub fn is_recorded(sdk_root: &Path, license: &License) -> bool {
         return false;
     };
     let expected = license.hash();
-    contents
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case(&expected))
+    let recorded = digests(&contents).any(|digest| digest.eq_ignore_ascii_case(&expected));
+    recorded
 }
 
 /// Record acceptance of `license` under `sdk_root`.
@@ -99,22 +112,97 @@ pub fn record(sdk_root: &Path, license: &License) -> Result<PathBuf> {
         std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
     }
     let hash = license.hash();
-    let mut lines: Vec<String> = std::fs::read_to_string(&path)
-        .ok()
-        .map(|body| {
-            body.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    if !lines.iter().any(|line| line.eq_ignore_ascii_case(&hash)) {
-        lines.push(hash);
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<_> = digests(&existing).collect();
+    if !contains_digest(&lines, &hash) {
+        lines.push(&hash);
     }
     let body = format!("{}\n", lines.join("\n"));
     std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
     Ok(path)
+}
+
+/// Result of exporting recorded acceptances to another SDK root.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExportOutcome {
+    AlreadyManaged,
+    Exported { records: usize, aliased: usize },
+}
+
+/// Merge records into the destination's licenses directory, preserving its
+/// existing digests before appending any new ones from the managed SDK.
+pub fn export(sdk_root: &Path, destination: &Path) -> Result<ExportOutcome> {
+    let source = sdk_root.join(LICENSES_DIR);
+    let target = destination.join(LICENSES_DIR);
+    if same_existing_path(sdk_root, destination)? || same_existing_path(&source, &target)? {
+        return Ok(ExportOutcome::AlreadyManaged);
+    }
+
+    let entries = std::fs::read_dir(&source).map_err(|error| {
+        Error::other(format!(
+            "no recorded licenses at {}: {error}",
+            source.display()
+        ))
+    })?;
+    std::fs::create_dir_all(&target).map_err(|error| Error::io(&target, error))?;
+
+    let mut records = 0;
+    let mut aliased = 0;
+    for entry in entries {
+        let entry = entry.map_err(|error| Error::io(&source, error))?;
+        let from = entry.path();
+        if !from.is_file() {
+            continue;
+        }
+        let to = target.join(entry.file_name());
+        if same_existing_path(&from, &to)? {
+            aliased += 1;
+            continue;
+        }
+
+        let incoming = std::fs::read_to_string(&from).map_err(|error| Error::io(&from, error))?;
+        let existing = match std::fs::read_to_string(&to) {
+            Ok(body) => Some(body),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(Error::io(&to, error)),
+        };
+        let merged = merge_digests(existing.as_deref().unwrap_or_default(), &incoming);
+        if existing.as_deref() != Some(merged.as_str()) {
+            // A private temporary directory keeps the staged file on the same
+            // filesystem without colliding with any other license record.
+            let staging =
+                tempfile::tempdir_in(&target).map_err(|error| Error::io(&target, error))?;
+            let temporary = staging.path().join(entry.file_name());
+            std::fs::write(&temporary, merged).map_err(|error| Error::io(&temporary, error))?;
+            crate::fs::atomic_replace(&temporary, &to).map_err(|error| Error::io(&to, error))?;
+        }
+        records += 1;
+    }
+    Ok(ExportOutcome::Exported { records, aliased })
+}
+
+fn same_existing_path(source: &Path, target: &Path) -> Result<bool> {
+    if source == target {
+        return Ok(true);
+    }
+    match same_file::is_same_file(source, target) {
+        Ok(same) => Ok(same),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(Error::io(target, error)),
+    }
+}
+
+fn merge_digests(existing: &str, incoming: &str) -> String {
+    let mut unique = Vec::new();
+    let mut body = String::new();
+    for digest in digests(existing).chain(digests(incoming)) {
+        if !contains_digest(&unique, digest) {
+            unique.push(digest);
+            body.push_str(digest);
+            body.push('\n');
+        }
+    }
+    body
 }
 
 /// A license that a requested package needs but the caller has not authorised.
@@ -249,6 +337,47 @@ mod tests {
             packages,
             licenses: licenses.into_iter().map(|l| (l.id.clone(), l)).collect(),
         }
+    }
+
+    #[test]
+    fn merge_digests_preserves_target_order_and_deduplicates_both_inputs() {
+        let target = "\u{feff}\r\n  ABC  \r\nabc\r\n123";
+        let source = "\nAbC\n def \nDEF\n";
+        assert_eq!(merge_digests(target, source), "ABC\n123\ndef\n");
+    }
+
+    #[test]
+    fn export_skips_an_individually_linked_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let managed = temp.path().join("managed");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(managed.join(LICENSES_DIR)).unwrap();
+        std::fs::create_dir_all(external.join(LICENSES_DIR)).unwrap();
+        let from = record_path(&managed, "android-sdk-license");
+        let to = record_path(&external, "android-sdk-license");
+        let original = b"\n1111111111111111111111111111111111111111\r\n";
+        std::fs::write(&from, original).unwrap();
+        std::fs::hard_link(&from, &to).unwrap();
+        let preview = b"2222222222222222222222222222222222222222\n";
+        std::fs::write(
+            record_path(&managed, "android-sdk-preview-license"),
+            preview,
+        )
+        .unwrap();
+
+        assert_eq!(
+            export(&managed, &external).unwrap(),
+            ExportOutcome::Exported {
+                records: 1,
+                aliased: 1
+            }
+        );
+        assert!(same_file::is_same_file(&from, &to).unwrap());
+        assert_eq!(std::fs::read(&from).unwrap(), original);
+        assert_eq!(
+            std::fs::read(record_path(&external, "android-sdk-preview-license")).unwrap(),
+            preview
+        );
     }
 
     #[test]
