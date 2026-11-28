@@ -18,6 +18,10 @@ function Assert-True {
     }
 }
 
+function Format-PathHead([string]$Value) {
+    ($Value.Split([IO.Path]::PathSeparator) | Select-Object -First 5 | ForEach-Object { "[$_]" }) -join ' '
+}
+
 function Assert-ContractOutput {
     param(
         [string]$Shell,
@@ -200,13 +204,12 @@ exit /b 23
             # the selected runtime's bin directory follows it, ahead of the
             # inherited PATH. Assert both instead of the raw install directory.
             $shimsDir = Join-Path $data "shims"
-            Assert-True ($env:PATH.StartsWith($shimsDir, [StringComparison]::OrdinalIgnoreCase)) `
-                "PowerShell activation did not prepend the managed shims directory"
-            Assert-True ($env:PATH.Contains($runtime, [StringComparison]::OrdinalIgnoreCase)) `
-                "PowerShell activation did not expose the selected runtime on PATH"
-            Assert-True ($env:PATH.IndexOf($runtime, [StringComparison]::OrdinalIgnoreCase) -lt `
-                $env:PATH.IndexOf($originalPath, [StringComparison]::Ordinal)) `
-                "PowerShell activation did not place the runtime ahead of the inherited PATH"
+            $parts = $env:PATH -split [IO.Path]::PathSeparator, 3
+            Assert-True ($parts.Count -eq 3 -and
+                [string]::Equals($parts[0].TrimEnd('\'), $shimsDir, [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($parts[1].TrimEnd('\'), $runtime, [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($parts[2], $originalPath, [StringComparison]::Ordinal)) `
+                "Expected PATH to start with [$shimsDir] [$runtime] followed by inherited PATH $(Format-PathHead $originalPath). Actual PATH starts with $(Format-PathHead $env:PATH)"
             # The hook lives on `prompt`, not on PostCommandLookupAction: the
             # latter fired once per command lookup, so a single loop re-ran the
             # whole activation per iteration. Assert the prompt wrapper exists
