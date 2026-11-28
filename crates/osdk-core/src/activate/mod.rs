@@ -1109,7 +1109,8 @@ fn render_path_update(shell: Shell, paths: &[PathBuf], out: &mut String) {
                 "_osdk_old=\":${OSDK_ADDED_PATH-}:\"\n",
                 "_osdk_out=\n",
                 "_osdk_put=\n",
-                "for _osdk_p in \"${_osdk_parts[@]}\"; do\n",
+                // Bash 3.2 treats an empty array as unset under nounset.
+                "for _osdk_p in ${_osdk_parts[@]+\"${_osdk_parts[@]}\"}; do\n",
                 "  if [ -n \"$_osdk_p\" ] && [ -n \"${OSDK_ADDED_PATH-}\" ]; then\n",
                 "    case \"$_osdk_old\" in\n",
                 "      *\":$_osdk_p:\"*)\n",

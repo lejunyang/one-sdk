@@ -41,6 +41,8 @@ osdk activate fish | source
 osdk activate powershell | Invoke-Expression
 ```
 
+macOS 自带的 Bash 3.2 开启 `set -u` 时，即使 `PATH` 为空，也可以激活和停用环境。
+
 hook 在 prompt/目录变化时重新计算环境。PATH 顺序为：
 
 ```text

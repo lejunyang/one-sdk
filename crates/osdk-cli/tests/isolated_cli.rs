@@ -5869,7 +5869,8 @@ _osdk_hook
 "#,
     )
     .unwrap();
-    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
+    let bash = std::env::var_os("OSDK_TEST_BASH").unwrap_or_else(|| "/bin/bash".into());
+    let mut command = isolated_command(root, root, Path::new(&bash));
     command
         .args(["--noprofile", "--norc"])
         .arg(&script)
