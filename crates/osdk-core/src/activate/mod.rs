@@ -1476,20 +1476,24 @@ mod tests {
             let hook = render_hook_env(Shell::Fish, &delta);
             let deactivate = deactivation_script(Shell::Fish);
             let program = format!("function apply_hook\n{hook}\nend\napply_hook; or exit 31\napply_hook; or exit 32\nfunction undo_hook\n{deactivate}\nend\nundo_hook; or exit 33\nundo_hook; or exit 34\necho FISH_RUNTIME_OK\n");
-            let output = std::process::Command::new(&fish)
-                .args(["--no-config", "-c", &program])
-                .env_clear()
-                .env("HOME", temporary.path())
-                .env("PATH", "/usr/bin:/bin")
-                .output()
-                .expect("failed to start the requested fish shell");
+            let output = run_shell_script(
+                std::process::Command::new(&fish)
+                    .env_clear()
+                    .env("HOME", temporary.path())
+                    .env("PATH", "/usr/bin:/bin"),
+                Shell::Fish,
+                &program,
+            );
             assert!(
                 output.status.success(),
                 "fish failed: {:?}: {}",
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(String::from_utf8_lossy(&output.stdout).contains("FISH_RUNTIME_OK"));
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("FISH_RUNTIME_OK"),
+                "{output:?}"
+            );
         }
     }
 
@@ -1692,10 +1696,11 @@ mod tests {
                  if ('{label}' -eq 'activation then deactivation' -and (Test-Path Function:global:Invoke-OsdkHook)) {{ throw 'global hook was not removed' }}\n\
                  Write-Output 'STRICT_MODE_OK'\n"
             );
-            let output = std::process::Command::new(&pwsh)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &program])
-                .output()
-                .expect("failed to spawn pwsh");
+            let output = run_shell_script(
+                &mut std::process::Command::new(&pwsh),
+                Shell::Powershell,
+                &program,
+            );
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -1814,15 +1819,7 @@ mod tests {
                     legacy_q = shell_quote(shell, &spell(legacy)),
                 ),
             };
-            match shell {
-                Shell::Powershell => {
-                    command.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                }
-                Shell::Fish => command.args(["--no-config", "-c", &script]),
-                Shell::Zsh => command.args(["-f", "-c", &script]),
-                Shell::Bash => command.args(["--noprofile", "--norc", "-c", &script]),
-            };
-            let output = command.output().expect("spawn shell");
+            let output = run_shell_script(&mut command, shell, &script);
             let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
             let line = |key: &str| {
                 stdout
@@ -1938,20 +1935,12 @@ mod tests {
                     activation = activation_script(shell, &spell(&fake_sh)),
                 ),
             };
-            match shell {
-                Shell::Powershell => {
-                    command.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                }
-                Shell::Fish => command.args(["--no-config", "-c", &script]),
-                Shell::Zsh => command.args(["-f", "-c", &script]),
-                Shell::Bash => command.args(["--noprofile", "--norc", "-c", &script]),
-            };
             command
                 .env("OSDK_TASK", "1")
                 .env("OSDK_TASK_NAME", "dev")
                 .env("OSDK_TASK_ROOT", &project)
                 .env_remove("OSDK_HOOK_RAN");
-            let output = command.output().expect("spawn shell");
+            let output = run_shell_script(&mut command, shell, &script);
             let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
             let context = format!(
                 "{shell:?}\nstdout:\n{stdout}\nstderr:\n{}",
@@ -1979,6 +1968,44 @@ mod tests {
             ran.push(shell);
         }
         eprintln!("ran in {ran:?}");
+    }
+
+    fn run_shell_script(
+        command: &mut std::process::Command,
+        shell: Shell,
+        script: &str,
+    ) -> std::process::Output {
+        let directory = tempfile::tempdir().unwrap();
+        let (name, flags): (_, &[&str]) = match shell {
+            Shell::Bash => ("test.bash", &["--noprofile", "--norc"]),
+            Shell::Zsh => ("test.zsh", &["-f"]),
+            Shell::Fish => ("test.fish", &["--no-config"]),
+            Shell::Powershell => (
+                "test.ps1",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ],
+            ),
+        };
+        assert!(
+            !script.contains('\r'),
+            "{shell:?} script contains CR: {script:?}"
+        );
+        let path = directory.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        command.args(flags);
+        if shell == Shell::Powershell {
+            command.arg(path);
+        } else {
+            command.arg(posix_path(&path.to_string_lossy()));
+        }
+        command
+            .output()
+            .unwrap_or_else(|err| panic!("spawn {shell:?}: {err}"))
     }
 
     /// A shell for [`hook_replaces_only_its_own_path_entries_in_real_shells`]:
@@ -2164,24 +2191,13 @@ mod tests {
         script.push_str(&undo);
         script.push_str(&absent("GOPROXY"));
         script.push_str(&mark("UNSET"));
-        match shell {
-            Shell::Powershell => {
-                command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-            }
-            Shell::Fish => {
-                command.args(["--no-config", "-c", &script]);
-            }
-            _ => {
-                command.args(["--noprofile", "--norc", "-c", &script]);
-            }
-        }
         let path = std::env::var_os("PATH").unwrap_or_default();
         command
             .env_clear()
             .env("PATH", path)
             .env("HOME", temporary.path())
             .env("USERPROFILE", temporary.path());
-        let output = command.output().expect("spawn GOPROXY shell regression");
+        let output = run_shell_script(&mut command, shell, &script);
         let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
         assert!(
             output.status.success(),

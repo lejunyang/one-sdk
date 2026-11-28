@@ -5582,18 +5582,20 @@ fn env_exports_identify_managed_go_proxy_for_nested_lookup() {
         "#!/bin/sh\nprintf '%s' \"${OSDK_APPLIED_GOPROXY:-missing}\"\n",
     );
     complete_go_fixture(&runtime);
-    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-    command
-        .args([
-            "--noprofile",
-            "--norc",
-            "-c",
-            r#"set -eu
+    let script = root.join("go-proxy.bash");
+    std::fs::write(
+        &script,
+        r#"set -eu
 eval "$("$OSDK_TEST_BIN" env --format bash)"
 [ "$OSDK_APPLIED_GOPROXY" = "$GOPROXY" ]
 [ "$("$OSDK_TEST_BIN" exec -- go env GOPROXY)" = "$GOPROXY" ]
 "#,
-        ])
+    )
+    .unwrap();
+    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
+    command
+        .args(["--noprofile", "--norc"])
+        .arg(&script)
         .env("OSDK_TEST_BIN", osdk());
     let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
     assert!(output.status.success(), "{output:?}");
@@ -5668,24 +5670,18 @@ unset GOPROXY
 eval "$("$OSDK_TEST_BIN" deactivate bash)"
 [ -z "${GOPROXY+x}" ]
 "#;
+        let path = root.join("go-proxy.bash");
+        std::fs::write(&path, script).unwrap();
         let mut command = if entry == "exec" {
             let mut command = isolated_command(root, root, &osdk());
-            command.args([
-                "exec",
-                "--",
-                "/bin/bash",
-                "--noprofile",
-                "--norc",
-                "-c",
-                script,
-            ]);
+            command.args(["exec", "--", "/bin/bash"]);
             command
         } else {
-            let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-            command.args(["--noprofile", "--norc", "-c", script]);
-            command
+            isolated_command(root, root, Path::new("/bin/bash"))
         };
         command
+            .args(["--noprofile", "--norc"])
+            .arg(&path)
             .env("ENTRY", entry)
             .env("OSDK_TEST_BIN", osdk())
             .env("GOENV", "off")
@@ -5759,26 +5755,28 @@ apply deactivate fish
 not set -q GOPROXY; or exit 91
 echo FISH_GO_PROXY_OK
 "#;
+        let path = root.join("go-proxy.fish");
+        std::fs::write(&path, script).unwrap();
         let mut command = if entry == "exec" {
             let mut command = isolated_command(root, root, &osdk());
-            command
-                .args(["exec", "--"])
-                .arg(&fish)
-                .args(["--no-config", "-c", script]);
+            command.args(["exec", "--"]).arg(&fish);
             command
         } else {
-            let mut command = isolated_command(root, root, &fish);
-            command.args(["--no-config", "-c", script]);
-            command
+            isolated_command(root, root, &fish)
         };
         command
+            .arg("--no-config")
+            .arg(&path)
             .env("ENTRY", entry)
             .env("OSDK_TEST_BIN", osdk())
             .env("GOENV", "off")
             .env("OSDK_TRUSTED_CONFIG_PATHS", root);
         let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
         assert!(output.status.success(), "Fish {entry}: {output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("FISH_GO_PROXY_OK"));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("FISH_GO_PROXY_OK"),
+            "{output:?}"
+        );
         eprintln!("Fish CLI {entry} first/repeated hook and restoration executed on Linux/Unix");
     }
 }
@@ -5839,13 +5837,10 @@ esac
     );
     complete_go_fixture(&runtime);
 
-    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-    command
-        .args([
-            "--noprofile",
-            "--norc",
-            "-c",
-            r#"
+    let script = root.join("go-proxy.bash");
+    std::fs::write(
+        &script,
+        r#"
 set -eu
 eval "$("$OSDK_TEST_BIN" activate bash)"
 case "$GOPROXY" in https://*'|direct') ;; *) exit 10 ;; esac
@@ -5872,7 +5867,12 @@ export GOPROXY="$FIXTURE_CHAIN"
 _osdk_hook
 [[ "$GOPROXY" == "$FIXTURE_CHAIN" && -z "${OSDK_APPLIED_GOPROXY+x}" ]]
 "#,
-        ])
+    )
+    .unwrap();
+    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
+    command
+        .args(["--noprofile", "--norc"])
+        .arg(&script)
         .env("GOENV", root.join("go.env"))
         .env("OSDK_TEST_BIN", osdk())
         .env("FIXTURE_CHAIN", chain);
