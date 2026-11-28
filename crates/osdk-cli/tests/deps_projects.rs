@@ -240,11 +240,14 @@ fn cargo_standalone_frozen_selects_linked_rust_for_the_real_proxy() {
         .chain(std::env::split_paths(&path))
         .map(|dir| dir.join("rustup"))
         .find(|program| program.is_file())
-        .expect("the real Cargo proxy test requires rustup in CARGO_HOME/bin or on PATH");
-    let isolated_rustup = shared_bin.join("rustup");
-    std::fs::copy(rustup, &isolated_rustup).unwrap();
+        .expect("the real Cargo proxy test requires rustup in CARGO_HOME/bin or on PATH")
+        .canonicalize()
+        .unwrap();
+    // Homebrew's cargo and rustup launchers dispatch to different entry points.
+    // Renaming its rustup launcher to cargo still runs the rustup CLI.
+    symlink(&rustup, shared_bin.join("rustup")).unwrap();
     let proxy = shared_bin.join("cargo");
-    std::fs::hard_link(isolated_rustup, &proxy).unwrap();
+    symlink(rustup.with_file_name("cargo"), &proxy).unwrap();
 
     let linked = root.join("local-rust");
     std::fs::create_dir_all(linked.join("bin")).unwrap();
@@ -259,6 +262,9 @@ fn cargo_standalone_frozen_selects_linked_rust_for_the_real_proxy() {
         .unwrap();
     assert!(registration.status.success(), "{registration:?}");
 
+    // A distributor may supply a system-wide default even with a fresh RUSTUP_HOME.
+    // Bare Cargo must fail here; only osdk's explicit selection can override this file.
+    write(root, "rust-toolchain", "missing-control-toolchain\n");
     let unselected = fixture
         .command(&proxy)
         .env("RUSTUP_HOME", &rustup_home)
@@ -269,7 +275,10 @@ fn cargo_standalone_frozen_selects_linked_rust_for_the_real_proxy() {
         .output()
         .unwrap();
     assert!(!unselected.status.success(), "{unselected:?}");
-    assert!(String::from_utf8_lossy(&unselected.stderr).contains("no default is configured"));
+    assert!(
+        String::from_utf8_lossy(&unselected.stderr).contains("missing-control-toolchain"),
+        "{unselected:?}"
+    );
 
     let actual = fixture
         .osdk()
