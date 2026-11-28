@@ -17,7 +17,7 @@ $names = @('HOME', 'USERPROFILE', 'GOENV', 'GOPROXY', 'GOPRIVATE', 'GONOPROXY', 
 $names += @(Get-ChildItem Env: | Where-Object Name -Like 'OSDK_ORIG_*' | ForEach-Object Name)
 foreach ($name in ($names | Select-Object -Unique)) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 try {
     foreach ($kind in @('data', 'config', 'cache', 'store', 'install')) {
@@ -101,7 +101,13 @@ Write-Output "GO_PROXY_OK entry=$Entry os=$($PSVersionTable.OS) pwsh=$($PSVersio
 }
 finally {
     foreach ($name in $original.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+        # Passing a PowerShell null to the .NET string parameter can create an
+        # empty variable. Even an empty OSDK_ORIGINAL_PATH_SET enables migration.
+        if ($null -eq $original[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+        }
     }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

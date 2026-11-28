@@ -48,6 +48,8 @@ osdk activate fish | source
 osdk activate powershell | Invoke-Expression
 ```
 
+Bash activation and deactivation work with `set -u` and an empty `PATH`, including on macOS with Bash 3.2.
+
 The hook recomputes the environment at prompts/directory changes. `PATH` order is:
 
 ```text
