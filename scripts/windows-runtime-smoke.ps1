@@ -196,6 +196,7 @@ exit /b 23
 
         $originalPath = $env:PATH
         Invoke-Stage "PowerShell activation and deactivation" {
+            $originalPrompt = (Get-Item Function:prompt).Definition
             $activation = (& $osdk activate powershell | Out-String)
             Assert-True ($LASTEXITCODE -eq 0) "PowerShell activation rendering failed"
             Invoke-Expression $activation
@@ -215,20 +216,23 @@ exit /b 23
             # whole activation per iteration. Assert the prompt wrapper exists
             # and still returns a prompt string -- a wrapper that forgets to
             # call through would leave the user with a blank prompt.
-            Assert-True (Test-Path Function:prompt) `
+            Assert-True ((Get-Item Function:prompt).Definition -cne $originalPrompt) `
                 "PowerShell activation hook was not installed on the prompt"
             Assert-True (-not [string]::IsNullOrWhiteSpace((prompt))) `
                 "PowerShell activation prompt wrapper returned nothing"
             $deactivation = (& $osdk deactivate powershell | Out-String)
             Assert-True ($LASTEXITCODE -eq 0) "PowerShell deactivation rendering failed"
             Invoke-Expression $deactivation
-            Assert-True ($env:PATH -eq $originalPath) "PowerShell deactivation did not restore PATH"
+            Assert-True ([string]::Equals($env:PATH, $originalPath, [StringComparison]::Ordinal)) `
+                "PowerShell deactivation did not restore PATH. Expected $(Format-PathHead $originalPath). Actual $(Format-PathHead $env:PATH)"
             Assert-True ($null -eq $ExecutionContext.SessionState.InvokeCommand.PostCommandLookupAction) `
                 "PowerShell deactivation hook was not removed"
             Assert-True (-not (Test-Path Function:Invoke-OsdkHook)) `
                 "PowerShell deactivation function was not removed"
             # Deactivation must hand back a working prompt rather than delete
             # the function it wrapped.
+            Assert-True ((Get-Item Function:prompt).Definition -ceq $originalPrompt) `
+                "PowerShell deactivation did not restore the original prompt"
             Assert-True (-not [string]::IsNullOrWhiteSpace((prompt))) `
                 "PowerShell deactivation left the session without a usable prompt"
         }
