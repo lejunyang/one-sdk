@@ -1497,7 +1497,6 @@ fn assert_exec_cancelled_by(signal: libc::c_int) {
             &program,
             "#!/bin/sh\n\
              if [ \"$1\" = --version ]; then printf 'v20.0.0\\n'; exit; fi\n\
-             trap - INT TERM\n\
              exec > \"$1\"\n\
              printf '%s\\n' \"$$\"\n\
              exec /bin/cat\n",
@@ -1512,6 +1511,17 @@ fn assert_exec_cancelled_by(signal: libc::c_int) {
         };
         let replies = root.join("replies.log");
         std::fs::File::create(&replies).unwrap();
+        // A background test runner may itself ignore SIGINT. Set the
+        // foreground caller's disposition before osdk starts: exec preserves
+        // ignored signals, and a noninteractive shell cannot reset them.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut entry = ExecProcessGroup(
             command
                 .arg("--")
