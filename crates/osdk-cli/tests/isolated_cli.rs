@@ -1462,7 +1462,7 @@ impl Drop for ExecProcessGroup {
 }
 
 #[cfg(unix)]
-fn exec_cancels_heartbeat(signal: libc::c_int) {
+fn assert_exec_cancelled_by(signal: libc::c_int) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     for tool in [None, Some("node@20.0.0"), Some("node")] {
@@ -1471,7 +1471,7 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
         let mut command = isolated_command(root, root, &osdk());
         command.args(["--offline", "exec", "--no-deps"]);
         let program = match tool {
-            None => root.join("heartbeat"),
+            None => root.join("probe"),
             Some("node") => {
                 let bin = root.join("system/bin");
                 command.env("PATH", &bin);
@@ -1490,6 +1490,9 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
                 install.join("bin/node")
             }
         };
+        // Bash (including macOS /bin/sh) can discard a PID-only SIGINT while
+        // waiting for an external sleep that was not interrupted. Have the
+        // target become cat so its reply proves it is ready to receive signals.
         write_executable(
             &program,
             "#!/bin/sh\n\
@@ -1497,7 +1500,7 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
              trap - INT TERM\n\
              exec > \"$1\"\n\
              printf '%s\\n' \"$$\"\n\
-             while :; do printf '.\\n'; /bin/sleep 0.02; done\n",
+             exec /bin/cat\n",
         );
         if let Some(tool) = tool {
             command.args(["--tool", tool]);
@@ -1507,42 +1510,49 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
         } else {
             &program
         };
-        let heartbeat = root.join("heartbeat.log");
-        std::fs::File::create(&heartbeat).unwrap();
+        let replies = root.join("replies.log");
+        std::fs::File::create(&replies).unwrap();
         let mut entry = ExecProcessGroup(
             command
                 .arg("--")
                 .arg(executable)
-                .arg(&heartbeat)
-                .stdout(Stdio::null())
+                .arg(&replies)
+                .stdin(Stdio::piped())
                 .process_group(0)
                 .spawn()
                 .unwrap(),
         );
         let pid = entry.0.id();
+        let mut input = entry.0.stdin.take().unwrap();
+        input.write_all(b"ready\n").unwrap();
         let deadline = Instant::now() + ISOLATED_COMMAND_TIMEOUT;
         let command_pid = loop {
-            let contents = std::fs::read_to_string(&heartbeat).unwrap();
+            let contents = std::fs::read_to_string(&replies).unwrap();
             if let Some((pid, _)) = contents
                 .split_once('\n')
-                .filter(|(_, heartbeats)| heartbeats.contains('\n'))
+                .filter(|(_, reply)| *reply == "ready\n")
             {
                 break pid.parse::<u32>().unwrap();
             }
             assert_eq!(
                 entry.0.try_wait().unwrap(),
                 None,
-                "{tool:?} exited before its first heartbeat"
+                "{tool:?} PID {pid} exited before replying: {contents:?}"
             );
             assert!(
                 Instant::now() < deadline,
-                "{tool:?} did not write a heartbeat"
+                "{tool:?} PID {pid} did not reply: {contents:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         };
 
         // Signal just the entry PID, as a CI runner might do.
-        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+        assert_eq!(
+            unsafe { libc::kill(pid as libc::pid_t, signal) },
+            0,
+            "signal {signal} to PID {pid}: {}",
+            std::io::Error::last_os_error()
+        );
         let deadline = Instant::now() + ISOLATED_COMMAND_TIMEOUT;
         let status = loop {
             if let Some(status) = entry.0.try_wait().unwrap() {
@@ -1550,17 +1560,15 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
             }
             assert!(
                 Instant::now() < deadline,
-                "{tool:?} did not exit after signal {signal}"
+                "{tool:?}: entry PID {pid}, command PID {command_pid} did not exit after signal {signal}"
             );
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(status.signal(), Some(signal), "{tool:?}: {status}");
-        let size = std::fs::metadata(&heartbeat).unwrap().len();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            std::fs::metadata(&heartbeat).unwrap().len(),
-            size,
-            "{tool:?}: heartbeat continued after the entry PID exited"
+        let write = input.write_all(b"after exit\n");
+        assert!(
+            matches!(&write, Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe),
+            "{tool:?}: write to command after entry PID {pid} exited: {write:?}"
         );
         assert_eq!(
             command_pid, pid,
@@ -1572,13 +1580,13 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
 #[cfg(unix)]
 #[test]
 fn exec_cancels_on_sigterm() {
-    exec_cancels_heartbeat(libc::SIGTERM);
+    assert_exec_cancelled_by(libc::SIGTERM);
 }
 
 #[cfg(unix)]
 #[test]
 fn exec_cancels_on_sigint() {
-    exec_cancels_heartbeat(libc::SIGINT);
+    assert_exec_cancelled_by(libc::SIGINT);
 }
 
 #[cfg(unix)]
