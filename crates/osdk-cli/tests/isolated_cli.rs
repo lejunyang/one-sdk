@@ -663,6 +663,120 @@ fn accept_fixture_connection(listener: &TcpListener, context: &str) -> TcpStream
 }
 
 #[test]
+fn android_license_export_merges_records() {
+    const LICENSE: &str = "android-sdk-license";
+    const PREVIEW: &str = "android-sdk-preview-license";
+    const PREVIOUS: &str = "1111111111111111111111111111111111111111";
+    const SHARED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let managed = root.join("installs/android-sdk/licenses");
+    let external = root.join("external-sdk/licenses");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+    let source_body = format!("{SHARED}\n{NEW}\n");
+    std::fs::write(managed.join(LICENSE), &source_body).unwrap();
+    let shared_upper = SHARED.to_ascii_uppercase();
+    let target_record = external.join(LICENSE);
+    let target_body = format!("{PREVIOUS}\n{shared_upper}\n");
+    std::fs::write(&target_record, &target_body).unwrap();
+    let original_record = root.join("original-license-record");
+    std::fs::hard_link(&target_record, &original_record).unwrap();
+    let preview_body = b"3333333333333333333333333333333333333333\r\n";
+    std::fs::write(external.join(PREVIEW), preview_body).unwrap();
+
+    let expected = format!("{PREVIOUS}\n{shared_upper}\n{NEW}\n");
+    for _ in 0..2 {
+        let output = run_isolated(
+            root,
+            &[
+                "android",
+                "licenses",
+                "export",
+                "--sdk-root",
+                "external-sdk",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("exported 1 license record(s)"));
+        assert_eq!(std::fs::read(&target_record).unwrap(), expected.as_bytes());
+        assert_eq!(
+            std::fs::read(&original_record).unwrap(),
+            target_body.as_bytes(),
+            "export rewrote the original license file"
+        );
+        assert_eq!(std::fs::read(external.join(PREVIEW)).unwrap(), preview_body);
+        assert_eq!(
+            std::fs::read(managed.join(LICENSE)).unwrap(),
+            source_body.as_bytes()
+        );
+    }
+
+    let output = run_isolated(
+        root,
+        &["android", "licenses", "export", "--sdk-root", "empty-sdk"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read(root.join("empty-sdk/licenses").join(LICENSE)).unwrap(),
+        source_body.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(managed.join(LICENSE)).unwrap(),
+        source_body.as_bytes()
+    );
+}
+
+#[test]
+fn android_license_export_skips_managed_root_and_directory_aliases() {
+    const NO_EXPORT: &str = "destination is the managed Android SDK, so no export is needed";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let managed = root.join("installs/android-sdk");
+    let licenses = managed.join("licenses");
+    std::fs::create_dir_all(&licenses).unwrap();
+    let record = licenses.join("android-sdk-license");
+    let body = b"\n1111111111111111111111111111111111111111\r\n";
+    std::fs::write(&record, body).unwrap();
+    let original_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&record)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+
+    let alias = root.join("sdk-alias");
+    let external = root.join("external-sdk");
+    std::fs::create_dir(&external).unwrap();
+    osdk_core::store::dirlink::create(&managed, &alias).unwrap();
+    osdk_core::store::dirlink::create(&licenses, &external.join("licenses")).unwrap();
+    for destination in [
+        managed.to_str().unwrap(),
+        "installs/android-sdk",
+        "sdk-alias",
+        "external-sdk",
+    ] {
+        let output = run_isolated(
+            root,
+            &["android", "licenses", "export", "--sdk-root", destination],
+        );
+        assert!(output.status.success(), "{destination}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), NO_EXPORT);
+        assert_eq!(std::fs::read(&record).unwrap(), body);
+        assert_eq!(
+            std::fs::metadata(&record).unwrap().modified().unwrap(),
+            original_time
+        );
+    }
+    osdk_core::store::dirlink::remove(&external.join("licenses")).unwrap();
+    osdk_core::store::dirlink::remove(&alias).unwrap();
+}
+
+#[test]
 fn config_list_uses_only_isolated_directories() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated(temp.path(), &["config", "list"]);

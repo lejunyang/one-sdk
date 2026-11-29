@@ -654,6 +654,9 @@ osdk exec -t android-platform-tools@37.0.1 -- adb devices
 osdk android licenses export --sdk-root /path/to/sdk
 ```
 
+导出会保留目标 SDK 已有的许可摘要，只补充缺少的摘要。目标指向托管 SDK 时，
+osdk 会提示无需导出。
+
 osdk 不会替你接受协议：未传接受选项时，安装会在下载任何内容之前停止。
 可用包族为 `android-ndk`、`android-platform-tools`、`android-build-tools`、
 `android-cmdline-tools`、`android-cmake`、`android-platforms`、

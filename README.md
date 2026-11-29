@@ -737,6 +737,10 @@ osdk exec -t android-platform-tools@37.0.1 -- adb devices
 osdk android licenses export --sdk-root /path/to/sdk
 ```
 
+Exporting preserves the destination SDK's existing license digests and adds
+only missing ones. If the destination is the managed SDK, osdk reports that
+no export is needed.
+
 osdk never accepts a license on your behalf: without one of the accept options
 the install stops before downloading anything. Available families are
 `android-ndk`, `android-platform-tools`, `android-build-tools`,
