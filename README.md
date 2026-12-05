@@ -822,6 +822,12 @@ before the payload: the other order leaves a dangling link, which still answers
 *yes* to the existence checks the emulator and Gradle make. `sdk-root show`
 reports dangling links and `repair` removes them.
 
+Shared names such as `platform-tools` and `emulator` have one entry, pointing at
+the last installed version. Uninstalling an older version removes only an entry
+that points at that version; one still pointing at another installed version is
+kept, so `adb` under the SDK root keeps working. Only uninstalling the version
+the entry points at clears it.
+
 The Android packages contain no JDK, so `sdkmanager`, `avdmanager`, `d8` and
 the other jar-backed tools run against an osdk-managed `java` when the
 environment has no `JAVA_HOME` of your own (a stale value osdk's activation

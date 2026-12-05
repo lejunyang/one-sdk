@@ -609,6 +609,26 @@ impl AndroidBackend {
             );
             return false;
         }
+        // Ownership, not just "this is a link". `platform-tools` and `emulator`
+        // share one fixed directory name, so the entry left by a later install
+        // of a different version sits at exactly this path. Deleting it because
+        // *a* version is being uninstalled is how the still-installed newer
+        // adb disappeared from the SDK root: the payload was intact, the entry
+        // pointed at it, and the entry was removed anyway. Only the version the
+        // entry resolves to may remove it.
+        let target = ctx
+            .dirs
+            .install_path(&format!("{ID_PREFIX}{family}"), version);
+        if !Self::link_belongs_to(&link, &target) {
+            tracing::debug!(
+                family,
+                version,
+                path = %link.display(),
+                "not removing this SDK root entry: it points at a different package \
+                 than the one being uninstalled"
+            );
+            return false;
+        }
         // Removing a junction unlinks it without touching the target. The target
         // is usually already gone by this point, which is the whole point.
         if std::fs::remove_dir(&link)
@@ -634,6 +654,34 @@ impl AndroidBackend {
             parent = dir.parent().map(Path::to_path_buf);
         }
         true
+    }
+
+    /// Whether the SDK root entry at `link` exposes the payload at `target`.
+    ///
+    /// Uninstall has to tell an entry it owns from one another version owns.
+    /// Both paths normally exist here (the entry is removed before the payload),
+    /// so canonicalization is the primary answer. A dangling entry -- its
+    /// payload was removed out of band -- has nothing left to resolve, so
+    /// ownership comes from the entry's stored target instead. If even that
+    /// cannot be read, the entry is left in place: deleting an entry whose owner
+    /// is unknown is the failure this check exists to prevent, and a stale
+    /// dangling entry is recoverable with `sdk-root repair`.
+    fn link_belongs_to(link: &Path, target: &Path) -> bool {
+        if let (Ok(link_real), Ok(target_real)) =
+            (dunce::canonicalize(link), dunce::canonicalize(target))
+        {
+            return same_path(&link_real, &target_real);
+        }
+        match std::fs::read_link(link) {
+            Ok(stored) => same_path(&stored, target),
+            Err(error) => {
+                tracing::warn!(
+                    path = %link.display(),
+                    "could not read this SDK root entry's target, so it is left in place: {error}"
+                );
+                false
+            }
+        }
     }
 
     /// SDK root links whose target no longer exists.
@@ -1391,6 +1439,37 @@ fn same_directory(external: &str, managed: &std::path::Path) -> bool {
     }
 }
 
+/// Compare two paths as the same location on this platform.
+///
+/// Windows is case-insensitive and a path can carry the verbatim `\\?\` prefix
+/// from `canonicalize` or the `\??\` prefix a junction stores, so both are
+/// normalized before comparing. Unix compares the components as written: a
+/// backslash is an ordinary filename character there, so folding separators
+/// would make two different paths look equal.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if cfg!(windows) {
+        windows_path_key(left) == windows_path_key(right)
+    } else {
+        left == right
+    }
+}
+
+/// The identity Windows uses when deciding whether two spellings name one path.
+#[cfg(windows)]
+fn windows_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text
+        .strip_prefix("\\\\?\\")
+        .or_else(|| text.strip_prefix("\\??\\"))
+        .unwrap_or(&text);
+    text.trim_end_matches('\\').to_lowercase()
+}
+
+#[cfg(not(windows))]
+fn windows_path_key(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
 /// The environment variables that point a family's tools at their root.
 ///
 /// One definition rather than a list inlined in `exec_env`, because the names
@@ -1604,6 +1683,209 @@ mod tests {
             "a real directory osdk did not create must survive"
         );
         assert!(root.is_dir(), "the root itself must survive");
+    }
+
+    /// A `Ctx` whose every directory lives under `root`, so these tests never
+    /// read or write the user's real SDK state.
+    fn test_ctx(root: &Path) -> Ctx {
+        let dirs = crate::dirs::Dirs::resolve_from(|key| match key {
+            "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
+            "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),
+            "OSDK_CONFIG_DIR" => Some(root.join("config").display().to_string()),
+            "OSDK_STORE_DIR" => Some(root.join("store").display().to_string()),
+            "OSDK_INSTALL_DIR" => Some(root.join("installs").display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        Ctx {
+            dirs: dirs.clone(),
+            platform: crate::platform::Platform::current(),
+            config: crate::config::Config::default(),
+            client: reqwest::Client::new(),
+            cas: std::sync::Arc::new(crate::store::Cas::new(dirs.store.clone())),
+            show_progress: false,
+        }
+    }
+
+    /// Materialize a fake payload for `family@version` and return its directory.
+    fn install_payload(ctx: &Ctx, family: &str, version: &str, marker: &str) -> PathBuf {
+        let dir = ctx
+            .dirs
+            .install_path(&format!("{ID_PREFIX}{family}"), version);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("adb"), marker).unwrap();
+        dir
+    }
+
+    /// The bug this locks in, measured at 6dd257e0: uninstalling the older of
+    /// two installed platform-tools versions deleted the shared
+    /// `platform-tools` entry even though it pointed at the still-installed
+    /// newer version, so `sdk/platform-tools/adb version` began failing with
+    /// ENOENT while the newer payload was intact.
+    ///
+    /// Runs on every platform: the entry is a junction on Windows and a symlink
+    /// elsewhere, and both families share one fixed directory name.
+    #[test]
+    fn uninstalling_one_shared_version_keeps_the_entry_of_another() {
+        for family in ["platform-tools", "emulator"] {
+            let temp = tempfile::tempdir().unwrap();
+            let ctx = test_ctx(temp.path());
+            let old = install_payload(&ctx, family, "36.0.2", "old");
+            let new = install_payload(&ctx, family, "37.0.1", "new");
+            let root = AndroidBackend::sdk_root(&ctx);
+            std::fs::create_dir_all(&root).unwrap();
+            let link = root.join(AndroidBackend::sdk_root_relative_path(family, "37.0.1").unwrap());
+            symlink_dir(&new, &link).unwrap();
+
+            // The older version owns neither the entry nor the payload the
+            // entry points at, so uninstalling it must leave both alone.
+            assert!(
+                !AndroidBackend::unlink_from_sdk_root(&ctx, family, "36.0.2"),
+                "{family}: an entry pointing at another version is not ours"
+            );
+            assert!(is_link(&link), "{family}: the newer entry must survive");
+            assert_eq!(
+                std::fs::read(link.join("adb")).unwrap(),
+                b"new".to_vec(),
+                "{family}: the shared path must still reach the newer payload"
+            );
+            assert!(old.is_dir(), "{family}: unlink must not touch payloads");
+
+            // The version the entry actually points at does own it.
+            assert!(AndroidBackend::unlink_from_sdk_root(&ctx, family, "37.0.1"));
+            assert!(
+                link.symlink_metadata().is_err(),
+                "{family}: the owned entry is removed"
+            );
+            assert!(root.is_dir(), "{family}: the SDK root itself survives");
+            assert!(
+                new.is_dir(),
+                "{family}: the payload is removed by uninstall"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstalling_never_removes_an_entry_that_points_outside_the_install_root() {
+        // A user may have pointed the shared name at a stock SDK they manage by
+        // hand. That entry belongs to them, not to the version being removed.
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let _old = install_payload(&ctx, "platform-tools", "36.0.2", "old");
+        let external = temp.path().join("user-managed-platform-tools");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::write(external.join("adb"), b"external").unwrap();
+        let root = AndroidBackend::sdk_root(&ctx);
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("platform-tools");
+        symlink_dir(&external, &link).unwrap();
+
+        assert!(!AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "platform-tools",
+            "36.0.2"
+        ));
+        assert!(is_link(&link));
+        assert_eq!(
+            std::fs::read(link.join("adb")).unwrap(),
+            b"external".to_vec()
+        );
+    }
+
+    #[test]
+    fn uninstalling_never_removes_a_real_directory_at_the_shared_path() {
+        // `sdkmanager` may own a real directory at the same name; osdk must
+        // never delete data it did not create.
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let _old = install_payload(&ctx, "platform-tools", "36.0.2", "old");
+        let root = AndroidBackend::sdk_root(&ctx);
+        let shared = root.join("platform-tools");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("adb"), b"foreign").unwrap();
+
+        assert!(!AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "platform-tools",
+            "36.0.2"
+        ));
+        assert!(shared.join("adb").is_file());
+        assert!(!is_link(&shared));
+    }
+
+    #[test]
+    fn a_dangling_entry_is_removed_only_for_the_version_that_owns_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let root = AndroidBackend::sdk_root(&ctx);
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("platform-tools");
+
+        // A dangling entry whose stored target is the version being uninstalled:
+        // its payload was removed out-of-band, so there is nothing left to
+        // canonicalize and ownership has to come from the entry itself.
+        let old = install_payload(&ctx, "platform-tools", "36.0.2", "old");
+        symlink_dir(&old, &link).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        assert!(!link.exists(), "precondition: the entry is dangling");
+        assert!(AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "platform-tools",
+            "36.0.2"
+        ));
+        assert!(link.symlink_metadata().is_err());
+
+        // A dangling entry owned by another version is left for that version's
+        // own uninstall (or `sdk-root repair`), never deleted on its behalf.
+        let new = install_payload(&ctx, "platform-tools", "37.0.1", "new");
+        symlink_dir(&new, &link).unwrap();
+        std::fs::remove_dir_all(&new).unwrap();
+        assert!(!link.exists(), "precondition: the entry is dangling");
+        assert!(
+            !AndroidBackend::unlink_from_sdk_root(&ctx, "platform-tools", "36.0.2"),
+            "another version's dangling entry is not ours to delete"
+        );
+        assert!(is_link(&link));
+        assert!(AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "platform-tools",
+            "37.0.1"
+        ));
+        assert!(link.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn uninstalling_a_versioned_entry_prunes_only_the_scaffolding_it_emptied() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let root = AndroidBackend::sdk_root(&ctx);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Two build-tools versions occupy distinct links under one parent.
+        let keep = install_payload(&ctx, "build-tools", "36.0.0", "keep");
+        let gone = install_payload(&ctx, "build-tools", "37.0.0", "gone");
+        let parent = root.join("build-tools");
+        std::fs::create_dir_all(&parent).unwrap();
+        symlink_dir(&keep, &parent.join("36.0.0")).unwrap();
+        symlink_dir(&gone, &parent.join("37.0.0")).unwrap();
+
+        assert!(AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "build-tools",
+            "37.0.0"
+        ));
+        assert!(parent.join("36.0.0").join("adb").is_file());
+        assert!(parent.is_dir(), "a sibling version keeps the parent alive");
+        assert!(parent.join("37.0.0").symlink_metadata().is_err());
+
+        // Removing the last link prunes the now-empty parent, not the root.
+        assert!(AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "build-tools",
+            "36.0.0"
+        ));
+        assert!(!parent.exists());
+        assert!(root.is_dir());
     }
 
     #[test]
