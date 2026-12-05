@@ -519,7 +519,8 @@ up "nothing was checked" as "nothing changed".
 Python `requirements.txt` files often pull in others with `-r`/`-c`. osdk folds
 those local referenced files into the freshness decision, so editing only
 `requirements/base.txt` or `constraints.txt` reinstalls instead of reporting
-"up to date" because the entry file did not change. When a reference is a remote
+"up to date" because the entry file did not change. A `file:` URI is resolved to
+the local file it names and tracked the same way. When a reference is a remote
 URL, a `${VAR}` path, or standard input (`-`), osdk neither fetches it, expands
 it, nor consumes stdin: the decision is stale, `osdk deps --explain` explains why
 under `tracked inputs incomplete`, and `--force` still runs it.

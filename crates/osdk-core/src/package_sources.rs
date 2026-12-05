@@ -716,66 +716,67 @@ impl RequirementsTraversal<'_> {
         kind: RequirementsReferenceKind,
         deduplicate: bool,
     ) {
-        match classify_reference(value) {
-            ReferenceKind::Local => {
-                // Keep the path uv will actually open. Lexically rewriting `..`
-                // before I/O changes filesystem resolution when an earlier
-                // component is a symlink. uv normalizes only its visited key, not
-                // the path it reads or the parent used for nested references.
-                let resolved = base.join(value);
-                let identity = normalize_lexically(&resolved);
-                // uv applies its visited set to recursive includes, but not to the
-                // command-line entry file. This lets a nested symlink/`..` path
-                // with the same lexical key still resolve to a different file.
-                if deduplicate && !self.seen.for_kind(kind).insert(identity) {
-                    return;
-                }
-                if *self.tracked_files >= MAX_REFERENCE_CLOSURE_FILES {
-                    self.incomplete.get_or_insert_with(|| {
-                        format!(
-                        "requirements reference closure exceeds {MAX_REFERENCE_CLOSURE_FILES} files"
-                    )
-                    });
-                    return;
-                }
-                *self.tracked_files += 1;
-                self.paths.push(resolved.clone());
-                let text = match std::fs::read_to_string(&resolved) {
-                    Ok(text) => text,
-                    // Missing is not incomplete: the path stays in the fingerprint
-                    // with the zero-byte marker, so creating it later is stale.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                    // Unreadable is different. Hashing it would turn every deps
-                    // command into an I/O error, so drop the path and mark the
-                    // closure incomplete: stale, but still runnable.
-                    Err(_) => {
-                        self.paths.retain(|path| path != &resolved);
-                        self.incomplete.get_or_insert_with(|| {
-                            format!(
-                                "referenced requirements file could not be read: {}",
-                                resolved.display()
-                            )
-                        });
-                        return;
-                    }
-                };
-                let child_base = resolved.parent().unwrap_or(base);
-                // uv follows includes immediately. A breadth-first walk can mark a
-                // later sibling seen before an earlier branch reaches a symlinked
-                // path with the same lexical key, and then hash the wrong file.
-                for child in requirement_references_in(&text) {
-                    let child_kind = match kind {
-                        RequirementsReferenceKind::Constraint => {
-                            RequirementsReferenceKind::Constraint
-                        }
-                        RequirementsReferenceKind::Requirement => child.kind,
-                    };
-                    self.track_reference(child_base, &child.value, child_kind, true);
-                }
-            }
+        // Keep the path uv will actually open. Lexically rewriting `..`
+        // before I/O changes filesystem resolution when an earlier
+        // component is a symlink. uv normalizes only its visited key, not
+        // the path it reads or the parent used for nested references.
+        let resolved = match classify_reference(value) {
+            ReferenceKind::Local => base.join(value),
+            // A `file:` URI already names an absolute local path; joining it
+            // onto the containing file's directory would invent `file:/...`
+            // under the project, a path that never exists.
+            ReferenceKind::LocalUri(path) => path,
             ReferenceKind::Unresolvable(reason) => {
                 self.incomplete.get_or_insert(reason);
+                return;
             }
+        };
+        let identity = normalize_lexically(&resolved);
+        // uv applies its visited set to recursive includes, but not to the
+        // command-line entry file. This lets a nested symlink/`..` path
+        // with the same lexical key still resolve to a different file.
+        if deduplicate && !self.seen.for_kind(kind).insert(identity) {
+            return;
+        }
+        if *self.tracked_files >= MAX_REFERENCE_CLOSURE_FILES {
+            self.incomplete.get_or_insert_with(|| {
+                format!(
+                    "requirements reference closure exceeds {MAX_REFERENCE_CLOSURE_FILES} files"
+                )
+            });
+            return;
+        }
+        *self.tracked_files += 1;
+        self.paths.push(resolved.clone());
+        let text = match std::fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            // Missing is not incomplete: the path stays in the fingerprint
+            // with the zero-byte marker, so creating it later is stale.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            // Unreadable is different. Hashing it would turn every deps
+            // command into an I/O error, so drop the path and mark the
+            // closure incomplete: stale, but still runnable.
+            Err(_) => {
+                self.paths.retain(|path| path != &resolved);
+                self.incomplete.get_or_insert_with(|| {
+                    format!(
+                        "referenced requirements file could not be read: {}",
+                        resolved.display()
+                    )
+                });
+                return;
+            }
+        };
+        let child_base = resolved.parent().unwrap_or(base);
+        // uv follows includes immediately. A breadth-first walk can mark a
+        // later sibling seen before an earlier branch reaches a symlinked
+        // path with the same lexical key, and then hash the wrong file.
+        for child in requirement_references_in(&text) {
+            let child_kind = match kind {
+                RequirementsReferenceKind::Constraint => RequirementsReferenceKind::Constraint,
+                RequirementsReferenceKind::Requirement => child.kind,
+            };
+            self.track_reference(child_base, &child.value, child_kind, true);
         }
     }
 }
@@ -802,8 +803,10 @@ impl RequirementsVisited {
 }
 
 enum ReferenceKind {
-    /// A local path that can be read and followed.
+    /// A path spelled directly, resolved relative to the file that names it.
     Local,
+    /// A `file:` URI already resolved to an absolute local path.
+    LocalUri(PathBuf),
     /// A reference that cannot be resolved without network, interpolation, or
     /// consuming the installer's standard input.
     Unresolvable(String),
@@ -816,6 +819,13 @@ fn classify_reference(value: &str) -> ReferenceKind {
              tracked before execution"
                 .into(),
         );
+    }
+    if let Some(rest) = value
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file:"))
+        .map(|_| &value[5..])
+    {
+        return classify_file_uri(rest);
     }
     if value.contains("://") {
         return ReferenceKind::Unresolvable(
@@ -831,6 +841,107 @@ fn classify_reference(value: &str) -> ReferenceKind {
         );
     }
     ReferenceKind::Local
+}
+
+/// Map a `file:` URI to the local path uv will read.
+///
+/// uv parses these as URLs, not paths: a `file://host/...` with a host other
+/// than empty/`localhost` is rejected outright, `%XX` escapes are decoded, and
+/// a relative `file:base.txt` is anchored at the URL root (`/base.txt`), not at
+/// the containing requirements file. Joining the raw URI onto the containing
+/// directory instead produced a `file:/...` path that never exists, so the real
+/// file's contents never entered the fingerprint.
+///
+/// Only the absolute, local-host form is followed here. A relative or
+/// non-local URI is reported as incomplete rather than guessed at, which keeps
+/// freshness conservative (stale) without pretending to know the platform root.
+fn classify_file_uri(rest: &str) -> ReferenceKind {
+    let path = if let Some(after) = rest.strip_prefix("//") {
+        let (authority, path) = after
+            .find('/')
+            .map_or((after, ""), |index| (&after[..index], &after[index..]));
+        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+            return ReferenceKind::Unresolvable(format!(
+                "a referenced requirements file URL names non-local host `{authority}`; \
+                 its contents cannot be tracked"
+            ));
+        }
+        if path.is_empty() {
+            "/"
+        } else {
+            path
+        }
+    } else {
+        rest
+    };
+    if path.is_empty() {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file URL names no file; its contents cannot be tracked"
+                .into(),
+        );
+    }
+    if !path.starts_with('/') {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file URL is relative; uv anchors it at the URL root, \
+             which cannot be mapped to a local path"
+                .into(),
+        );
+    }
+    let decoded = match percent_decode(path).and_then(|bytes| String::from_utf8(bytes).ok()) {
+        Some(decoded) => decoded,
+        None => {
+            return ReferenceKind::Unresolvable(
+                "a referenced requirements file URL is not valid UTF-8 after percent-decoding; \
+                 its contents cannot be tracked"
+                    .into(),
+            )
+        }
+    };
+    ReferenceKind::LocalUri(file_uri_local_path(decoded))
+}
+
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = *bytes.get(index + 1)?;
+            let low = *bytes.get(index + 2)?;
+            decoded.push(hex_value(high)? << 4 | hex_value(low)?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(decoded)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// A URL path is always `/`-separated and, on Windows, keeps a leading slash
+/// before the drive letter (`/C:/dir`). `url::Url::to_file_path` strips that
+/// slash; do the same so the hashed path matches what uv opens.
+fn file_uri_local_path(path: String) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped = path.strip_prefix('/').filter(|rest| {
+            let mut chars = rest.chars();
+            matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
+        });
+        if let Some(rest) = stripped {
+            return PathBuf::from(rest);
+        }
+    }
+    PathBuf::from(path)
 }
 
 /// Lexical `.`/`..` normalization, without touching the filesystem. A path is
@@ -2261,6 +2372,86 @@ mod invocation_tests {
         let inputs = invocation_files(p, "uv", &requirements_args());
         assert!(inputs.incomplete.is_none(), "{inputs:?}");
         assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// `file:` URIs name a local file through URL syntax. Joining the raw URI
+    /// onto the containing directory produced a `file:/...` path that never
+    /// existed, so the real file's contents never entered the fingerprint.
+    #[test]
+    fn absolute_file_uri_references_are_tracked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let base = p.join("base.txt");
+        std::fs::write(&base, "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(
+            p.join("requirements.txt"),
+            format!("-r {}\n", file_uri(&base)),
+        )
+        .unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&base), "{inputs:?}");
+        assert!(
+            !inputs.files.iter().any(|path| path.to_string_lossy().contains("file:")),
+            "the URI itself is not a path: {inputs:?}"
+        );
+    }
+
+    /// `%XX` escapes are URL syntax, not literal characters. The decoded path
+    /// is what uv opens, so that is what the fingerprint has to include.
+    #[test]
+    fn percent_encoded_file_uri_references_are_tracked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let directory = p.join("a b");
+        std::fs::create_dir_all(&directory).unwrap();
+        let base = directory.join("base.txt");
+        std::fs::write(&base, "osdk-deps-probe==1.0\n").unwrap();
+        let uri = file_uri(&base).replace(' ', "%20");
+        std::fs::write(p.join("requirements.txt"), format!("-r {uri}\n")).unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&base), "{inputs:?}");
+    }
+
+    /// A file URL with a remote host is rejected by uv itself. Freshness cannot
+    /// read it either, so it must be incomplete rather than hashed as a path.
+    #[test]
+    fn non_local_file_uri_is_incomplete() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(
+            p.join("requirements.txt"),
+            "-r file://example.com/req.txt\n",
+        )
+        .unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let reason = inputs.incomplete.expect("a non-local host is incomplete");
+        assert!(reason.contains("non-local host"), "{reason}");
+    }
+
+    /// uv anchors a relative `file:` URI at the URL root, not at the containing
+    /// file. That base is platform-specific, so it is reported rather than
+    /// guessed at.
+    #[test]
+    fn relative_file_uri_is_incomplete() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r file:base.txt\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let reason = inputs.incomplete.expect("a relative file URL is incomplete");
+        assert!(reason.contains("relative"), "{reason}");
+    }
+
+    fn file_uri(path: &Path) -> String {
+        let text = path.to_string_lossy().replace('\\', "/");
+        if text.starts_with('/') {
+            // `file:/abs`, the form uv accepts and the one a user writes for a
+            // Unix path. A Windows drive path needs the empty-authority form.
+            format!("file:{text}")
+        } else {
+            format!("file:///{text}")
+        }
     }
 
     /// `-r -` is dynamic input. Freshness must not consume stdin while deciding,

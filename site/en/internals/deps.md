@@ -739,7 +739,11 @@ cannot be resolved during the check: stdin is not consumed, and the others are
 neither fetched nor interpolated -- the closure is marked incomplete, the
 provider is stale, and `--explain` prints the reason under
 `tracked inputs incomplete`. Running the installer once more is cheaper than
-claiming "up to date" from an incomplete input list. A missing referenced file
+claiming "up to date" from an incomplete input list. A `file:` URI is parsed as
+a URL, not joined onto the project as a path: an absolute path with an empty or
+`localhost` host (`file:/...`, `file:///...`, including `%XX` escapes) is
+resolved to the local file and hashed; a relative path or a non-local host is
+marked incomplete instead of guessed at. A missing referenced file
 stays in the hash (the zero-byte marker); an unreadable one is dropped from the
 hash and marked incomplete instead of turning every deps command into an I/O
 error. The closure de-duplicates paths to converge on cycles and is capped at 64
