@@ -4,8 +4,8 @@ use crate::backend::Ctx;
 use crate::config::{RegistriesConfig, SourcePrecedence};
 use crate::error::{Error, Result};
 use crate::package_registry::{self, RegistryPlan};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// The name the adapters key on: a program's file name without a Windows
 /// launcher suffix, whichever separator the command was written with.
@@ -288,7 +288,13 @@ fn requirements_arguments(args: &[String]) -> Vec<&str> {
             let value = if arg == flag {
                 args.get(i + 1).map(String::as_str)
             } else if flag.len() == 2 {
-                arg.strip_prefix(flag).filter(|v| !v.is_empty())
+                // uv 0.13.1 accepts all three command-line forms: `-r base.txt`,
+                // `-r=base.txt`, and `-rbase.txt`. Strip the optional `=` so the
+                // value is the path. Requirements-file syntax is narrower; see
+                // `requirement_references_in` below.
+                arg.strip_prefix(flag)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.strip_prefix('=').unwrap_or(v))
             } else {
                 arg.strip_prefix(&format!("{flag}="))
             };
@@ -591,9 +597,39 @@ pub fn native_files(
     paths
 }
 
+/// Explicit invocation inputs for freshness: the files named on the command
+/// line plus the local files those requirements/constraint files reference.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InvocationInputs {
+    pub files: Vec<PathBuf>,
+    /// `Some(reason)` when the reference closure could not be followed to the
+    /// end. Freshness then cannot be established, so callers must treat the
+    /// provider as stale rather than hashing an incomplete set.
+    pub incomplete: Option<String>,
+}
+
+/// Cap on cumulative requirements-file tracking, including the command-line
+/// entry files. uv gives every command-line entry its own visited sets and
+/// keeps requirements and constraints in separate sets, so a file reachable
+/// from two entries or from both categories is read and counted again. This
+/// bounds total tracking work, not the number of distinct files; exceeding it
+/// makes the result incomplete rather than silently truncating it.
+const MAX_REFERENCE_CLOSURE_FILES: usize = 64;
+
 /// Explicit invocation files supplement the broad fingerprint inventory. This
 /// does not assign precedence or parse their contents for execution.
-pub fn invocation_files(cwd: &Path, program: &str, args: &[String]) -> Vec<std::path::PathBuf> {
+///
+/// uv reads more than the files named on its command line: a requirements or
+/// constraint file can pull in others with `-r`/`-c`, resolved relative to the
+/// file that names them. Those are hashed too. Without this, editing only a
+/// nested file left the run looking fresh and skipped the install, so the old
+/// environment stayed in place behind a success exit code.
+///
+/// References that cannot be followed locally (standard input, remote URLs,
+/// `${VAR}` paths, `file:` URIs) are reported as incomplete instead of guessed
+/// at. Missing files stay in the set: the fingerprint's zero-byte marker makes
+/// their later appearance stale.
+pub fn invocation_files(cwd: &Path, program: &str, args: &[String]) -> InvocationInputs {
     let program = adapter_program(program);
     let mut paths = Vec::new();
     let args = &args[..args
@@ -639,15 +675,311 @@ pub fn invocation_files(cwd: &Path, program: &str, args: &[String]) -> Vec<std::
             }
         }
     }
+    let mut incomplete = None;
     if program == "uv" {
-        paths.extend(
-            requirements_arguments(args)
-                .into_iter()
-                .filter(|v| *v != "-")
-                .map(|v| effective_cwd.join(v)),
+        let mut tracked_files = 0;
+        for value in requirements_arguments(args) {
+            // uv creates a fresh parser (and fresh visited sets) for every
+            // command-line requirements/constraints input. Every parser starts
+            // in requirements mode; only a `-c` inside the file switches the
+            // recursive traversal to the constraint visited set.
+            let mut traversal = RequirementsTraversal {
+                seen: RequirementsVisited::default(),
+                paths: &mut paths,
+                incomplete: &mut incomplete,
+                tracked_files: &mut tracked_files,
+            };
+            traversal.track_reference(
+                &effective_cwd,
+                value,
+                RequirementsReferenceKind::Requirement,
+                false,
+            );
+        }
+    }
+    InvocationInputs {
+        files: paths,
+        incomplete,
+    }
+}
+
+struct RequirementsTraversal<'a> {
+    seen: RequirementsVisited,
+    paths: &'a mut Vec<PathBuf>,
+    incomplete: &'a mut Option<String>,
+    tracked_files: &'a mut usize,
+}
+
+impl RequirementsTraversal<'_> {
+    /// Add one `-r`/`-c` value to the closure, or record why it cannot be followed.
+    fn track_reference(
+        &mut self,
+        base: &Path,
+        value: &str,
+        kind: RequirementsReferenceKind,
+        deduplicate: bool,
+    ) {
+        // Keep the path uv will actually open. Lexically rewriting `..`
+        // before I/O changes filesystem resolution when an earlier
+        // component is a symlink. uv normalizes only its visited key, not
+        // the path it reads or the parent used for nested references.
+        let resolved = match classify_reference(value) {
+            ReferenceKind::Local => base.join(value),
+            ReferenceKind::Unresolvable(reason) => {
+                self.incomplete.get_or_insert(reason);
+                return;
+            }
+        };
+        let identity = normalize_lexically(&resolved);
+        // uv applies its visited set to recursive includes, but not to the
+        // command-line entry file. This lets a nested symlink/`..` path
+        // with the same lexical key still resolve to a different file.
+        if deduplicate && !self.seen.for_kind(kind).insert(identity) {
+            return;
+        }
+        if *self.tracked_files >= MAX_REFERENCE_CLOSURE_FILES {
+            self.incomplete.get_or_insert_with(|| {
+                format!(
+                    "requirements reference closure exceeds {MAX_REFERENCE_CLOSURE_FILES} tracked \
+                     file visits (command-line entries and repeated files count each time)"
+                )
+            });
+            return;
+        }
+        *self.tracked_files += 1;
+        self.paths.push(resolved.clone());
+        let text = match std::fs::read_to_string(&resolved) {
+            Ok(text) => text,
+            // Missing is not incomplete: the path stays in the fingerprint
+            // with the zero-byte marker, so creating it later is stale.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            // Unreadable is different. Hashing it would turn every deps
+            // command into an I/O error, so drop the path and mark the
+            // closure incomplete: stale, but still runnable.
+            Err(_) => {
+                self.paths.retain(|path| path != &resolved);
+                self.incomplete.get_or_insert_with(|| {
+                    format!(
+                        "referenced requirements file could not be read: {}",
+                        resolved.display()
+                    )
+                });
+                return;
+            }
+        };
+        let child_base = resolved.parent().unwrap_or(base);
+        // uv follows includes immediately. A breadth-first walk can mark a
+        // later sibling seen before an earlier branch reaches a symlinked
+        // path with the same lexical key, and then hash the wrong file.
+        for child in requirement_references_in(&text) {
+            let child_kind = match kind {
+                RequirementsReferenceKind::Constraint => RequirementsReferenceKind::Constraint,
+                RequirementsReferenceKind::Requirement => child.kind,
+            };
+            self.track_reference(child_base, &child.value, child_kind, true);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequirementsReferenceKind {
+    Requirement,
+    Constraint,
+}
+
+#[derive(Default)]
+struct RequirementsVisited {
+    requirements: HashSet<PathBuf>,
+    constraints: HashSet<PathBuf>,
+}
+
+impl RequirementsVisited {
+    fn for_kind(&mut self, kind: RequirementsReferenceKind) -> &mut HashSet<PathBuf> {
+        match kind {
+            RequirementsReferenceKind::Requirement => &mut self.requirements,
+            RequirementsReferenceKind::Constraint => &mut self.constraints,
+        }
+    }
+}
+
+enum ReferenceKind {
+    /// A path spelled directly, resolved relative to the file that names it.
+    Local,
+    /// A reference that cannot be resolved without network, interpolation, URL
+    /// parsing, or consuming the installer's standard input.
+    Unresolvable(String),
+}
+
+fn classify_reference(value: &str) -> ReferenceKind {
+    if value == "-" {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file comes from standard input; its contents cannot be \
+             tracked before execution"
+                .into(),
         );
     }
-    paths
+    // A `file:` URI names a local file through URL syntax. uv parses it as a
+    // URL (host, percent escapes, URL-root-relative paths), so joining the raw
+    // value onto the containing directory invents a `file:/...` path that never
+    // exists and keeps the real contents out of the fingerprint. Rather than
+    // reimplement that URL grammar here, treat every `file:` reference as an
+    // input we cannot follow: the closure is incomplete, the provider is stale,
+    // and the installer runs. This is conservative and never reports fresh from
+    // an input we did not actually hash.
+    if value
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file is a file: URI; its contents cannot be tracked \
+             without URL resolution"
+                .into(),
+        );
+    }
+    if value.contains("://") {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file is remote; its contents cannot be tracked offline"
+                .into(),
+        );
+    }
+    if value.contains('$') {
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file path uses environment interpolation; \
+             it cannot be resolved without guessing"
+                .into(),
+        );
+    }
+    ReferenceKind::Local
+}
+
+/// Lexical `.`/`..` normalization, without touching the filesystem. A path is
+/// not required to exist to be tracked: a missing file still contributes its
+/// zero-byte marker to the fingerprint.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// `-r`/`-c` references inside a requirements file.
+///
+/// Only these two option names are followed. Other native options (`-e`,
+/// `--index-url`, `--find-links`, `--hash`, …) do not name another requirements
+/// file, so they are left alone. Values are resolved relative to the file that
+/// names them, which is what uv does (measured with 0.13.1).
+struct RequirementsReference {
+    kind: RequirementsReferenceKind,
+    value: String,
+}
+
+fn requirement_references_in(text: &str) -> Vec<RequirementsReference> {
+    // uv accepts a UTF-8 BOM at the start of a requirements file and treats
+    // bare CR as a line ending. Normalize only the text framing here; paths
+    // keep their original spelling for filesystem resolution below.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<_> = normalized.lines().collect();
+    let mut values = Vec::new();
+    let mut line_index = 0;
+    while line_index < lines.len() {
+        let line = lines[line_index].trim_start();
+        let Some((mut raw, kind, may_continue)) = [
+            ("--requirement", RequirementsReferenceKind::Requirement),
+            ("--constraint", RequirementsReferenceKind::Constraint),
+            ("-r", RequirementsReferenceKind::Requirement),
+            ("-c", RequirementsReferenceKind::Constraint),
+        ]
+        .iter()
+        .find_map(|(option, kind)| {
+            let rest = line.strip_prefix(option)?;
+            if let Some(value) = rest.strip_prefix('=') {
+                return Some((value, *kind, false));
+            }
+            if rest.is_empty() {
+                return Some((rest, *kind, true));
+            }
+            rest.chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+                .then(|| {
+                    let value = rest.trim_start();
+                    (value, *kind, value.is_empty())
+                })
+        }) else {
+            line_index += 1;
+            continue;
+        };
+        // uv treats the entire rest of an option line as its value instead of
+        // splitting on whitespace. It strips comments first, then applies its
+        // POSIX-like unquoting; malformed quoting falls back to the raw value.
+        // Its value parser also accepts newlines as separating whitespace, so
+        // a bare `-r`/`-c` takes the next non-empty physical line as its value.
+        raw = raw
+            .split_once('#')
+            .map_or(raw, |(value, _)| value)
+            .trim_end();
+        while raw.is_empty() && may_continue && line_index + 1 < lines.len() {
+            line_index += 1;
+            raw = lines[line_index].trim_start();
+            if raw.is_empty() {
+                continue;
+            }
+            raw = raw
+                .split_once('#')
+                .map_or(raw, |(value, _)| value)
+                .trim_end();
+            break;
+        }
+        values.push(RequirementsReference {
+            kind,
+            value: unquote_requirement_value(raw).unwrap_or_else(|| raw.to_string()),
+        });
+        line_index += 1;
+    }
+    values
+}
+
+/// Apply the subset of POSIX shell unquoting used by uv's requirements parser.
+/// An unclosed quote returns `None`, which makes the caller preserve uv's raw
+/// fallback. A trailing unquoted backslash is discarded.
+fn unquote_requirement_value(raw: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut quote: Option<char> = None;
+    let mut characters = raw.chars();
+    while let Some(character) = characters.next() {
+        match (quote, character) {
+            (None, '\'' | '"') => quote = Some(character),
+            (Some(active), current) if current == active => quote = None,
+            (Some('\''), current) => value.push(current),
+            (None, '\\') => {
+                if let Some(escaped) = characters.next() {
+                    value.push(escaped);
+                }
+            }
+            (Some('"'), '\\') => match characters.next() {
+                Some(escaped @ ('"' | '\\' | '$' | '`')) => value.push(escaped),
+                Some('\n') => {}
+                Some(escaped) => {
+                    value.push('\\');
+                    value.push(escaped);
+                }
+                None => value.push('\\'),
+            },
+            (_, current) => value.push(current),
+        }
+    }
+    quote.is_none().then_some(value)
 }
 
 pub fn validate_override(provider: &str, registries: &mut RegistriesConfig) -> Result<()> {
@@ -1099,14 +1431,14 @@ mod tests {
         let args: Vec<String> = ["pip", "install", "-r", "requirements.txt"]
             .map(String::from)
             .to_vec();
-        let uv = invocation_files(temp.path(), "uv", &args);
+        let uv = invocation_files(temp.path(), "uv", &args).files;
         assert!(
             uv.iter().any(|path| path.ends_with("requirements.txt")),
             "{uv:?}"
         );
         for program in ["uv.exe", "/opt/tools/uv", r"C:\tools\uv.exe"] {
             assert_eq!(
-                invocation_files(temp.path(), program, &args),
+                invocation_files(temp.path(), program, &args).files,
                 uv,
                 "{program}"
             );
@@ -1405,7 +1737,7 @@ mod invocation_tests {
             "alternate.toml",
         ]
         .map(String::from);
-        let paths = invocation_files(p, "uv", &args);
+        let paths = invocation_files(p, "uv", &args).files;
         assert!(paths.contains(&p.join("other/req.txt")));
         assert!(paths.contains(&p.join("other/alternate.toml")));
     }
@@ -1443,11 +1775,634 @@ mod invocation_tests {
             "sync",
         ]
         .map(String::from);
-        let paths = invocation_files(p, "uv", &args);
+        let paths = invocation_files(p, "uv", &args).files;
         assert!(paths.contains(&p.join("alternate.toml")));
         assert!(paths.contains(&p.join("other/uv.toml")));
         let before = fingerprint(p, "uv", "invocation", &paths).unwrap();
         std::fs::write(p.join("alternate.toml"), "secret").unwrap();
         assert_ne!(before, fingerprint(p, "uv", "invocation", &paths).unwrap());
+    }
+
+    fn requirements_args() -> Vec<String> {
+        ["pip", "install", "--requirements", "requirements.txt"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    /// A nested `-r`/`-c` reference is part of the freshness set, resolved
+    /// relative to the file that names it.
+    ///
+    /// This is the defect: only the entry file was hashed, so editing just the
+    /// nested file left the fingerprint unchanged and the install was skipped.
+    #[test]
+    fn requirements_reference_closure_tracks_nested_files() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("requirements")).unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r requirements/base.txt\n").unwrap();
+        std::fs::write(
+            p.join("requirements/base.txt"),
+            "-c ../constraints.txt\nosdk-deps-probe==1.0\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("constraints.txt"), "osdk-deps-probe==1.0\n").unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        for expected in [
+            p.join("requirements.txt"),
+            p.join("requirements/base.txt"),
+            p.join("requirements/../constraints.txt"),
+        ] {
+            assert!(
+                inputs.files.contains(&expected),
+                "missing {expected:?}: {inputs:?}"
+            );
+        }
+    }
+
+    /// uv keeps the path used to open an included file as the base for its
+    /// nested references. A direct file symlink therefore keeps the symlink's
+    /// parent, rather than switching to the target's parent.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_file_keeps_its_spelled_parent_for_nested_references() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside")).unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r alias.txt\n").unwrap();
+        std::fs::write(p.join("outside/real.txt"), "-r child.txt\n").unwrap();
+        std::fs::write(p.join("child.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("outside/child.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        symlink(p.join("outside/real.txt"), p.join("alias.txt")).unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("child.txt")), "{inputs:?}");
+        assert!(
+            !inputs.files.contains(&p.join("outside/child.txt")),
+            "{inputs:?}"
+        );
+    }
+
+    /// Lexically removing `..` before I/O changes filesystem resolution when a
+    /// preceding component is a directory symlink. uv normalizes only its
+    /// visited key and opens the original joined path.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_preserves_parent_traversal_for_io() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r link/inner.txt\n").unwrap();
+        std::fs::write(p.join("outside/nested/inner.txt"), "-r ../base.txt\n").unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        symlink(p.join("outside/nested"), p.join("link")).unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let traversed = p.join("link/../base.txt");
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&traversed), "{inputs:?}");
+        assert!(!inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap(),
+            "the file uv opens through the symlink must move the fingerprint"
+        );
+    }
+
+    /// uv follows the first include recursively before visiting the next
+    /// sibling. Pre-marking every sibling in a breadth-first queue can make a
+    /// symlinked `..` path collide with a later local path and hash that later,
+    /// physically different file instead.
+    #[cfg(unix)]
+    #[test]
+    fn recursive_include_order_matches_uv_before_seen_collisions() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r branch.txt\n-r base.txt\n").unwrap();
+        std::fs::write(p.join("branch.txt"), "-r link/../base.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        symlink(p.join("outside/nested"), p.join("link")).unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let traversed = p.join("link/../base.txt");
+        assert!(inputs.files.contains(&traversed), "{inputs:?}");
+        assert!(!inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==3.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap()
+        );
+    }
+
+    /// uv does not seed its recursive visited set with the command-line entry
+    /// file. A nested symlink/`..` spelling may have the same lexical key while
+    /// resolving to another physical file, and must still be read and hashed.
+    #[cfg(unix)]
+    #[test]
+    fn the_entry_file_does_not_preseed_recursive_seen_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r link/../requirements.txt\n").unwrap();
+        std::fs::write(p.join("outside/requirements.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        symlink(p.join("outside/nested"), p.join("link")).unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let traversed = p.join("link/../requirements.txt");
+        assert!(inputs.files.contains(&traversed), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("outside/requirements.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap()
+        );
+    }
+
+    /// uv maintains separate visited sets for requirements and constraints.
+    /// Equal lexical keys across `-r` and `-c` can resolve through a symlink to
+    /// different files, and both physical inputs must affect freshness.
+    #[cfg(unix)]
+    #[test]
+    fn requirements_and_constraints_have_separate_seen_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+        std::fs::write(
+            p.join("requirements.txt"),
+            "-r link/../base.txt\n-c base.txt\n",
+        )
+        .unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        symlink(p.join("outside/nested"), p.join("link")).unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(
+            inputs.files.contains(&p.join("link/../base.txt")),
+            "{inputs:?}"
+        );
+        assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==3.0\n").unwrap();
+        let after_external = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        assert_ne!(before, after_external);
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==4.0\n").unwrap();
+        assert_ne!(
+            after_external,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap()
+        );
+    }
+
+    /// Each command-line requirements input gets its own uv parser and visited
+    /// sets. A collision reached from one entry must not suppress another.
+    #[cfg(unix)]
+    #[test]
+    fn command_line_entries_have_separate_seen_paths() {
+        use std::os::unix::fs::symlink;
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+        std::fs::write(p.join("first.txt"), "-r link/../base.txt\n").unwrap();
+        std::fs::write(p.join("second.txt"), "-r base.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        symlink(p.join("outside/nested"), p.join("link")).unwrap();
+        let args = ["pip", "install", "-r", "first.txt", "-r", "second.txt"].map(String::from);
+
+        let inputs = invocation_files(p, "uv", &args);
+        assert!(
+            inputs.files.contains(&p.join("link/../base.txt")),
+            "{inputs:?}"
+        );
+        assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// uv starts every command-line input in requirements mode, including
+    /// `-c`, `-b`, and `--overrides`. It reclassifies the entry contents only
+    /// after parsing, while a `-c` inside the file switches recursive parsing
+    /// to the separate constraint visited set.
+    #[cfg(unix)]
+    #[test]
+    fn command_line_constraint_entries_start_in_requirements_mode() {
+        use std::os::unix::fs::symlink;
+
+        for flag in ["-c", "-b", "--overrides"] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::create_dir_all(p.join("outside/nested")).unwrap();
+            std::fs::write(
+                p.join("constraint-root.txt"),
+                "-r link/../base.txt\n-c base.txt\n",
+            )
+            .unwrap();
+            std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+            std::fs::write(p.join("outside/base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+            symlink(p.join("outside/nested"), p.join("link")).unwrap();
+            let args = ["pip", "install", flag, "constraint-root.txt"].map(String::from);
+
+            let inputs = invocation_files(p, "uv", &args);
+            assert!(
+                inputs.files.contains(&p.join("link/../base.txt")),
+                "{flag}: {inputs:?}"
+            );
+            assert!(
+                inputs.files.contains(&p.join("base.txt")),
+                "{flag}: {inputs:?}"
+            );
+        }
+    }
+
+    /// Changing only the nested file changes the fingerprint; leaving it alone
+    /// keeps it stable.
+    #[test]
+    fn only_a_nested_reference_change_moves_the_fingerprint() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r base.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        let args = requirements_args();
+        let inputs = invocation_files(p, "uv", &args);
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        assert_eq!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap(),
+            "unchanged inputs must stay fresh"
+        );
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap(),
+            "editing only the referenced file must be stale"
+        );
+        std::fs::remove_file(p.join("base.txt")).unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap(),
+            "deleting the referenced file must be stale"
+        );
+    }
+
+    /// A missing referenced file is tracked, not treated as incomplete: the
+    /// fingerprint records the zero-byte marker, so creating it later is stale.
+    #[test]
+    fn a_missing_referenced_file_is_tracked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r absent.txt\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("absent.txt")), "{inputs:?}");
+
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("absent.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap()
+        );
+    }
+
+    /// References that cannot be followed locally are reported, not guessed.
+    #[test]
+    fn remote_and_interpolated_references_are_incomplete() {
+        for line in [
+            "-r https://example.invalid/requirements.txt",
+            "-r ${PROJECT_DIR}/requirements.txt",
+            "-c $HOME/constraints.txt",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::write(p.join("requirements.txt"), format!("{line}\n")).unwrap();
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            assert!(inputs.incomplete.is_some(), "{line}: {inputs:?}");
+            assert!(
+                !inputs
+                    .files
+                    .iter()
+                    .any(|path| path.to_string_lossy().contains("://")),
+                "{line}: {inputs:?}"
+            );
+        }
+    }
+
+    /// A cycle between two requirements files converges instead of looping.
+    #[test]
+    fn a_reference_cycle_terminates() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r a.txt\n").unwrap();
+        std::fs::write(p.join("a.txt"), "-r b.txt\n").unwrap();
+        std::fs::write(p.join("b.txt"), "-r a.txt\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("a.txt")), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("b.txt")), "{inputs:?}");
+    }
+
+    /// Comments are not references, and quoted paths with spaces survive.
+    #[test]
+    fn comments_are_ignored_and_quoted_paths_are_tracked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::create_dir_all(p.join("dir with space")).unwrap();
+        std::fs::write(
+            p.join("requirements.txt"),
+            "# -r commented.txt\n-r \"dir with space/req.txt\"\nosdk-deps-probe==1.0 # inline\n",
+        )
+        .unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(
+            inputs.files.contains(&p.join("dir with space/req.txt")),
+            "{inputs:?}"
+        );
+        assert!(
+            !inputs.files.contains(&p.join("commented.txt")),
+            "{inputs:?}"
+        );
+    }
+
+    /// uv treats the whole option remainder as one path, applies POSIX
+    /// unquoting, and strips `#` comments before unquoting. Whitespace token
+    /// splitting would silently hash a different file in all three cases.
+    #[test]
+    fn unquoted_escaped_and_commented_space_paths_are_tracked() {
+        for line in [
+            "-r dir with space/req.txt",
+            r"-r dir\ with\ space/req.txt",
+            "-r dir with space/req.txt#comment",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::create_dir_all(p.join("dir with space")).unwrap();
+            std::fs::write(p.join("requirements.txt"), format!("{line}\n")).unwrap();
+            std::fs::write(p.join("dir with space/req.txt"), "osdk-deps-probe==1.0\n").unwrap();
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            assert!(inputs.incomplete.is_none(), "{line}: {inputs:?}");
+            assert!(
+                inputs.files.contains(&p.join("dir with space/req.txt")),
+                "{line}: {inputs:?}"
+            );
+        }
+    }
+
+    /// uv accepts a UTF-8 BOM before the first option. Leaving it attached to
+    /// `-r` would skip the reference and let nested edits look fresh.
+    #[test]
+    fn a_utf8_bom_does_not_hide_the_first_reference() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "\u{feff}-r base.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// uv's option-value parser accepts a newline as separating whitespace,
+    /// including after spaces. Both spellings must track the following path.
+    #[test]
+    fn a_reference_value_on_the_next_line_is_tracked() {
+        for contents in ["-r\nbase.txt\n", "-r \nbase.txt\n", "-r\n\nbase.txt\n"] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::write(p.join("requirements.txt"), contents).unwrap();
+            std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        }
+    }
+
+    /// uv only consumes a following line for a bare option separated by
+    /// whitespace. An empty `=` value or an inline comment remains an error and
+    /// must not invent a reference to the next line.
+    #[test]
+    fn invalid_empty_reference_values_do_not_take_the_next_line() {
+        for contents in ["-r=\nbase.txt\n", "-r # comment\nbase.txt\n"] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::write(p.join("requirements.txt"), contents).unwrap();
+            std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            assert!(!inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        }
+    }
+
+    /// uv accepts old-style bare CR line endings. Treating the whole file as
+    /// one line would fold the second option into the first option's path.
+    #[test]
+    fn bare_cr_line_endings_keep_each_reference() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r first.txt\r-r second.txt\r").unwrap();
+        std::fs::write(p.join("first.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::write(p.join("second.txt"), "osdk-deps-probe==1.0\n").unwrap();
+
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.files.contains(&p.join("first.txt")), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("second.txt")), "{inputs:?}");
+    }
+
+    /// uv 0.13.1 accepts both `-r=path` and `-rpath` on its command line, but a
+    /// requirements file accepts only `-r=path`. Keep both parsers aligned with
+    /// the native grammar instead of assuming the short option behaves the same
+    /// in both places.
+    #[test]
+    fn short_option_syntax_matches_uv_command_and_file_grammars() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("entry.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        for argument in ["-r=entry.txt", "-rentry.txt"] {
+            let args = ["pip", "install", argument].map(String::from);
+            let inputs = invocation_files(p, "uv", &args);
+            assert!(inputs.files.contains(&p.join("entry.txt")), "{inputs:?}");
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r=base.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-rbase.txt\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(!inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// uv 0.13.1 does not join a trailing backslash to the next line for an
+    /// included requirements file: both `-r \\` and `-r=\\` try to include the
+    /// containing directory and the command fails. Freshness must likewise not
+    /// invent a reference to the next line's package/path token.
+    #[test]
+    fn line_continuations_do_not_invent_requirements_references() {
+        for prefix in ["-r \\", "-r=\\"] {
+            let t = tempfile::tempdir().unwrap();
+            let p = t.path();
+            std::fs::write(p.join("requirements.txt"), format!("{prefix}\nbase.txt\n")).unwrap();
+            std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\n").unwrap();
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            assert!(!inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+        }
+    }
+
+    /// CRLF line endings are what uv accepts and must not hide a local include.
+    #[test]
+    fn crlf_references_are_tracked() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r base.txt\r\n").unwrap();
+        std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\r\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// A `file:` URI names a local file through URL syntax, which freshness does
+    /// not resolve. Every form -- absolute, empty or `localhost` authority,
+    /// relative, percent-escaped, or non-local host -- must mark the closure
+    /// incomplete rather than be joined onto the project as a path that never
+    /// exists. The installer then runs every time instead of reporting fresh.
+    #[test]
+    fn file_uri_references_are_incomplete() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let base = p.join("base.txt");
+        std::fs::write(&base, "osdk-deps-probe==1.0\n").unwrap();
+        let absolute = base.to_string_lossy().replace('\\', "/");
+        let escaped = absolute.replace(' ', "%20");
+        for value in [
+            format!("file:{absolute}"),
+            format!("file://{absolute}"),
+            format!("file:///{absolute}"),
+            "file://localhost/req.txt".to_string(),
+            "file://example.com/req.txt".to_string(),
+            "file:base.txt".to_string(),
+            format!("file:{escaped}"),
+        ] {
+            std::fs::write(p.join("requirements.txt"), format!("-r {value}\n")).unwrap();
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            let reason = inputs
+                .incomplete
+                .as_deref()
+                .unwrap_or_else(|| panic!("{value} must be incomplete: {inputs:?}"));
+            assert!(reason.contains("file: URI"), "{value}: {reason}");
+            assert!(
+                !inputs
+                    .files
+                    .iter()
+                    .any(|path| path.to_string_lossy().contains("file:")),
+                "{value}: the URI must not be hashed as a path: {inputs:?}"
+            );
+        }
+    }
+
+    /// `-r -` is dynamic input. Freshness must not consume stdin while deciding,
+    /// but it also must not call a closure complete when those bytes are absent.
+    #[test]
+    fn stdin_reference_is_incomplete_without_being_tracked_as_a_file() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r -\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert_eq!(
+            inputs.incomplete.as_deref(),
+            Some("a referenced requirements file comes from standard input; its contents cannot be tracked before execution"),
+            "{inputs:?}"
+        );
+        assert!(
+            !inputs.files.iter().any(|path| path.ends_with("-")),
+            "stdin is not a file: {inputs:?}"
+        );
+    }
+
+    /// The whole closure is hashed, not just the first level: editing the
+    /// deepest file must move the fingerprint.
+    #[test]
+    fn editing_the_deepest_nested_file_is_stale() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r mid.txt\n").unwrap();
+        std::fs::write(p.join("mid.txt"), "-c deep.txt\n").unwrap();
+        std::fs::write(p.join("deep.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        let args = requirements_args();
+        let inputs = invocation_files(p, "uv", &args);
+        assert!(inputs.incomplete.is_none(), "{inputs:?}");
+        assert!(inputs.files.contains(&p.join("deep.txt")), "{inputs:?}");
+        let before = fingerprint(p, "uv", "install", &inputs.files).unwrap();
+        std::fs::write(p.join("deep.txt"), "osdk-deps-probe==2.0\n").unwrap();
+        assert_ne!(
+            before,
+            fingerprint(p, "uv", "install", &inputs.files).unwrap(),
+            "editing the deepest referenced file must be stale"
+        );
+    }
+
+    /// The cumulative tracking cap stops the walk and reports the closure as
+    /// incomplete instead of silently hashing a truncated set.
+    #[test]
+    fn reference_closure_limit_is_reported_as_incomplete() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        let mut entry = String::new();
+        for index in 0..=MAX_REFERENCE_CLOSURE_FILES {
+            entry.push_str(&format!("-r f{index}.txt\n"));
+            std::fs::write(p.join(format!("f{index}.txt")), "").unwrap();
+        }
+        std::fs::write(p.join("requirements.txt"), entry).unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let reason = inputs.incomplete.expect("over the cap must be incomplete");
+        assert!(reason.contains("exceeds"), "{reason}");
+    }
+
+    /// A referenced file that exists but cannot be read makes the closure
+    /// incomplete. It must not be hashed (that would turn every deps command
+    /// into an I/O error) and must not be treated as a complete set.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_reference_is_incomplete_and_not_hashed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r secret.txt\n").unwrap();
+        std::fs::write(p.join("secret.txt"), "osdk-deps-probe==1.0\n").unwrap();
+        std::fs::set_permissions(p.join("secret.txt"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        let reason = inputs
+            .incomplete
+            .as_deref()
+            .expect("unreadable must be incomplete");
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert!(
+            !inputs.files.contains(&p.join("secret.txt")),
+            "an unreadable file must not be hashed: {inputs:?}"
+        );
+        std::fs::set_permissions(p.join("secret.txt"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
     }
 }

@@ -309,6 +309,12 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
                 .filter(|path| path.is_file())
                 .collect();
             println!("    fingerprint inputs: {candidates:?}; not an effective discovery chain; native winner and interpolation delegated to manager");
+            let tracked =
+                osdk_core::package_sources::invocation_files(&plan.cwd, &plan.program, &plan.args);
+            println!("    tracked inputs: {:?}", tracked.files);
+            if let Some(reason) = &tracked.incomplete {
+                println!("    tracked inputs incomplete: {reason}");
+            }
             if let Some(evidence) = tool_evidence.get(&rooted.0) {
                 for (id, selection) in evidence {
                     let pinned_installer = id == &plan.tool && choice.version.is_some();
@@ -1508,7 +1514,8 @@ fn record(app: &App, item: &Resolved, tools: &[ReadyTool]) -> anyhow::Result<()>
         &item.plan,
         &item.config,
         &resolved_tool_versions(app, &item.config),
-    )?;
+    )?
+    .0;
     let sources = tracked_sources(
         item.schema,
         &item.config,
@@ -1745,7 +1752,17 @@ fn decide(
         .collect();
     let path = state::state_path(&app.ctx.dirs.cache, &project.root);
     let persisted = state::DepsState::load(&path)?;
-    let command = freshness_command(app, plan, config, &resolved_tool_versions(app, config))?;
+    let (command, incomplete) =
+        freshness_command(app, plan, config, &resolved_tool_versions(app, config))?;
+    // An incomplete reference closure means the fingerprint does not describe
+    // everything the installer will read, so freshness cannot be established.
+    // Treat it as stale: at worst the installer runs again, never a skipped
+    // install over changed inputs.
+    if let Some(reason) = incomplete {
+        return Ok(state::Decision::Stale(format!(
+            "requirements reference closure is incomplete: {reason}"
+        )));
+    }
     let inputs = state::Inputs {
         sources: &existing,
         declared_sources: !sources.is_empty(),
@@ -1836,15 +1853,12 @@ fn freshness_command(
     plan: &RunPlan,
     config: &ProviderConfig,
     versions: &BTreeMap<String, String>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<(String, Option<String>)> {
     let mut paths = osdk_core::package_registry::managed_npm_config_files(&app.ctx);
-    paths.extend(osdk_core::package_sources::invocation_files(
-        &plan.cwd,
-        &plan.program,
-        &plan.args,
-    ));
+    let inputs = osdk_core::package_sources::invocation_files(&plan.cwd, &plan.program, &plan.args);
+    paths.extend(inputs.files);
     paths.extend(app.ctx.config.global_config_path.iter().cloned());
-    Ok(osdk_core::package_sources::fingerprint(
+    let command = osdk_core::package_sources::fingerprint(
         &plan.cwd,
         &plan.program,
         &format!(
@@ -1852,7 +1866,8 @@ fn freshness_command(
             app.ctx.config.settings.precedence
         ),
         &paths,
-    )?)
+    )?;
+    Ok((command, inputs.incomplete))
 }
 
 fn run_bounded(

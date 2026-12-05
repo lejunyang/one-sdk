@@ -730,6 +730,33 @@ fresh. `tasks/freshness.rs` records this vacuous-truth trap: a predicate matchin
 nothing is trivially satisfied, dressing up "nothing was checked" as "nothing
 changed".
 
+`pip-requirements` and custom `uv` commands have another implicit input: the
+files a requirements or constraint file pulls in with `-r`/`-c`. They are not on
+the command line, but uv reads them. Freshness resolves each reference relative
+to the file that names it and folds the closure into the hash, so editing a file
+one or more levels down is stale. `-` (stdin), remote URLs, and `${VAR}` paths
+cannot be resolved during the check: stdin is not consumed, and the others are
+neither fetched nor interpolated -- the closure is marked incomplete, the
+provider is stale, and `--explain` prints the reason under
+`tracked inputs incomplete`. Running the installer once more is cheaper than
+claiming "up to date" from an incomplete input list. A `file:` URI also needs
+URL parsing to name its target, which freshness does not reimplement: every
+`file:` reference (`file:/...`, `file:///...`, `localhost`, `%XX` escapes,
+relative paths, and non-local hosts) is marked incomplete and stale, so the
+installer runs every time. It is never joined onto the project as a `file:/...`
+path that never exists. A missing referenced file
+stays in the hash (the zero-byte marker); an unreadable one is dropped from the
+hash and marked incomplete instead of turning every deps command into an I/O
+error. The closure de-duplicates by lexical path key within each command-line
+entry and each requirements/constraint category, which converges on cycles; the
+entry files count too. A file shared by two command-line entries, or reached
+from both a requirements and a constraint traversal, is read and counted again,
+so the cap is 64 cumulative file visits, not 64 distinct files. Exceeding it
+marks the closure incomplete and stale rather than silently truncating it. The
+path read keeps its original spelling; only the visited key is normalized. The
+`tracked inputs` line in `--explain` lists these derived inputs (paths only,
+never contents).
+
 ## What the lock records
 
 The `[deps.<provider>]` section records what another machine needs to reproduce
