@@ -18,6 +18,10 @@ function Assert-True {
     }
 }
 
+function Format-PathHead([string]$Value) {
+    ($Value.Split([IO.Path]::PathSeparator) | Select-Object -First 5 | ForEach-Object { "[$_]" }) -join ' '
+}
+
 function Assert-ContractOutput {
     param(
         [string]$Shell,
@@ -192,6 +196,7 @@ exit /b 23
 
         $originalPath = $env:PATH
         Invoke-Stage "PowerShell activation and deactivation" {
+            $originalPrompt = (Get-Item Function:prompt).Definition
             $activation = (& $osdk activate powershell | Out-String)
             Assert-True ($LASTEXITCODE -eq 0) "PowerShell activation rendering failed"
             Invoke-Expression $activation
@@ -200,32 +205,34 @@ exit /b 23
             # the selected runtime's bin directory follows it, ahead of the
             # inherited PATH. Assert both instead of the raw install directory.
             $shimsDir = Join-Path $data "shims"
-            Assert-True ($env:PATH.StartsWith($shimsDir, [StringComparison]::OrdinalIgnoreCase)) `
-                "PowerShell activation did not prepend the managed shims directory"
-            Assert-True ($env:PATH.Contains($runtime, [StringComparison]::OrdinalIgnoreCase)) `
-                "PowerShell activation did not expose the selected runtime on PATH"
-            Assert-True ($env:PATH.IndexOf($runtime, [StringComparison]::OrdinalIgnoreCase) -lt `
-                $env:PATH.IndexOf($originalPath, [StringComparison]::Ordinal)) `
-                "PowerShell activation did not place the runtime ahead of the inherited PATH"
+            $parts = $env:PATH -split [IO.Path]::PathSeparator, 3
+            Assert-True ($parts.Count -eq 3 -and
+                [string]::Equals($parts[0].TrimEnd('\'), $shimsDir, [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($parts[1].TrimEnd('\'), $runtime, [StringComparison]::OrdinalIgnoreCase) -and
+                [string]::Equals($parts[2], $originalPath, [StringComparison]::Ordinal)) `
+                "Expected PATH to start with [$shimsDir] [$runtime] followed by inherited PATH $(Format-PathHead $originalPath). Actual PATH starts with $(Format-PathHead $env:PATH)"
             # The hook lives on `prompt`, not on PostCommandLookupAction: the
             # latter fired once per command lookup, so a single loop re-ran the
             # whole activation per iteration. Assert the prompt wrapper exists
             # and still returns a prompt string -- a wrapper that forgets to
             # call through would leave the user with a blank prompt.
-            Assert-True (Test-Path Function:prompt) `
+            Assert-True ((Get-Item Function:prompt).Definition -cne $originalPrompt) `
                 "PowerShell activation hook was not installed on the prompt"
             Assert-True (-not [string]::IsNullOrWhiteSpace((prompt))) `
                 "PowerShell activation prompt wrapper returned nothing"
             $deactivation = (& $osdk deactivate powershell | Out-String)
             Assert-True ($LASTEXITCODE -eq 0) "PowerShell deactivation rendering failed"
             Invoke-Expression $deactivation
-            Assert-True ($env:PATH -eq $originalPath) "PowerShell deactivation did not restore PATH"
+            Assert-True ([string]::Equals($env:PATH, $originalPath, [StringComparison]::Ordinal)) `
+                "PowerShell deactivation did not restore PATH. Expected $(Format-PathHead $originalPath). Actual $(Format-PathHead $env:PATH)"
             Assert-True ($null -eq $ExecutionContext.SessionState.InvokeCommand.PostCommandLookupAction) `
                 "PowerShell deactivation hook was not removed"
             Assert-True (-not (Test-Path Function:Invoke-OsdkHook)) `
                 "PowerShell deactivation function was not removed"
             # Deactivation must hand back a working prompt rather than delete
             # the function it wrapped.
+            Assert-True ((Get-Item Function:prompt).Definition -ceq $originalPrompt) `
+                "PowerShell deactivation did not restore the original prompt"
             Assert-True (-not [string]::IsNullOrWhiteSpace((prompt))) `
                 "PowerShell deactivation left the session without a usable prompt"
         }

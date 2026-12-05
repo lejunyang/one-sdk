@@ -1060,6 +1060,42 @@ render_block() {
   esac
 }
 
+# Reject a startup file whose osdk markers cannot be replaced unambiguously.
+# The stripper below skips from a start marker to an end marker, so a file with
+# only one of the two would lose everything after the lone start marker, and
+# several markers would leave a second block behind. This runs before any
+# backup or write: a rejected file stays byte-for-byte identical.
+validate_shell_block() {
+  block_rc=$1
+  block_counts=$(awk -v begin="$BEGIN_MARKER" -v end="$END_MARKER" '
+    $0 == begin { begins++; if (!begin_line) begin_line = NR }
+    $0 == end { ends++; if (!end_line) end_line = NR }
+    END {
+      printf "%d %d %d %d\n", begins + 0, ends + 0, begin_line + 0, end_line + 0
+    }
+  ' "$block_rc") || fail "could not read $block_rc"
+  read -r block_begins block_ends block_begin_line block_end_line <<EOF
+$block_counts
+EOF
+  if [ "$block_begins" -eq 0 ] && [ "$block_ends" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$block_begins" -eq 1 ] && [ "$block_ends" -eq 1 ] &&
+    [ "$block_begin_line" -lt "$block_end_line" ]; then
+    return 0
+  fi
+  if [ "$block_begins" -eq 0 ]; then
+    fail "$block_rc has the osdk end marker $END_MARKER without a start marker $BEGIN_MARKER; the file was left unchanged"
+  fi
+  if [ "$block_ends" -eq 0 ]; then
+    fail "$block_rc has the osdk start marker $BEGIN_MARKER without an end marker $END_MARKER; the file was left unchanged"
+  fi
+  if [ "$block_begins" -ne 1 ] || [ "$block_ends" -ne 1 ]; then
+    fail "$block_rc has $block_begins osdk start markers ($BEGIN_MARKER) and $block_ends end markers ($END_MARKER); expected exactly one of each; the file was left unchanged"
+  fi
+  fail "$block_rc has the osdk end marker $END_MARKER before the start marker $BEGIN_MARKER; the file was left unchanged"
+}
+
 # Replace any previous managed block rather than appending a second one, so a
 # reinstall is idempotent and the user's own edits outside it are preserved.
 write_shell_block() {
@@ -1068,6 +1104,9 @@ write_shell_block() {
   rc_parent=${rc_path%/*}
   [ "$rc_parent" = "$rc_path" ] || mkdir -p "$rc_parent" ||
     fail "could not create $rc_parent"
+  if [ -f "$rc_path" ]; then
+    validate_shell_block "$rc_path"
+  fi
 
   rc_staged="$work_dir/rc.$target_shell"
   : > "$rc_staged" || fail "could not stage a startup file for $target_shell"

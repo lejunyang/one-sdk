@@ -663,6 +663,120 @@ fn accept_fixture_connection(listener: &TcpListener, context: &str) -> TcpStream
 }
 
 #[test]
+fn android_license_export_merges_records() {
+    const LICENSE: &str = "android-sdk-license";
+    const PREVIEW: &str = "android-sdk-preview-license";
+    const PREVIOUS: &str = "1111111111111111111111111111111111111111";
+    const SHARED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let managed = root.join("installs/android-sdk/licenses");
+    let external = root.join("external-sdk/licenses");
+    std::fs::create_dir_all(&managed).unwrap();
+    std::fs::create_dir_all(&external).unwrap();
+    let source_body = format!("{SHARED}\n{NEW}\n");
+    std::fs::write(managed.join(LICENSE), &source_body).unwrap();
+    let shared_upper = SHARED.to_ascii_uppercase();
+    let target_record = external.join(LICENSE);
+    let target_body = format!("{PREVIOUS}\n{shared_upper}\n");
+    std::fs::write(&target_record, &target_body).unwrap();
+    let original_record = root.join("original-license-record");
+    std::fs::hard_link(&target_record, &original_record).unwrap();
+    let preview_body = b"3333333333333333333333333333333333333333\r\n";
+    std::fs::write(external.join(PREVIEW), preview_body).unwrap();
+
+    let expected = format!("{PREVIOUS}\n{shared_upper}\n{NEW}\n");
+    for _ in 0..2 {
+        let output = run_isolated(
+            root,
+            &[
+                "android",
+                "licenses",
+                "export",
+                "--sdk-root",
+                "external-sdk",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("exported 1 license record(s)"));
+        assert_eq!(std::fs::read(&target_record).unwrap(), expected.as_bytes());
+        assert_eq!(
+            std::fs::read(&original_record).unwrap(),
+            target_body.as_bytes(),
+            "export rewrote the original license file"
+        );
+        assert_eq!(std::fs::read(external.join(PREVIEW)).unwrap(), preview_body);
+        assert_eq!(
+            std::fs::read(managed.join(LICENSE)).unwrap(),
+            source_body.as_bytes()
+        );
+    }
+
+    let output = run_isolated(
+        root,
+        &["android", "licenses", "export", "--sdk-root", "empty-sdk"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read(root.join("empty-sdk/licenses").join(LICENSE)).unwrap(),
+        source_body.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read(managed.join(LICENSE)).unwrap(),
+        source_body.as_bytes()
+    );
+}
+
+#[test]
+fn android_license_export_skips_managed_root_and_directory_aliases() {
+    const NO_EXPORT: &str = "destination is the managed Android SDK, so no export is needed";
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let managed = root.join("installs/android-sdk");
+    let licenses = managed.join("licenses");
+    std::fs::create_dir_all(&licenses).unwrap();
+    let record = licenses.join("android-sdk-license");
+    let body = b"\n1111111111111111111111111111111111111111\r\n";
+    std::fs::write(&record, body).unwrap();
+    let original_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&record)
+        .unwrap()
+        .set_modified(original_time)
+        .unwrap();
+
+    let alias = root.join("sdk-alias");
+    let external = root.join("external-sdk");
+    std::fs::create_dir(&external).unwrap();
+    osdk_core::store::dirlink::create(&managed, &alias).unwrap();
+    osdk_core::store::dirlink::create(&licenses, &external.join("licenses")).unwrap();
+    for destination in [
+        managed.to_str().unwrap(),
+        "installs/android-sdk",
+        "sdk-alias",
+        "external-sdk",
+    ] {
+        let output = run_isolated(
+            root,
+            &["android", "licenses", "export", "--sdk-root", destination],
+        );
+        assert!(output.status.success(), "{destination}: {output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), NO_EXPORT);
+        assert_eq!(std::fs::read(&record).unwrap(), body);
+        assert_eq!(
+            std::fs::metadata(&record).unwrap().modified().unwrap(),
+            original_time
+        );
+    }
+    osdk_core::store::dirlink::remove(&external.join("licenses")).unwrap();
+    osdk_core::store::dirlink::remove(&alias).unwrap();
+}
+
+#[test]
 fn config_list_uses_only_isolated_directories() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated(temp.path(), &["config", "list"]);
@@ -1462,7 +1576,7 @@ impl Drop for ExecProcessGroup {
 }
 
 #[cfg(unix)]
-fn exec_cancels_heartbeat(signal: libc::c_int) {
+fn assert_exec_cancelled_by(signal: libc::c_int) {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     for tool in [None, Some("node@20.0.0"), Some("node")] {
@@ -1471,7 +1585,7 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
         let mut command = isolated_command(root, root, &osdk());
         command.args(["--offline", "exec", "--no-deps"]);
         let program = match tool {
-            None => root.join("heartbeat"),
+            None => root.join("probe"),
             Some("node") => {
                 let bin = root.join("system/bin");
                 command.env("PATH", &bin);
@@ -1490,14 +1604,16 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
                 install.join("bin/node")
             }
         };
+        // Bash (including macOS /bin/sh) can discard a PID-only SIGINT while
+        // waiting for an external sleep that was not interrupted. Have the
+        // target become cat so its reply proves it is ready to receive signals.
         write_executable(
             &program,
             "#!/bin/sh\n\
              if [ \"$1\" = --version ]; then printf 'v20.0.0\\n'; exit; fi\n\
-             trap - INT TERM\n\
              exec > \"$1\"\n\
              printf '%s\\n' \"$$\"\n\
-             while :; do printf '.\\n'; /bin/sleep 0.02; done\n",
+             exec /bin/cat\n",
         );
         if let Some(tool) = tool {
             command.args(["--tool", tool]);
@@ -1507,42 +1623,60 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
         } else {
             &program
         };
-        let heartbeat = root.join("heartbeat.log");
-        std::fs::File::create(&heartbeat).unwrap();
+        let replies = root.join("replies.log");
+        std::fs::File::create(&replies).unwrap();
+        // A background test runner may itself ignore SIGINT. Set the
+        // foreground caller's disposition before osdk starts: exec preserves
+        // ignored signals, and a noninteractive shell cannot reset them.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut entry = ExecProcessGroup(
             command
                 .arg("--")
                 .arg(executable)
-                .arg(&heartbeat)
-                .stdout(Stdio::null())
+                .arg(&replies)
+                .stdin(Stdio::piped())
                 .process_group(0)
                 .spawn()
                 .unwrap(),
         );
         let pid = entry.0.id();
+        let mut input = entry.0.stdin.take().unwrap();
+        input.write_all(b"ready\n").unwrap();
         let deadline = Instant::now() + ISOLATED_COMMAND_TIMEOUT;
         let command_pid = loop {
-            let contents = std::fs::read_to_string(&heartbeat).unwrap();
+            let contents = std::fs::read_to_string(&replies).unwrap();
             if let Some((pid, _)) = contents
                 .split_once('\n')
-                .filter(|(_, heartbeats)| heartbeats.contains('\n'))
+                .filter(|(_, reply)| *reply == "ready\n")
             {
                 break pid.parse::<u32>().unwrap();
             }
             assert_eq!(
                 entry.0.try_wait().unwrap(),
                 None,
-                "{tool:?} exited before its first heartbeat"
+                "{tool:?} PID {pid} exited before replying: {contents:?}"
             );
             assert!(
                 Instant::now() < deadline,
-                "{tool:?} did not write a heartbeat"
+                "{tool:?} PID {pid} did not reply: {contents:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         };
 
         // Signal just the entry PID, as a CI runner might do.
-        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+        assert_eq!(
+            unsafe { libc::kill(pid as libc::pid_t, signal) },
+            0,
+            "signal {signal} to PID {pid}: {}",
+            std::io::Error::last_os_error()
+        );
         let deadline = Instant::now() + ISOLATED_COMMAND_TIMEOUT;
         let status = loop {
             if let Some(status) = entry.0.try_wait().unwrap() {
@@ -1550,17 +1684,15 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
             }
             assert!(
                 Instant::now() < deadline,
-                "{tool:?} did not exit after signal {signal}"
+                "{tool:?}: entry PID {pid}, command PID {command_pid} did not exit after signal {signal}"
             );
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(status.signal(), Some(signal), "{tool:?}: {status}");
-        let size = std::fs::metadata(&heartbeat).unwrap().len();
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            std::fs::metadata(&heartbeat).unwrap().len(),
-            size,
-            "{tool:?}: heartbeat continued after the entry PID exited"
+        let write = input.write_all(b"after exit\n");
+        assert!(
+            matches!(&write, Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe),
+            "{tool:?}: write to command after entry PID {pid} exited: {write:?}"
         );
         assert_eq!(
             command_pid, pid,
@@ -1572,13 +1704,13 @@ fn exec_cancels_heartbeat(signal: libc::c_int) {
 #[cfg(unix)]
 #[test]
 fn exec_cancels_on_sigterm() {
-    exec_cancels_heartbeat(libc::SIGTERM);
+    assert_exec_cancelled_by(libc::SIGTERM);
 }
 
 #[cfg(unix)]
 #[test]
 fn exec_cancels_on_sigint() {
-    exec_cancels_heartbeat(libc::SIGINT);
+    assert_exec_cancelled_by(libc::SIGINT);
 }
 
 #[cfg(unix)]
@@ -5582,18 +5714,20 @@ fn env_exports_identify_managed_go_proxy_for_nested_lookup() {
         "#!/bin/sh\nprintf '%s' \"${OSDK_APPLIED_GOPROXY:-missing}\"\n",
     );
     complete_go_fixture(&runtime);
-    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-    command
-        .args([
-            "--noprofile",
-            "--norc",
-            "-c",
-            r#"set -eu
+    let script = root.join("go-proxy.bash");
+    std::fs::write(
+        &script,
+        r#"set -eu
 eval "$("$OSDK_TEST_BIN" env --format bash)"
 [ "$OSDK_APPLIED_GOPROXY" = "$GOPROXY" ]
 [ "$("$OSDK_TEST_BIN" exec -- go env GOPROXY)" = "$GOPROXY" ]
 "#,
-        ])
+    )
+    .unwrap();
+    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
+    command
+        .args(["--noprofile", "--norc"])
+        .arg(&script)
         .env("OSDK_TEST_BIN", osdk());
     let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
     assert!(output.status.success(), "{output:?}");
@@ -5668,24 +5802,18 @@ unset GOPROXY
 eval "$("$OSDK_TEST_BIN" deactivate bash)"
 [ -z "${GOPROXY+x}" ]
 "#;
+        let path = root.join("go-proxy.bash");
+        std::fs::write(&path, script).unwrap();
         let mut command = if entry == "exec" {
             let mut command = isolated_command(root, root, &osdk());
-            command.args([
-                "exec",
-                "--",
-                "/bin/bash",
-                "--noprofile",
-                "--norc",
-                "-c",
-                script,
-            ]);
+            command.args(["exec", "--", "/bin/bash"]);
             command
         } else {
-            let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-            command.args(["--noprofile", "--norc", "-c", script]);
-            command
+            isolated_command(root, root, Path::new("/bin/bash"))
         };
         command
+            .args(["--noprofile", "--norc"])
+            .arg(&path)
             .env("ENTRY", entry)
             .env("OSDK_TEST_BIN", osdk())
             .env("GOENV", "off")
@@ -5759,26 +5887,28 @@ apply deactivate fish
 not set -q GOPROXY; or exit 91
 echo FISH_GO_PROXY_OK
 "#;
+        let path = root.join("go-proxy.fish");
+        std::fs::write(&path, script).unwrap();
         let mut command = if entry == "exec" {
             let mut command = isolated_command(root, root, &osdk());
-            command
-                .args(["exec", "--"])
-                .arg(&fish)
-                .args(["--no-config", "-c", script]);
+            command.args(["exec", "--"]).arg(&fish);
             command
         } else {
-            let mut command = isolated_command(root, root, &fish);
-            command.args(["--no-config", "-c", script]);
-            command
+            isolated_command(root, root, &fish)
         };
         command
+            .arg("--no-config")
+            .arg(&path)
             .env("ENTRY", entry)
             .env("OSDK_TEST_BIN", osdk())
             .env("GOENV", "off")
             .env("OSDK_TRUSTED_CONFIG_PATHS", root);
         let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
         assert!(output.status.success(), "Fish {entry}: {output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("FISH_GO_PROXY_OK"));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("FISH_GO_PROXY_OK"),
+            "{output:?}"
+        );
         eprintln!("Fish CLI {entry} first/repeated hook and restoration executed on Linux/Unix");
     }
 }
@@ -5839,13 +5969,10 @@ esac
     );
     complete_go_fixture(&runtime);
 
-    let mut command = isolated_command(root, root, Path::new("/bin/bash"));
-    command
-        .args([
-            "--noprofile",
-            "--norc",
-            "-c",
-            r#"
+    let script = root.join("go-proxy.bash");
+    std::fs::write(
+        &script,
+        r#"
 set -eu
 eval "$("$OSDK_TEST_BIN" activate bash)"
 case "$GOPROXY" in https://*'|direct') ;; *) exit 10 ;; esac
@@ -5872,7 +5999,13 @@ export GOPROXY="$FIXTURE_CHAIN"
 _osdk_hook
 [[ "$GOPROXY" == "$FIXTURE_CHAIN" && -z "${OSDK_APPLIED_GOPROXY+x}" ]]
 "#,
-        ])
+    )
+    .unwrap();
+    let bash = std::env::var_os("OSDK_TEST_BASH").unwrap_or_else(|| "/bin/bash".into());
+    let mut command = isolated_command(root, root, Path::new(&bash));
+    command
+        .args(["--noprofile", "--norc"])
+        .arg(&script)
         .env("GOENV", root.join("go.env"))
         .env("OSDK_TEST_BIN", osdk())
         .env("FIXTURE_CHAIN", chain);

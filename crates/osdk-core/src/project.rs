@@ -444,19 +444,23 @@ mod tests {
     fn shadow_warning_refires_when_conflict_metadata_changes() {
         let (_t, dirs) = test_dirs();
         let project = tempfile::tempdir().unwrap();
-        write_binding(&dirs, project.path());
+        let binding = write_binding(&dirs, project.path());
+        let prefix = format!("{}|local=", binding.display());
+        let assert_warning_count = |expected| {
+            let exported = shadowed_warnings_env_value();
+            assert_eq!(exported.matches(&prefix).count(), expected, "{exported}");
+        };
         let local = project.path().join("osdk.toml");
         std::fs::write(&local, "[tools]\nnode = \"21\"\n").unwrap();
         discover(project.path(), &dirs.config).unwrap().unwrap();
-        let before = shadowed_warnings_env_value();
+        assert_warning_count(1);
         // Identical conflict state: no new fingerprint, no re-report.
         discover(project.path(), &dirs.config).unwrap().unwrap();
-        assert_eq!(before, shadowed_warnings_env_value());
-        // The local config was replaced: a changed mtime/size must re-report.
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_warning_count(1);
+        // Changing the size makes a new fingerprint even on a coarse clock.
         std::fs::write(&local, "[tools]\nnode = \"222\"\n").unwrap();
         discover(project.path(), &dirs.config).unwrap().unwrap();
-        assert_ne!(before, shadowed_warnings_env_value());
+        assert_warning_count(2);
     }
 
     #[test]

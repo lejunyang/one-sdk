@@ -65,7 +65,9 @@ fn local_project(root: &Path, config: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&source).unwrap();
     std::fs::write(source.join("SKILL.md"), DEMO_SKILL).unwrap();
     std::fs::write(project.join("osdk.toml"), config).unwrap();
-    project
+    // The CLI reports the discovered project's real path. The temp directory
+    // can be reached through a symlink or a Windows short name.
+    dunce::canonicalize(project).unwrap()
 }
 
 fn assert_demo_installed(project: &Path, lock: &toml::Value) {
@@ -199,8 +201,11 @@ fn skills_list_and_remove_find_legacy_entries_within_the_repository() {
     std::fs::remove_dir_all(&installed).unwrap();
 
     let unrelated = osdk(root, &child, &["skills", "remove", "other"]);
-    assert_eq!(unrelated.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&unrelated.stderr).contains("ancestor lock"));
+    assert_eq!(unrelated.status.code(), Some(1), "{unrelated:?}");
+    assert!(
+        !String::from_utf8_lossy(&unrelated.stderr).contains("ancestor lock"),
+        "{unrelated:?}"
+    );
 
     let check_recovery = || {
         let list = osdk(root, &child, &["skills", "list"]);
@@ -214,7 +219,7 @@ fn skills_list_and_remove_find_legacy_entries_within_the_repository() {
                     "[skills.\"demo\"] in ancestor lock `{}`",
                     parent_lock.display()
                 )),
-                "{hint}"
+                "expected ancestor lock {parent_lock:?} in {hint}"
             );
             assert!(!hint.contains("Copy"), "{hint}");
             assert!(!hint.contains("is installed here"), "{hint}");
@@ -246,14 +251,20 @@ fn skills_list_and_remove_find_legacy_entries_within_the_repository() {
     std::fs::write(&child_lock, &empty_lock).unwrap();
     let remove = osdk(root, &child, &["skills", "remove", "demo"]);
     assert_eq!(remove.status.code(), Some(1), "{remove:?}");
-    assert!(String::from_utf8_lossy(&remove.stderr).contains("ancestor lock"));
+    assert!(
+        String::from_utf8_lossy(&remove.stderr).contains("ancestor lock"),
+        "{remove:?}"
+    );
     assert_eq!(std::fs::read_to_string(&child_lock).unwrap(), empty_lock);
 
     // A Git worktree marker also stops lookup before the enclosing repository.
     std::fs::write(middle.join(".git"), "gitdir: /unused\n").unwrap();
     let list = osdk(root, &child, &["skills", "list"]);
     assert!(list.status.success(), "{list:?}");
-    assert!(!String::from_utf8_lossy(&list.stderr).contains("[skills.\"demo\"]"));
+    assert!(
+        !String::from_utf8_lossy(&list.stderr).contains("[skills.\"demo\"]"),
+        "{list:?}"
+    );
     let remove = osdk(root, &child, &["skills", "remove", "demo"]);
     assert_eq!(remove.status.code(), Some(1), "{remove:?}");
     let stderr = String::from_utf8_lossy(&remove.stderr);
@@ -271,7 +282,10 @@ fn skills_list_and_remove_find_legacy_entries_within_the_repository() {
     .unwrap();
     let list = osdk(root, &child, &["skills", "list"]);
     assert!(list.status.success(), "{list:?}");
-    assert!(!String::from_utf8_lossy(&list.stderr).contains("[skills.\"demo\"]"));
+    assert!(
+        !String::from_utf8_lossy(&list.stderr).contains("[skills.\"demo\"]"),
+        "{list:?}"
+    );
     let remove = osdk(root, &child, &["skills", "remove", "demo"]);
     assert!(remove.status.success(), "{remove:?}");
     assert!(!installed.exists());
@@ -322,9 +336,12 @@ fn skills_list_and_remove_guide_migration_for_a_matching_legacy_install() {
                 "[skills.\"demo\"] in ancestor lock `{}`",
                 parent_lock.display()
             )),
-            "{hint}"
+            "expected ancestor lock {parent_lock:?} in {hint}"
         );
-        assert!(hint.contains(&installed.display().to_string()), "{hint}");
+        assert!(
+            hint.contains(&installed.display().to_string()),
+            "expected install {installed:?} in {hint}"
+        );
         assert!(
             hint.contains("Verify which project owns this entry"),
             "{hint}"
@@ -334,11 +351,14 @@ fn skills_list_and_remove_guide_migration_for_a_matching_legacy_install() {
                 "move the complete skill table to `{}`",
                 child_lock.display()
             )),
-            "{hint}"
+            "expected destination {child_lock:?} in {hint}"
         );
         assert!(hint.contains("osdk skills remove demo"), "{hint}");
     }
-    assert!(!String::from_utf8_lossy(&list.stdout).contains("found in project agent directories"));
+    assert!(
+        !String::from_utf8_lossy(&list.stdout).contains("found in project agent directories"),
+        "{list:?}"
+    );
     assert_eq!(
         std::fs::read(installed.join("SKILL.md")).unwrap(),
         DEMO_SKILL.as_bytes()
@@ -407,11 +427,12 @@ fn skills_list_and_remove_report_local_unlocked_skills_before_ancestor_entries()
         );
         assert!(
             message.contains(&installed.display().to_string()),
-            "{message}"
+            "expected install {installed:?} in {message}"
         );
     }
     for output in [&list.stdout, &list.stderr, &remove.stderr] {
-        assert!(!String::from_utf8_lossy(output).contains("ancestor lock"));
+        let message = String::from_utf8_lossy(output);
+        assert!(!message.contains("ancestor lock"), "{message}");
     }
     assert_eq!(
         std::fs::read(installed.join("SKILL.md")).unwrap(),
