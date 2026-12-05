@@ -889,9 +889,9 @@ pub enum AndroidLicensesCommand {
     },
     /// List which licenses are currently recorded as accepted.
     Status,
-    /// Write the recorded acceptances into an SDK root for Gradle to reuse.
+    /// Merge recorded acceptances into an SDK root for Gradle to reuse.
     Export {
-        /// Destination SDK root; its `licenses/` directory is created.
+        /// Destination SDK root whose `licenses/` directory receives the records.
         #[arg(long, value_name = "DIR")]
         sdk_root: std::path::PathBuf,
     },

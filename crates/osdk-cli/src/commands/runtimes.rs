@@ -352,26 +352,22 @@ pub(crate) async fn android_licenses(app: &App, command: AndroidLicensesCommand)
             Ok(())
         }
         AndroidLicensesCommand::Export { sdk_root: dest } => {
-            let source = sdk_root.join(license::LICENSES_DIR);
-            let target = dest.join(license::LICENSES_DIR);
-            let entries = std::fs::read_dir(&source).map_err(|error| {
-                anyhow!("no recorded licenses at {}: {error}", source.display())
-            })?;
-            std::fs::create_dir_all(&target)?;
-            let mut copied = 0usize;
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
+            match license::export(&sdk_root, &dest)? {
+                license::ExportOutcome::AlreadyManaged => {
+                    println!("destination is the managed Android SDK, so no export is needed");
                 }
-                let to = target.join(entry.file_name());
-                std::fs::copy(&path, &to)?;
-                copied += 1;
+                license::ExportOutcome::Exported { records, aliased } => {
+                    println!(
+                        "exported {records} license record(s) to {}",
+                        dest.join(license::LICENSES_DIR).display()
+                    );
+                    if aliased > 0 {
+                        println!(
+                            "skipped {aliased} license record(s) already pointing to the managed Android SDK"
+                        );
+                    }
+                }
             }
-            println!(
-                "exported {copied} license record(s) to {}",
-                target.display()
-            );
             Ok(())
         }
     }

@@ -145,8 +145,15 @@ osdk android licenses export --sdk-root /path/to/sdk
 
 Acceptance is recorded at `<installs>/android-sdk/licenses/<license id>`, whose
 contents are the SHA-1 of the full agreement text — the same format the official
-tooling and Gradle/AGP read. Exporting that directory lets Gradle reuse your
-acceptance instead of prompting again.
+tooling and Gradle/AGP read. Point Gradle at the destination SDK to reuse the
+exported acceptance records.
+
+Export merges digests by license ID. It keeps the destination's existing
+digests and appends only missing ones, ignoring ASCII case when comparing
+digests. License files found only in the destination are left as they are. If
+the destination SDK root or its `licenses/` directory points to the
+corresponding managed directory, including through a directory link, osdk
+reports that no export is needed.
 
 The digest is always computed live from the **current** manifest. The fixed
 hashes circulating in community guides and CI recipes are snapshots of older
