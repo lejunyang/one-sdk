@@ -516,6 +516,14 @@ Undeclared `sources`, or declared sources that match no files at all, never coun
 as fresh: a predicate that matches nothing is vacuously true, which would dress
 up "nothing was checked" as "nothing changed".
 
+Python `requirements.txt` files often pull in others with `-r`/`-c`. osdk folds
+those local referenced files into the freshness decision, so editing only
+`requirements/base.txt` or `constraints.txt` reinstalls instead of reporting
+"up to date" because the entry file did not change. When a reference is a remote
+URL or a `${VAR}` path, osdk neither fetches it nor expands it: the decision is
+stale, `osdk deps --explain` explains why under `tracked inputs incomplete`, and
+`--force` still runs it.
+
 `deps.<provider>.run` also overrides built-in commands; use an argv array such as `run = ["pnpm", "install", "--offline"]` to preserve argument boundaries. Overrides require trust and cannot guarantee frozen installation or disabled scripts; an override that invokes a package manager still gets its registry from `registries` (see [Changing the registry](#changing-the-registry)). `timeout = "5m"` bounds each command and its process tree. `outputs = []` disables output tracking. Legacy source fields have been removed; see migration below.
 
 ### Per-project dependencies

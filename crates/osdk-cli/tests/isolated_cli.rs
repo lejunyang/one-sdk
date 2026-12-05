@@ -11026,6 +11026,110 @@ fn pip_requirements_resolves_the_transitive_closure() {
     );
 }
 
+/// The reference closure is visible, and when it cannot be followed the
+/// provider is stale rather than hashing a partial set that could look fresh.
+///
+/// A requirements file can pull in another with `-r`/`-c`; uv reads it, so it
+/// is an input. `--explain` must show the derived file, and a remote or
+/// `${VAR}` reference (unreadable offline) must surface a stale reason instead
+/// of being ignored.
+#[test]
+fn pip_requirements_explain_lists_tracked_inputs_and_incomplete_closure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("requirements")).unwrap();
+    std::fs::write(project.join("osdk.toml"), "[deps.pip-requirements]\n").unwrap();
+    std::fs::write(
+        project.join("requirements.txt"),
+        "-r requirements/base.txt\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("requirements/base.txt"), "aiohttp==3.14.3\n").unwrap();
+
+    let output = run_isolated_in(root, &project, &["deps", "--list", "--explain"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let normalized_stdout = stdout.replace("\\\\", "/").replace('\\', "/");
+    assert!(stdout.contains("tracked inputs:"), "{stdout}");
+    assert!(
+        normalized_stdout.contains("requirements/base.txt"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
+
+    std::fs::write(
+        project.join("requirements.txt"),
+        "-r https://example.invalid/req.txt\n",
+    )
+    .unwrap();
+    let output = run_isolated_in(root, &project, &["deps", "--list", "--explain"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stale"), "{stdout}");
+    assert!(stdout.contains("tracked inputs incomplete"), "{stdout}");
+    assert!(
+        stdout.contains("requirements reference closure is incomplete"),
+        "{stdout}"
+    );
+}
+
+/// A custom command that invokes uv reads the same requirements closure as the
+/// built-in Python provider. The adapter is selected from the executable, not
+/// from the provider name, so `--explain` must expose nested inputs and refuse a
+/// fresh decision when the closure cannot be followed.
+#[test]
+fn custom_uv_run_tracks_requirements_reference_closure() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("requirements")).unwrap();
+    let config = project.join("osdk.toml");
+    std::fs::write(
+        &config,
+        "[deps.python-install]\nrun = [\"uv\", \"pip\", \"install\", \"-r\", \"requirements.txt\"]\nsources = [\"requirements.txt\"]\noutputs = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("requirements.txt"),
+        "-r requirements/base.txt\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("requirements/base.txt"), "idna==3.10\n").unwrap();
+    let trusted = config.display().to_string();
+
+    let output = run_isolated_in_with_env(
+        root,
+        &project,
+        &["deps", "--list", "--explain"],
+        &[("OSDK_TRUSTED_CONFIG_PATHS", trusted.as_str())],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let normalized_stdout = stdout.replace("\\\\", "/").replace('\\', "/");
+    assert!(
+        normalized_stdout.contains("requirements/base.txt"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
+
+    std::fs::write(
+        project.join("requirements.txt"),
+        "-c ${CONSTRAINTS_DIR}/constraints.txt\n",
+    )
+    .unwrap();
+    let output = run_isolated_in_with_env(
+        root,
+        &project,
+        &["deps", "--list", "--explain"],
+        &[("OSDK_TRUSTED_CONFIG_PATHS", trusted.as_str())],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stale"), "{stdout}");
+    assert!(stdout.contains("tracked inputs incomplete"), "{stdout}");
+}
+
 /// The whole reason `--verify` exists: freshness reports fresh while the
 /// environment is broken.
 ///
