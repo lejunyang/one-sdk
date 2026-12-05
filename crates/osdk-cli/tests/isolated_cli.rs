@@ -11058,6 +11058,32 @@ fn pip_requirements_explain_lists_tracked_inputs_and_incomplete_closure() {
     );
     assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
 
+    // A `file:` URI names the same local file through URL syntax. It must be
+    // resolved to that file, not joined onto the project as a `file:/...` path
+    // that never exists (which left the real contents out of the fingerprint).
+    let base = project.join("requirements/base.txt");
+    let text = base.to_string_lossy().replace('\\', "/");
+    let uri = if text.starts_with('/') {
+        format!("file:{text}")
+    } else {
+        format!("file:///{text}")
+    };
+    std::fs::write(project.join("requirements.txt"), format!("-r {uri}\n")).unwrap();
+    let output = run_isolated_in(root, &project, &["deps", "--list", "--explain"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let normalized_stdout = stdout.replace("\\\\", "/").replace('\\', "/");
+    assert!(stdout.contains("tracked inputs:"), "{stdout}");
+    assert!(
+        normalized_stdout.contains("requirements/base.txt"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("file:"),
+        "the URI must resolve to a path: {stdout}"
+    );
+    assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
+
     std::fs::write(
         project.join("requirements.txt"),
         "-r https://example.invalid/req.txt\n",
