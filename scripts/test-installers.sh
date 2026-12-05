@@ -7,6 +7,20 @@ server_pid=
 lock_holder_pid=
 binaries=(osdk osdk-shim)
 
+# `osdk run installers` puts osdk's shims first on PATH. The loopback server
+# starts after HOME and the OSDK_* directories point at the isolated test root,
+# where a shim cannot resolve its real interpreter. Prefer the first python3
+# that is not an osdk shim so the task works both directly and under osdk run.
+python_bin=
+while IFS= read -r candidate; do
+  case $candidate in
+    */shims/*) continue ;;
+  esac
+  python_bin=$candidate
+  break
+done < <(type -ap python3 2>/dev/null || true)
+[[ -n "$python_bin" ]] || python_bin=python3
+
 cleanup() {
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
@@ -241,7 +255,7 @@ write_checksum \
   "$missing_asset_dir/SHA256SUMS"
 
 port=$((20000 + RANDOM % 20000))
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$test_root/http" \
+"$python_bin" -m http.server "$port" --bind 127.0.0.1 --directory "$test_root/http" \
   >"$test_root/http.log" 2>&1 &
 server_pid=$!
 for _ in {1..50}; do
