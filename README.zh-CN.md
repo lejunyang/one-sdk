@@ -732,6 +732,10 @@ junction），载荷只存一份。卸载时会先删链接再删载荷——顺
 对模拟器和 Gradle 的存在性检查依然回答"在"。`sdk-root show` 会报告悬空链接，
 `repair` 负责清除。
 
+`platform-tools`、`emulator` 这类共享名只有一个入口，指向最后安装的版本。卸载旧版本时，
+只移除指向该版本的入口；仍指向另一个已安装版本的入口会保留，SDK 根下的 `adb` 继续可用。
+只有卸载入口所指向的那个版本时，入口才会被清掉。
+
 Android 包本身不含 JDK，因此 `sdkmanager`、`avdmanager`、`d8` 等基于 jar 的工具
 会在你未自行设置 `JAVA_HOME` 时使用 osdk 管理的 `java`（由 osdk 激活导出的旧值会按当前
 目录重算，不会让一个项目的 JDK 驱动另一个项目）。用 `osdk install java` 装一个即可。

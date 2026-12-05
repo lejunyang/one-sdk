@@ -643,6 +643,14 @@ existence checks the emulator, `avdmanager` and Gradle's `sdk.dir` make — so t
 package looks installed and fails deeper in, with an error pointing at the SDK
 rather than at the uninstall.
 
+Uninstall removes only the entry **the version being removed owns**.
+`platform-tools` and `emulator` share one fixed directory name in the SDK root,
+and with several versions installed it points at the last one installed.
+Uninstalling an older version leaves the entry alone when it still points at
+another installed version, so `adb` under the SDK root keeps running; only
+uninstalling the version the entry points at clears it. A real directory, and an
+entry pointing outside osdk's install directories, are likewise left in place.
+
 A real directory osdk did not create is never removed by either path; it is
 reported instead, since it is either `sdkmanager`'s own copy or your data.
 
