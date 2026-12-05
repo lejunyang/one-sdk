@@ -9,6 +9,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Same reason as in ci.yml: the crates.io mirror in .cargo/config.toml sometimes stalls from hosted runners.
+  CARGO_NET_RETRY: "10"
 
 jobs:
   prepare:
