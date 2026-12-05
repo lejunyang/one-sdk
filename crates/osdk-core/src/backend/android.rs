@@ -673,7 +673,15 @@ impl AndroidBackend {
             return same_path(&link_real, &target_real);
         }
         match std::fs::read_link(link) {
-            Ok(stored) => same_path(&stored, target),
+            // The entry stores its target as it was written. A Windows junction
+            // is written with the canonical path, while `target` is spelled the
+            // way the data directory was configured (an 8.3 short name, or a
+            // directory reached through another link). With the payload gone
+            // the whole path can no longer be canonicalized, so compare against
+            // `target` resolved as far as it still exists as well.
+            Ok(stored) => {
+                same_path(&stored, target) || same_path(&stored, &resolve_existing_prefix(target))
+            }
             Err(error) => {
                 tracing::warn!(
                     path = %link.display(),
@@ -1454,6 +1462,31 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// `path` with its nearest existing ancestor canonicalized and the missing
+/// components appended as written.
+///
+/// What a path that no longer exists would have canonicalized to while it did,
+/// as long as the missing part held no links of its own.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(real) = dunce::canonicalize(current) {
+            return missing
+                .iter()
+                .rev()
+                .fold(real, |resolved, part| resolved.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_os_string());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// The identity Windows uses when deciding whether two spellings name one path.
 #[cfg(windows)]
 fn windows_path_key(path: &Path) -> String {
@@ -1850,6 +1883,40 @@ mod tests {
             &ctx,
             "platform-tools",
             "37.0.1"
+        ));
+        assert!(link.symlink_metadata().is_err());
+    }
+
+    /// Measured on a hosted Windows runner: the temp directory is spelled with an
+    /// 8.3 short name, the junction stores the long canonical target, and once
+    /// the payload was gone the version that owned the entry no longer
+    /// recognized it. A data directory reached through another link has the
+    /// same two spellings on any machine.
+    #[test]
+    fn a_dangling_entry_is_recognized_when_the_data_directory_has_another_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = temp.path().join("alias");
+        symlink_dir(&real, &alias).unwrap();
+        let ctx = test_ctx(&alias);
+        let root = AndroidBackend::sdk_root(&ctx);
+        std::fs::create_dir_all(&root).unwrap();
+        let link = root.join("platform-tools");
+
+        let old = install_payload(&ctx, "platform-tools", "36.0.2", "old");
+        symlink_dir(&old, &link).unwrap();
+        std::fs::remove_dir_all(&old).unwrap();
+        assert!(!link.exists(), "precondition: the entry is dangling");
+
+        assert!(
+            !AndroidBackend::unlink_from_sdk_root(&ctx, "platform-tools", "37.0.1"),
+            "a version that never owned the entry still leaves it"
+        );
+        assert!(AndroidBackend::unlink_from_sdk_root(
+            &ctx,
+            "platform-tools",
+            "36.0.2"
         ));
         assert!(link.symlink_metadata().is_err());
     }
