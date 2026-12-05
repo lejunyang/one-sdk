@@ -734,9 +734,10 @@ changed".
 files a requirements or constraint file pulls in with `-r`/`-c`. They are not on
 the command line, but uv reads them. Freshness resolves each reference relative
 to the file that names it and folds the closure into the hash, so editing a file
-one or more levels down is stale. `-` (stdin) is ignored; remote URLs and
-`${VAR}` paths are neither fetched nor interpolated -- the closure is marked
-incomplete, the provider is stale, and `--explain` prints the reason under
+one or more levels down is stale. `-` (stdin), remote URLs, and `${VAR}` paths
+cannot be resolved during the check: stdin is not consumed, and the others are
+neither fetched nor interpolated -- the closure is marked incomplete, the
+provider is stale, and `--explain` prints the reason under
 `tracked inputs incomplete`. Running the installer once more is cheaper than
 claiming "up to date" from an incomplete input list. A missing referenced file
 stays in the hash (the zero-byte marker); an unreadable one is dropped from the
