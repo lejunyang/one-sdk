@@ -73,6 +73,14 @@ one. Everything outside it is preserved, and the original file is first backed
 up as `<startup file>.osdk-backup`. Delete the whole block to remove the
 integration.
 
+If an existing block's markers are not a matching pair or are out of order (for
+example a `# >>> osdk initialize >>>` line with no closing marker), the
+installer fails before backing up or rewriting that startup file, names the
+file and the missing or misplaced marker, and leaves that file and any existing
+backup byte-for-byte unchanged. The binary installation has already completed
+by then; if you selected several shells, startup files configured before the
+failing one keep their changes. Fix the markers and rerun.
+
 ### Activating the shell you are in
 
 Writing a startup file only affects new shells. The Windows installer also
