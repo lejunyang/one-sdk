@@ -7,6 +7,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # .cargo/config.toml points crates.io at a mirror that is fast for contributors in China. From the
+  # hosted runners it sometimes stops answering for a minute or two, and cargo's default of 3 retries
+  # (30 seconds each) then fails the job on a download. The source replacement itself cannot be
+  # overridden from the environment, so give the mirror more tries.
+  CARGO_NET_RETRY: "10"
   # Fail the build on warnings so clippy/rustc lints stay clean.
   RUSTFLAGS: -D warnings
 
