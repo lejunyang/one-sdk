@@ -476,6 +476,61 @@ try {
         }
     }
 
+    # Run the real install.ps1 as its own process so a rejected profile is
+    # proven by the installer's exit code. Catching an in-process exception
+    # would pass even if the script only threw without setting a failure code.
+    function Invoke-InstallerProcess {
+        param(
+            [Parameter(Mandatory)][string]$ShellHome,
+            [Parameter(Mandatory)][string]$InstallDir
+        )
+
+        $pwshPath = (Get-Process -Id $PID).Path
+        $savedProfile = $env:USERPROFILE
+        $savedSetup = $env:OSDK_SETUP_SHELLS
+        $savedConfig = $env:OSDK_CONFIG_DIR
+        $savedData = $env:OSDK_DATA_DIR
+        $savedCache = $env:OSDK_CACHE_DIR
+        $savedPreference = $ErrorActionPreference
+        try {
+            $env:USERPROFILE = $ShellHome
+            $env:OSDK_SETUP_SHELLS = ""
+            $env:OSDK_CONFIG_DIR = ""
+            $env:OSDK_DATA_DIR = ""
+            $env:OSDK_CACHE_DIR = ""
+            # Native stderr must not become a terminating error before the
+            # exit code can be read.
+            $ErrorActionPreference = "Continue"
+            $arguments = @(
+                "-NoProfile", "-File", $installer,
+                "-Version", "9.8.7",
+                "-Target", $script:target,
+                "-BaseUrl", $baseUrl,
+                "-Repository", "example/one-sdk",
+                "-InstallDir", $InstallDir,
+                "-Shells", "pwsh",
+                "-AcceptDefaults"
+            )
+            $lines = @(& $pwshPath @arguments 2>&1 | ForEach-Object { [string]$_ })
+            $exitCode = $LASTEXITCODE
+            # The rejection is the expected result and has been read. Left in
+            # place, it becomes this script's own exit status when no later
+            # native command runs: CI ends the step with `exit $LASTEXITCODE`.
+            $global:LASTEXITCODE = 0
+        } finally {
+            $env:USERPROFILE = $savedProfile
+            $env:OSDK_SETUP_SHELLS = $savedSetup
+            $env:OSDK_CONFIG_DIR = $savedConfig
+            $env:OSDK_DATA_DIR = $savedData
+            $env:OSDK_CACHE_DIR = $savedCache
+            $ErrorActionPreference = $savedPreference
+        }
+        return [pscustomobject]@{
+            ExitCode = $exitCode
+            Output = ($lines -join "`n")
+        }
+    }
+
     function Assert-ManagedBlock {
         param([Parameter(Mandatory)][string]$ProfilePath)
 
@@ -589,6 +644,96 @@ try {
     if (-not ([System.IO.File]::ReadAllText($rerunProfile)).Contains("USER_SENTINEL")) {
         throw "Rerunning the installer discarded the user's own profile lines."
     }
+
+    # A malformed existing block must be rejected before the profile is backed
+    # up or overwritten. The alternative is worse than a failed reinstall: the
+    # block stripper silently drops everything after an unterminated start
+    # marker, so a "successful" rerun can delete the user's own settings.
+    function Assert-MalformedProfileRejected {
+        param(
+            [Parameter(Mandatory)][string]$CaseName,
+            [Parameter(Mandatory)][string]$Marker,
+            [Parameter(Mandatory)][string[]]$Lines,
+            [switch]$WithBackup
+        )
+
+        $caseHome = New-ShellHome "malformed-$CaseName"
+        $caseProfile = Join-Path $caseHome "Documents\PowerShell\Microsoft.PowerShell_profile.ps1"
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $caseProfile) | Out-Null
+        [System.IO.File]::WriteAllText(
+            $caseProfile,
+            (($Lines -join "`r`n") + "`r`n"),
+            [System.Text.UTF8Encoding]::new($false)
+        )
+        $before = [System.IO.File]::ReadAllBytes($caseProfile)
+        $backupPath = "$caseProfile.osdk-backup"
+        $backupBefore = $null
+        if ($WithBackup) {
+            [System.IO.File]::WriteAllText(
+                $backupPath,
+                "PREVIOUS BACKUP`r`n",
+                [System.Text.UTF8Encoding]::new($false)
+            )
+            $backupBefore = [System.IO.File]::ReadAllBytes($backupPath)
+        }
+
+        $result = Invoke-InstallerProcess -ShellHome $caseHome `
+            -InstallDir (Join-Path $testRoot "malformed-$CaseName-bin")
+        if ($null -eq $result.ExitCode -or $result.ExitCode -eq 0) {
+            throw "Installer exited $($result.ExitCode) for a malformed managed block ($CaseName)."
+        }
+        # PowerShell wraps long error lines at the console width, so compare the
+        # captured output with whitespace removed instead of assuming one line.
+        $flatOutput = $result.Output -replace '\s+', ''
+        if (-not $flatOutput.Contains(($caseProfile -replace '\s+', ''))) {
+            throw "Installer error for $CaseName did not name ${caseProfile}: $($result.Output)"
+        }
+        if (-not $flatOutput.Contains(($Marker -replace '\s+', ''))) {
+            throw "Installer error for $CaseName did not name marker ${Marker}: $($result.Output)"
+        }
+        $after = [System.IO.File]::ReadAllBytes($caseProfile)
+        if ($before.Length -ne $after.Length) {
+            throw "Installer rewrote $caseProfile while rejecting $CaseName."
+        }
+        for ($index = 0; $index -lt $before.Length; $index++) {
+            if ($before[$index] -ne $after[$index]) {
+                throw "Installer rewrote $caseProfile while rejecting $CaseName."
+            }
+        }
+        if ($WithBackup) {
+            $backupAfter = [System.IO.File]::ReadAllBytes($backupPath)
+            if ($backupBefore.Length -ne $backupAfter.Length) {
+                throw "Installer rewrote $backupPath while rejecting $CaseName."
+            }
+            for ($index = 0; $index -lt $backupBefore.Length; $index++) {
+                if ($backupBefore[$index] -ne $backupAfter[$index]) {
+                    throw "Installer rewrote $backupPath while rejecting $CaseName."
+                }
+            }
+        } elseif (Test-Path -LiteralPath $backupPath) {
+            throw "Installer backed up $caseProfile while rejecting $CaseName."
+        }
+        if ($flatOutput.Contains("Configured")) {
+            throw "Installer reported success for a malformed block ($CaseName)."
+        }
+    }
+
+    # Start marker with no end marker: everything after it is user content the
+    # old stripper would have dropped.
+    Assert-MalformedProfileRejected -CaseName "missing-end" -Marker $endMarker `
+        -Lines @($beginMarker, '$env:USER_AFTER_BLOCK = ''1''')
+    # End marker with no start marker.
+    Assert-MalformedProfileRejected -CaseName "missing-begin" -Marker $beginMarker `
+        -Lines @('$env:USER_BEFORE_BLOCK = ''1''', $endMarker)
+    # Markers present but in the wrong order.
+    Assert-MalformedProfileRejected -CaseName "reversed-markers" -Marker $endMarker `
+        -Lines @($endMarker, '$env:USER_BETWEEN_MARKERS = ''1''', $beginMarker)
+    # Duplicate start markers with one end marker.
+    Assert-MalformedProfileRejected -CaseName "duplicate-begin" -Marker $endMarker `
+        -Lines @($beginMarker, $beginMarker, '$env:USER_DUPLICATE = ''1''', $endMarker)
+    # An existing backup from an earlier successful run must survive unchanged.
+    Assert-MalformedProfileRejected -CaseName "missing-end-backup" -Marker $endMarker `
+        -Lines @($beginMarker, '$env:USER_AFTER_BLOCK = ''1''') -WithBackup
 
     # -NoModifyShell installs binaries only.
     $noneHome = New-ShellHome none

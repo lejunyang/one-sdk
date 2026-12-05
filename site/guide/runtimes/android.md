@@ -130,7 +130,11 @@ osdk android licenses export --sdk-root /path/to/sdk
 ```
 
 接受记录写在 `<installs>/android-sdk/licenses/<协议 id>`，内容是协议全文的 SHA-1，
-与官方工具及 Gradle / AGP 的格式一致。导出后把该目录交给 Gradle 即可避免重复提示。
+与官方工具及 Gradle / AGP 的格式一致。把导出目标 SDK 交给 Gradle 即可复用接受记录。
+
+导出会按许可 ID 合并摘要，保留目标已有记录，只追加缺少的摘要。摘要按 ASCII 大小写
+不敏感去重，只有目标才有的许可文件原样保留。如果目标 SDK 根或其 `licenses/`
+目录（包括经目录链接访问）指向托管 SDK 的对应目录，osdk 会提示无需导出。
 
 摘要始终从**当前**清单实时计算。社区与 CI 配方中流传的固定哈希是旧版协议文本的
 快照，Google 修订措辞后即失效；osdk 不硬编码这些值。因此协议文本更新后，旧的接受
