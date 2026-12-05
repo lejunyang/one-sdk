@@ -28,6 +28,10 @@ osdk android sdk-root repair
 `show` 显示共享 SDK root 与预期条目；`repair` 为已安装包重写 Google 工具读取的
 `package.xml` 索引。
 
+`platform-tools` 和 `emulator` 在共享 root 下共用一个固定入口，多版本并存时指向最后
+安装的版本。`osdk uninstall` 只移除指向被卸载版本的入口；入口仍指向其他已安装版本
+时保留，SDK root 下的 `adb` 继续可用。卸载入口实际指向的版本才清空它。
+
 ## avd
 
 ```bash
