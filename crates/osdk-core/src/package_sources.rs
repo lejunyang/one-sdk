@@ -622,9 +622,10 @@ const MAX_REFERENCE_CLOSURE_FILES: usize = 64;
 /// nested file left the run looking fresh and skipped the install, so the old
 /// environment stayed in place behind a success exit code.
 ///
-/// References that cannot be followed locally (remote URLs, `${VAR}` paths) are
-/// reported as incomplete instead of guessed at. Missing files stay in the set:
-/// the fingerprint's zero-byte marker makes their later appearance stale.
+/// References that cannot be followed locally (standard input, remote URLs,
+/// `${VAR}` paths) are reported as incomplete instead of guessed at. Missing
+/// files stay in the set: the fingerprint's zero-byte marker makes their later
+/// appearance stale.
 pub fn invocation_files(cwd: &Path, program: &str, args: &[String]) -> InvocationInputs {
     let program = adapter_program(program);
     let mut paths = Vec::new();
@@ -716,7 +717,6 @@ impl RequirementsTraversal<'_> {
         deduplicate: bool,
     ) {
         match classify_reference(value) {
-            ReferenceKind::Ignore => {}
             ReferenceKind::Local => {
                 // Keep the path uv will actually open. Lexically rewriting `..`
                 // before I/O changes filesystem resolution when an earlier
@@ -802,17 +802,20 @@ impl RequirementsVisited {
 }
 
 enum ReferenceKind {
-    /// `-` (stdin) and the like: nothing on disk to track.
-    Ignore,
     /// A local path that can be read and followed.
     Local,
-    /// A reference that cannot be resolved without network or interpolation.
+    /// A reference that cannot be resolved without network, interpolation, or
+    /// consuming the installer's standard input.
     Unresolvable(String),
 }
 
 fn classify_reference(value: &str) -> ReferenceKind {
     if value == "-" {
-        return ReferenceKind::Ignore;
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file comes from standard input; its contents cannot be \
+             tracked before execution"
+                .into(),
+        );
     }
     if value.contains("://") {
         return ReferenceKind::Unresolvable(
@@ -2248,17 +2251,31 @@ mod invocation_tests {
         }
     }
 
-    /// CRLF line endings are what uv accepts, and `-r -` names stdin, which has
-    /// nothing on disk to hash. Neither may be mistaken for an untracked file.
+    /// CRLF line endings are what uv accepts and must not hide a local include.
     #[test]
-    fn crlf_references_are_tracked_and_stdin_is_ignored() {
+    fn crlf_references_are_tracked() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path();
-        std::fs::write(p.join("requirements.txt"), "-r base.txt\r\n-r -\r\n").unwrap();
+        std::fs::write(p.join("requirements.txt"), "-r base.txt\r\n").unwrap();
         std::fs::write(p.join("base.txt"), "osdk-deps-probe==1.0\r\n").unwrap();
         let inputs = invocation_files(p, "uv", &requirements_args());
         assert!(inputs.incomplete.is_none(), "{inputs:?}");
         assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
+    }
+
+    /// `-r -` is dynamic input. Freshness must not consume stdin while deciding,
+    /// but it also must not call a closure complete when those bytes are absent.
+    #[test]
+    fn stdin_reference_is_incomplete_without_being_tracked_as_a_file() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        std::fs::write(p.join("requirements.txt"), "-r -\n").unwrap();
+        let inputs = invocation_files(p, "uv", &requirements_args());
+        assert_eq!(
+            inputs.incomplete.as_deref(),
+            Some("a referenced requirements file comes from standard input; its contents cannot be tracked before execution"),
+            "{inputs:?}"
+        );
         assert!(
             !inputs.files.iter().any(|path| path.ends_with("-")),
             "stdin is not a file: {inputs:?}"

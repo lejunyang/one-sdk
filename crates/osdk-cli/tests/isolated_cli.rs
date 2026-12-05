@@ -11072,6 +11072,14 @@ fn pip_requirements_explain_lists_tracked_inputs_and_incomplete_closure() {
         stdout.contains("requirements reference closure is incomplete"),
         "{stdout}"
     );
+
+    std::fs::write(project.join("requirements.txt"), "-r -\n").unwrap();
+    let output = run_isolated_in(root, &project, &["deps", "--list", "--explain"]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stale"), "{stdout}");
+    assert!(stdout.contains("tracked inputs incomplete"), "{stdout}");
+    assert!(stdout.contains("standard input"), "{stdout}");
 }
 
 /// A custom command that invokes uv reads the same requirements closure as the
