@@ -608,9 +608,12 @@ pub struct InvocationInputs {
     pub incomplete: Option<String>,
 }
 
-/// Backstop for the requirements reference closure. The closure converges by
-/// de-duplicating paths, so this only guards against a pathological fan-out.
-/// Exceeding it makes the result incomplete rather than silently truncating it.
+/// Cap on cumulative requirements-file tracking, including the command-line
+/// entry files. uv gives every command-line entry its own visited sets and
+/// keeps requirements and constraints in separate sets, so a file reachable
+/// from two entries or from both categories is read and counted again. This
+/// bounds total tracking work, not the number of distinct files; exceeding it
+/// makes the result incomplete rather than silently truncating it.
 const MAX_REFERENCE_CLOSURE_FILES: usize = 64;
 
 /// Explicit invocation files supplement the broad fingerprint inventory. This
@@ -741,7 +744,8 @@ impl RequirementsTraversal<'_> {
         if *self.tracked_files >= MAX_REFERENCE_CLOSURE_FILES {
             self.incomplete.get_or_insert_with(|| {
                 format!(
-                    "requirements reference closure exceeds {MAX_REFERENCE_CLOSURE_FILES} files"
+                    "requirements reference closure exceeds {MAX_REFERENCE_CLOSURE_FILES} tracked \
+                     file visits (command-line entries and repeated files count each time)"
                 )
             });
             return;
@@ -887,16 +891,15 @@ fn classify_file_uri(rest: &str) -> ReferenceKind {
                 .into(),
         );
     }
-    let decoded = match percent_decode(path).and_then(|bytes| String::from_utf8(bytes).ok()) {
-        Some(decoded) => decoded,
-        None => {
-            return ReferenceKind::Unresolvable(
+    let decoded =
+        match percent_decode(path).and_then(|bytes| String::from_utf8(bytes).ok()) {
+            Some(decoded) => decoded,
+            None => return ReferenceKind::Unresolvable(
                 "a referenced requirements file URL is not valid UTF-8 after percent-decoding; \
                  its contents cannot be tracked"
                     .into(),
-            )
-        }
-    };
+            ),
+        };
     ReferenceKind::LocalUri(file_uri_local_path(decoded))
 }
 
@@ -2392,7 +2395,10 @@ mod invocation_tests {
         assert!(inputs.incomplete.is_none(), "{inputs:?}");
         assert!(inputs.files.contains(&base), "{inputs:?}");
         assert!(
-            !inputs.files.iter().any(|path| path.to_string_lossy().contains("file:")),
+            !inputs
+                .files
+                .iter()
+                .any(|path| path.to_string_lossy().contains("file:")),
             "the URI itself is not a path: {inputs:?}"
         );
     }
@@ -2439,7 +2445,9 @@ mod invocation_tests {
         let p = t.path();
         std::fs::write(p.join("requirements.txt"), "-r file:base.txt\n").unwrap();
         let inputs = invocation_files(p, "uv", &requirements_args());
-        let reason = inputs.incomplete.expect("a relative file URL is incomplete");
+        let reason = inputs
+            .incomplete
+            .expect("a relative file URL is incomplete");
         assert!(reason.contains("relative"), "{reason}");
     }
 
@@ -2495,8 +2503,8 @@ mod invocation_tests {
         );
     }
 
-    /// A pathological fan-out stops at the documented cap and reports the
-    /// closure as incomplete instead of silently hashing a truncated set.
+    /// The cumulative tracking cap stops the walk and reports the closure as
+    /// incomplete instead of silently hashing a truncated set.
     #[test]
     fn reference_closure_limit_is_reported_as_incomplete() {
         let t = tempfile::tempdir().unwrap();

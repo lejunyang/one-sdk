@@ -746,9 +746,15 @@ resolved to the local file and hashed; a relative path or a non-local host is
 marked incomplete instead of guessed at. A missing referenced file
 stays in the hash (the zero-byte marker); an unreadable one is dropped from the
 hash and marked incomplete instead of turning every deps command into an I/O
-error. The closure de-duplicates paths to converge on cycles and is capped at 64
-files. The `tracked inputs` line in `--explain` lists these derived inputs (paths
-only, never contents).
+error. The closure de-duplicates by lexical path key within each command-line
+entry and each requirements/constraint category, which converges on cycles; the
+entry files count too. A file shared by two command-line entries, or reached
+from both a requirements and a constraint traversal, is read and counted again,
+so the cap is 64 cumulative file visits, not 64 distinct files. Exceeding it
+marks the closure incomplete and stale rather than silently truncating it. The
+path read keeps its original spelling; only the visited key is normalized. The
+`tracked inputs` line in `--explain` lists these derived inputs (paths only,
+never contents).
 
 ## What the lock records
 
