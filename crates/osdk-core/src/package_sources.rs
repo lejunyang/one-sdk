@@ -626,9 +626,9 @@ const MAX_REFERENCE_CLOSURE_FILES: usize = 64;
 /// environment stayed in place behind a success exit code.
 ///
 /// References that cannot be followed locally (standard input, remote URLs,
-/// `${VAR}` paths) are reported as incomplete instead of guessed at. Missing
-/// files stay in the set: the fingerprint's zero-byte marker makes their later
-/// appearance stale.
+/// `${VAR}` paths, `file:` URIs) are reported as incomplete instead of guessed
+/// at. Missing files stay in the set: the fingerprint's zero-byte marker makes
+/// their later appearance stale.
 pub fn invocation_files(cwd: &Path, program: &str, args: &[String]) -> InvocationInputs {
     let program = adapter_program(program);
     let mut paths = Vec::new();
@@ -725,10 +725,6 @@ impl RequirementsTraversal<'_> {
         // the path it reads or the parent used for nested references.
         let resolved = match classify_reference(value) {
             ReferenceKind::Local => base.join(value),
-            // A `file:` URI already names an absolute local path; joining it
-            // onto the containing file's directory would invent `file:/...`
-            // under the project, a path that never exists.
-            ReferenceKind::LocalUri(path) => path,
             ReferenceKind::Unresolvable(reason) => {
                 self.incomplete.get_or_insert(reason);
                 return;
@@ -809,10 +805,8 @@ impl RequirementsVisited {
 enum ReferenceKind {
     /// A path spelled directly, resolved relative to the file that names it.
     Local,
-    /// A `file:` URI already resolved to an absolute local path.
-    LocalUri(PathBuf),
-    /// A reference that cannot be resolved without network, interpolation, or
-    /// consuming the installer's standard input.
+    /// A reference that cannot be resolved without network, interpolation, URL
+    /// parsing, or consuming the installer's standard input.
     Unresolvable(String),
 }
 
@@ -824,12 +818,23 @@ fn classify_reference(value: &str) -> ReferenceKind {
                 .into(),
         );
     }
-    if let Some(rest) = value
+    // A `file:` URI names a local file through URL syntax. uv parses it as a
+    // URL (host, percent escapes, URL-root-relative paths), so joining the raw
+    // value onto the containing directory invents a `file:/...` path that never
+    // exists and keeps the real contents out of the fingerprint. Rather than
+    // reimplement that URL grammar here, treat every `file:` reference as an
+    // input we cannot follow: the closure is incomplete, the provider is stale,
+    // and the installer runs. This is conservative and never reports fresh from
+    // an input we did not actually hash.
+    if value
         .get(..5)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("file:"))
-        .map(|_| &value[5..])
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
     {
-        return classify_file_uri(rest);
+        return ReferenceKind::Unresolvable(
+            "a referenced requirements file is a file: URI; its contents cannot be tracked \
+             without URL resolution"
+                .into(),
+        );
     }
     if value.contains("://") {
         return ReferenceKind::Unresolvable(
@@ -845,106 +850,6 @@ fn classify_reference(value: &str) -> ReferenceKind {
         );
     }
     ReferenceKind::Local
-}
-
-/// Map a `file:` URI to the local path uv will read.
-///
-/// uv parses these as URLs, not paths: a `file://host/...` with a host other
-/// than empty/`localhost` is rejected outright, `%XX` escapes are decoded, and
-/// a relative `file:base.txt` is anchored at the URL root (`/base.txt`), not at
-/// the containing requirements file. Joining the raw URI onto the containing
-/// directory instead produced a `file:/...` path that never exists, so the real
-/// file's contents never entered the fingerprint.
-///
-/// Only the absolute, local-host form is followed here. A relative or
-/// non-local URI is reported as incomplete rather than guessed at, which keeps
-/// freshness conservative (stale) without pretending to know the platform root.
-fn classify_file_uri(rest: &str) -> ReferenceKind {
-    let path = if let Some(after) = rest.strip_prefix("//") {
-        let (authority, path) = after
-            .find('/')
-            .map_or((after, ""), |index| (&after[..index], &after[index..]));
-        if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
-            return ReferenceKind::Unresolvable(format!(
-                "a referenced requirements file URL names non-local host `{authority}`; \
-                 its contents cannot be tracked"
-            ));
-        }
-        if path.is_empty() {
-            "/"
-        } else {
-            path
-        }
-    } else {
-        rest
-    };
-    if path.is_empty() {
-        return ReferenceKind::Unresolvable(
-            "a referenced requirements file URL names no file; its contents cannot be tracked"
-                .into(),
-        );
-    }
-    if !path.starts_with('/') {
-        return ReferenceKind::Unresolvable(
-            "a referenced requirements file URL is relative; uv anchors it at the URL root, \
-             which cannot be mapped to a local path"
-                .into(),
-        );
-    }
-    let decoded =
-        match percent_decode(path).and_then(|bytes| String::from_utf8(bytes).ok()) {
-            Some(decoded) => decoded,
-            None => return ReferenceKind::Unresolvable(
-                "a referenced requirements file URL is not valid UTF-8 after percent-decoding; \
-                 its contents cannot be tracked"
-                    .into(),
-            ),
-        };
-    ReferenceKind::LocalUri(file_uri_local_path(decoded))
-}
-
-fn percent_decode(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let high = *bytes.get(index + 1)?;
-            let low = *bytes.get(index + 2)?;
-            decoded.push(hex_value(high)? << 4 | hex_value(low)?);
-            index += 3;
-        } else {
-            decoded.push(bytes[index]);
-            index += 1;
-        }
-    }
-    Some(decoded)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// A URL path is always `/`-separated and, on Windows, keeps a leading slash
-/// before the drive letter (`/C:/dir`). `url::Url::to_file_path` strips that
-/// slash; do the same so the hashed path matches what uv opens.
-fn file_uri_local_path(path: String) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let stripped = path.strip_prefix('/').filter(|rest| {
-            let mut chars = rest.chars();
-            matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
-        });
-        if let Some(rest) = stripped {
-            return PathBuf::from(rest);
-        }
-    }
-    PathBuf::from(path)
 }
 
 /// Lexical `.`/`..` normalization, without touching the filesystem. A path is
@@ -2377,88 +2282,42 @@ mod invocation_tests {
         assert!(inputs.files.contains(&p.join("base.txt")), "{inputs:?}");
     }
 
-    /// `file:` URIs name a local file through URL syntax. Joining the raw URI
-    /// onto the containing directory produced a `file:/...` path that never
-    /// existed, so the real file's contents never entered the fingerprint.
+    /// A `file:` URI names a local file through URL syntax, which freshness does
+    /// not resolve. Every form -- absolute, empty or `localhost` authority,
+    /// relative, percent-escaped, or non-local host -- must mark the closure
+    /// incomplete rather than be joined onto the project as a path that never
+    /// exists. The installer then runs every time instead of reporting fresh.
     #[test]
-    fn absolute_file_uri_references_are_tracked() {
+    fn file_uri_references_are_incomplete() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path();
         let base = p.join("base.txt");
         std::fs::write(&base, "osdk-deps-probe==1.0\n").unwrap();
-        std::fs::write(
-            p.join("requirements.txt"),
-            format!("-r {}\n", file_uri(&base)),
-        )
-        .unwrap();
-        let inputs = invocation_files(p, "uv", &requirements_args());
-        assert!(inputs.incomplete.is_none(), "{inputs:?}");
-        assert!(inputs.files.contains(&base), "{inputs:?}");
-        assert!(
-            !inputs
-                .files
-                .iter()
-                .any(|path| path.to_string_lossy().contains("file:")),
-            "the URI itself is not a path: {inputs:?}"
-        );
-    }
-
-    /// `%XX` escapes are URL syntax, not literal characters. The decoded path
-    /// is what uv opens, so that is what the fingerprint has to include.
-    #[test]
-    fn percent_encoded_file_uri_references_are_tracked() {
-        let t = tempfile::tempdir().unwrap();
-        let p = t.path();
-        let directory = p.join("a b");
-        std::fs::create_dir_all(&directory).unwrap();
-        let base = directory.join("base.txt");
-        std::fs::write(&base, "osdk-deps-probe==1.0\n").unwrap();
-        let uri = file_uri(&base).replace(' ', "%20");
-        std::fs::write(p.join("requirements.txt"), format!("-r {uri}\n")).unwrap();
-        let inputs = invocation_files(p, "uv", &requirements_args());
-        assert!(inputs.incomplete.is_none(), "{inputs:?}");
-        assert!(inputs.files.contains(&base), "{inputs:?}");
-    }
-
-    /// A file URL with a remote host is rejected by uv itself. Freshness cannot
-    /// read it either, so it must be incomplete rather than hashed as a path.
-    #[test]
-    fn non_local_file_uri_is_incomplete() {
-        let t = tempfile::tempdir().unwrap();
-        let p = t.path();
-        std::fs::write(
-            p.join("requirements.txt"),
-            "-r file://example.com/req.txt\n",
-        )
-        .unwrap();
-        let inputs = invocation_files(p, "uv", &requirements_args());
-        let reason = inputs.incomplete.expect("a non-local host is incomplete");
-        assert!(reason.contains("non-local host"), "{reason}");
-    }
-
-    /// uv anchors a relative `file:` URI at the URL root, not at the containing
-    /// file. That base is platform-specific, so it is reported rather than
-    /// guessed at.
-    #[test]
-    fn relative_file_uri_is_incomplete() {
-        let t = tempfile::tempdir().unwrap();
-        let p = t.path();
-        std::fs::write(p.join("requirements.txt"), "-r file:base.txt\n").unwrap();
-        let inputs = invocation_files(p, "uv", &requirements_args());
-        let reason = inputs
-            .incomplete
-            .expect("a relative file URL is incomplete");
-        assert!(reason.contains("relative"), "{reason}");
-    }
-
-    fn file_uri(path: &Path) -> String {
-        let text = path.to_string_lossy().replace('\\', "/");
-        if text.starts_with('/') {
-            // `file:/abs`, the form uv accepts and the one a user writes for a
-            // Unix path. A Windows drive path needs the empty-authority form.
-            format!("file:{text}")
-        } else {
-            format!("file:///{text}")
+        let absolute = base.to_string_lossy().replace('\\', "/");
+        let escaped = absolute.replace(' ', "%20");
+        for value in [
+            format!("file:{absolute}"),
+            format!("file://{absolute}"),
+            format!("file:///{absolute}"),
+            "file://localhost/req.txt".to_string(),
+            "file://example.com/req.txt".to_string(),
+            "file:base.txt".to_string(),
+            format!("file:{escaped}"),
+        ] {
+            std::fs::write(p.join("requirements.txt"), format!("-r {value}\n")).unwrap();
+            let inputs = invocation_files(p, "uv", &requirements_args());
+            let reason = inputs
+                .incomplete
+                .as_deref()
+                .unwrap_or_else(|| panic!("{value} must be incomplete: {inputs:?}"));
+            assert!(reason.contains("file: URI"), "{value}: {reason}");
+            assert!(
+                !inputs
+                    .files
+                    .iter()
+                    .any(|path| path.to_string_lossy().contains("file:")),
+                "{value}: the URI must not be hashed as a path: {inputs:?}"
+            );
         }
     }
 

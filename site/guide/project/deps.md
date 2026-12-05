@@ -447,9 +447,9 @@ pnpm 上还多抓到一种 npm 收据抓不到的：**改动后文件长度不�
 
 Python 的 `requirements.txt` 常用 `-r`、`-c` 引用其他文件。osdk 会把这些被引用的
 本地文件一并纳入新鲜度判定：只改 `requirements/base.txt` 或 `constraints.txt` 也会
-重新安装，不会因为入口文件没变就报「已是最新」。用 `file:` URI 写的本地路径会先还原成
-文件再跟踪；引用的是远程 URL、`${VAR}` 路径或标准输入（`-`）时，osdk 不联网、不展开
-变量、也不读取 stdin，而是把这次判定视为不新鲜，并在 `osdk deps --explain` 的
+重新安装，不会因为入口文件没变就报「已是最新」。引用的是 `file:` URI、远程 URL、
+`${VAR}` 路径或标准输入（`-`）时，osdk 不解析 URI、不联网、不展开变量、也不读取
+stdin，而是把这次判定视为不新鲜，并在 `osdk deps --explain` 的
 `tracked inputs incomplete` 里说明原因；`--force` 仍可强制运行。
 
 `deps.<provider>.run` 现在也覆盖内置命令；推荐 argv 数组，例如 `run = ["pnpm", "install", "--offline"]`，保留参数边界。覆盖命令需要 trust，无法保证 frozen 或禁用脚本；调用包管理器的覆盖命令仍按 `registries` 选源（见[换 registry](#换-registry)）。`timeout = "5m"` 限制每条命令及其进程树；`outputs = []` 关闭输出跟踪。旧包源字段已移除，迁移方式见下文。
