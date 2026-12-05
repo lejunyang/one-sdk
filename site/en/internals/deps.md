@@ -730,6 +730,21 @@ fresh. `tasks/freshness.rs` records this vacuous-truth trap: a predicate matchin
 nothing is trivially satisfied, dressing up "nothing was checked" as "nothing
 changed".
 
+`pip-requirements` and custom `uv` commands have another implicit input: the
+files a requirements or constraint file pulls in with `-r`/`-c`. They are not on
+the command line, but uv reads them. Freshness resolves each reference relative
+to the file that names it and folds the closure into the hash, so editing a file
+one or more levels down is stale. `-` (stdin) is ignored; remote URLs and
+`${VAR}` paths are neither fetched nor interpolated -- the closure is marked
+incomplete, the provider is stale, and `--explain` prints the reason under
+`tracked inputs incomplete`. Running the installer once more is cheaper than
+claiming "up to date" from an incomplete input list. A missing referenced file
+stays in the hash (the zero-byte marker); an unreadable one is dropped from the
+hash and marked incomplete instead of turning every deps command into an I/O
+error. The closure de-duplicates paths to converge on cycles and is capped at 64
+files. The `tracked inputs` line in `--explain` lists these derived inputs (paths
+only, never contents).
+
 ## What the lock records
 
 The `[deps.<provider>]` section records what another machine needs to reproduce

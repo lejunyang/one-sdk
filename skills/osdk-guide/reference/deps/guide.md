@@ -56,6 +56,8 @@ Rust 尚未安装时，本地锁可以用于暂定预览。实际调用若允许
 
 `deps.<provider>.run` 现在也覆盖内置命令；推荐 argv 数组，例如 `run = ["pnpm", "install", "--offline"]`，保留参数边界。覆盖命令需要 trust，无法保证 frozen 或禁用脚本。覆盖命令调用包管理器时（如 `run = "pnpm install --frozen-lockfile --filter app"`）仍按 `registries` 与 `[settings.precedence]` 选源并注入，例外与内置命令相同：命令里的显式源参数（如 `--registry`）、`deps.env` 或进程环境中显式的源变量优先，osdk 不覆盖；程序不是包管理器时不注入。`timeout = "5m"` 限制每条命令及其进程树；`outputs = []` 关闭输出跟踪。旧 `index` / `extra_index` 已移除。请使用 `registries`；规则见 configuration/registries.md。
 
+Python 的 `requirements.txt` 用 `-r`、`-c` 引用的本地文件也计入 freshness：只改被引用的 `requirements/base.txt` 或 `constraints.txt` 也会重装，不必把它们重复写进 `sources`。引用远程 URL 或 `${VAR}` 路径时不联网、不展开变量，判定为 stale，`--explain` 在 `tracked inputs incomplete` 说明原因；`--force` 仍可强制运行。自定义 `deps.<provider>.run` 里的 uv 命令带 `-r`/`-c` 时同样跟踪。
+
 ### 按项目声明依赖
 
 子项目无需 osdk 配置。根配置选择 provider，并逐字段覆盖默认值：
