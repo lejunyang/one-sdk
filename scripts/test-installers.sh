@@ -670,6 +670,92 @@ done
 assert_managed_block "$rerun_home/.zshrc"
 grep -F -- 'export USER_SENTINEL=1' "$rerun_home/.zshrc" >/dev/null
 
+# A malformed existing block must be rejected before the startup file is
+# backed up or overwritten. The alternative is worse than a failed reinstall:
+# the old block parser silently drops everything after an unterminated start
+# marker, so a "successful" rerun can delete the user's own settings.
+assert_malformed_block_rejected() {
+  local case_name=$1
+  local marker=$2
+  shift 2
+  local home rc before stdout stderr
+  home=$(new_shell_home "malformed-$case_name")
+  rc="$home/.zshrc"
+  before="$test_root/malformed-$case_name.before"
+  stdout="$test_root/malformed-$case_name.out"
+  stderr="$test_root/malformed-$case_name.err"
+  printf '%s\n' "$@" > "$rc"
+  cp "$rc" "$before"
+  if install_with_shell_setup "$home" \
+    --install-dir "$test_root/malformed-$case_name-bin" \
+    --shells zsh \
+    --accept-defaults >"$stdout" 2>"$stderr"; then
+    printf 'Installer accepted a malformed managed block (%s).\n' "$case_name" >&2
+    exit 1
+  fi
+  cmp -s "$before" "$rc" || {
+    printf 'Installer rewrote %s while rejecting %s.\n' "$rc" "$case_name" >&2
+    exit 1
+  }
+  grep -F -- "$rc" "$stderr" >/dev/null || {
+    printf 'Installer error for %s did not name %s.\n' "$case_name" "$rc" >&2
+    exit 1
+  }
+  grep -F -- "$marker" "$stderr" >/dev/null || {
+    printf 'Installer error for %s did not name marker %s.\n' \
+      "$case_name" "$marker" >&2
+    exit 1
+  }
+  if grep -F -- 'Configured' "$stdout" >/dev/null; then
+    printf 'Installer reported success for a malformed block (%s).\n' \
+      "$case_name" >&2
+    exit 1
+  fi
+  [[ ! -e "$rc.osdk-backup" ]] || {
+    printf 'Installer backed up %s while rejecting %s.\n' "$rc" "$case_name" >&2
+    exit 1
+  }
+}
+
+# Start marker with no end marker: everything after it is user content the old
+# parser would have dropped.
+assert_malformed_block_rejected missing-end "$end_marker" \
+  "$begin_marker" 'export USER_AFTER_BLOCK=1'
+# End marker with no start marker.
+assert_malformed_block_rejected missing-begin "$begin_marker" \
+  'export USER_BEFORE_BLOCK=1' "$end_marker"
+# Markers present but in the wrong order.
+assert_malformed_block_rejected reversed-markers "$end_marker" \
+  "$end_marker" 'export USER_BETWEEN_MARKERS=1' "$begin_marker"
+# Duplicate start markers with one end marker.
+assert_malformed_block_rejected duplicate-begin "$end_marker" \
+  "$begin_marker" "$begin_marker" 'export USER_DUPLICATE=1' "$end_marker"
+
+# A backup left by an earlier successful run must survive a rejected rewrite.
+backup_home=$(new_shell_home malformed-backup)
+backup_rc="$backup_home/.zshrc"
+printf '%s\n' "$begin_marker" 'export USER_AFTER_BLOCK=1' > "$backup_rc"
+printf '%s\n' 'PREVIOUS BACKUP' > "$backup_rc.osdk-backup"
+cp "$backup_rc" "$test_root/malformed-backup.before"
+cp "$backup_rc.osdk-backup" "$test_root/malformed-backup-backup.before"
+if install_with_shell_setup "$backup_home" \
+  --install-dir "$test_root/malformed-backup-bin" \
+  --shells zsh \
+  --accept-defaults >"$test_root/malformed-backup.out" \
+  2>"$test_root/malformed-backup.err"; then
+  printf 'Installer accepted a malformed managed block (backup).\n' >&2
+  exit 1
+fi
+cmp -s "$test_root/malformed-backup.before" "$backup_rc" || {
+  printf 'Installer rewrote %s while rejecting a malformed block.\n' "$backup_rc" >&2
+  exit 1
+}
+cmp -s "$test_root/malformed-backup-backup.before" "$backup_rc.osdk-backup" || {
+  printf 'Installer rewrote %s while rejecting a malformed block.\n' \
+    "$backup_rc.osdk-backup" >&2
+  exit 1
+}
+
 # A startup file whose last line has no newline must not absorb the marker.
 noeol_home=$(new_shell_home noeol)
 mkdir -p "$noeol_home"

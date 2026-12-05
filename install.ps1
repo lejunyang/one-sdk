@@ -603,6 +603,44 @@ function Get-ActivationBlock {
     return ($lines -join "`n")
 }
 
+# Reject a profile whose osdk markers cannot be replaced unambiguously. The
+# stripper below skips from a start marker to an end marker, so a file with only
+# one of the two would lose everything after the lone start marker, and several
+# markers would leave a second block behind. This runs before any backup or
+# write: a rejected profile stays byte-for-byte identical.
+function Assert-ShellProfileMarkers {
+    param([Parameter(Mandatory)][string]$ProfilePath)
+
+    $begins = 0
+    $ends = 0
+    $beginLine = 0
+    $endLine = 0
+    $lineNumber = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($ProfilePath)) {
+        $lineNumber++
+        if ($line -eq $script:BeginMarker) {
+            $begins++
+            if ($beginLine -eq 0) { $beginLine = $lineNumber }
+        }
+        if ($line -eq $script:EndMarker) {
+            $ends++
+            if ($endLine -eq 0) { $endLine = $lineNumber }
+        }
+    }
+    if ($begins -eq 0 -and $ends -eq 0) { return }
+    if ($begins -eq 1 -and $ends -eq 1 -and $beginLine -lt $endLine) { return }
+    if ($begins -eq 0) {
+        throw "$ProfilePath has the osdk end marker $script:EndMarker without a start marker $script:BeginMarker; the file was left unchanged."
+    }
+    if ($ends -eq 0) {
+        throw "$ProfilePath has the osdk start marker $script:BeginMarker without an end marker $script:EndMarker; the file was left unchanged."
+    }
+    if ($begins -ne 1 -or $ends -ne 1) {
+        throw "$ProfilePath has $begins osdk start markers ($script:BeginMarker) and $ends end markers ($script:EndMarker); expected exactly one of each; the file was left unchanged."
+    }
+    throw "$ProfilePath has the osdk end marker $script:EndMarker before the start marker $script:BeginMarker; the file was left unchanged."
+}
+
 function Write-ShellProfile {
     param(
         [Parameter(Mandatory)][string]$Shell,
@@ -618,10 +656,15 @@ function Write-ShellProfile {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
 
+    $profileExists = Test-Path -LiteralPath $profilePath -PathType Leaf
+    if ($profileExists) {
+        Assert-ShellProfileMarkers -ProfilePath $profilePath
+    }
+
     # Strip any previous managed block so a reinstall replaces rather than
     # stacks, and the user's own lines outside it survive untouched.
     $kept = [System.Collections.Generic.List[string]]::new()
-    if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
+    if ($profileExists) {
         $skipping = $false
         foreach ($line in [System.IO.File]::ReadAllLines($profilePath)) {
             if ($line -eq $script:BeginMarker) { $skipping = $true; continue }
@@ -639,7 +682,7 @@ function Write-ShellProfile {
     }
     [void]$kept.Add($script:EndMarker)
 
-    if (Test-Path -LiteralPath $profilePath -PathType Leaf) {
+    if ($profileExists) {
         Copy-Item -LiteralPath $profilePath -Destination "$profilePath.osdk-backup" -Force
     }
     # A POSIX shell on Windows reads its startup file literally: CRLF would
