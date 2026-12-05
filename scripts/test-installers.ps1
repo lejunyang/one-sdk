@@ -513,6 +513,10 @@ try {
             )
             $lines = @(& $pwshPath @arguments 2>&1 | ForEach-Object { [string]$_ })
             $exitCode = $LASTEXITCODE
+            # The rejection is the expected result and has been read. Left in
+            # place, it becomes this script's own exit status when no later
+            # native command runs: CI ends the step with `exit $LASTEXITCODE`.
+            $global:LASTEXITCODE = 0
         } finally {
             $env:USERPROFILE = $savedProfile
             $env:OSDK_SETUP_SHELLS = $savedSetup
