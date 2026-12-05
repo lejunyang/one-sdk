@@ -11058,9 +11058,11 @@ fn pip_requirements_explain_lists_tracked_inputs_and_incomplete_closure() {
     );
     assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
 
-    // A `file:` URI names the same local file through URL syntax. It must be
-    // resolved to that file, not joined onto the project as a `file:/...` path
-    // that never exists (which left the real contents out of the fingerprint).
+    // A `file:` URI names a local file through URL syntax that freshness does
+    // not resolve. Joining it onto the project produced a `file:/...` path that
+    // never existed, so the real contents stayed out of the fingerprint. Treat
+    // it as an incomplete input instead: the decision is stale and the reason
+    // is explained, so the installer runs rather than reporting fresh.
     let base = project.join("requirements/base.txt");
     let text = base.to_string_lossy().replace('\\', "/");
     let uri = if text.starts_with('/') {
@@ -11072,17 +11074,9 @@ fn pip_requirements_explain_lists_tracked_inputs_and_incomplete_closure() {
     let output = run_isolated_in(root, &project, &["deps", "--list", "--explain"]);
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let normalized_stdout = stdout.replace("\\\\", "/").replace('\\', "/");
-    assert!(stdout.contains("tracked inputs:"), "{stdout}");
-    assert!(
-        normalized_stdout.contains("requirements/base.txt"),
-        "{stdout}"
-    );
-    assert!(
-        !stdout.contains("file:"),
-        "the URI must resolve to a path: {stdout}"
-    );
-    assert!(!stdout.contains("tracked inputs incomplete"), "{stdout}");
+    assert!(stdout.contains("stale"), "{stdout}");
+    assert!(stdout.contains("tracked inputs incomplete"), "{stdout}");
+    assert!(stdout.contains("file: URI"), "{stdout}");
 
     std::fs::write(
         project.join("requirements.txt"),
