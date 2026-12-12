@@ -2182,6 +2182,17 @@ mod tests {
         assert_eq!(release.assets.len(), 1);
     }
 
+    // These tests explicitly choose the local server. Marking it as an
+    // official source would send release requests to the real API whenever
+    // the developer has a token configured.
+    fn loopback_source(address: std::net::SocketAddr) -> Source {
+        let base = format!("http://{address}/");
+        Source {
+            kind: crate::source::SourceKind::Custom,
+            ..Source::official("fixture", &base).with_index(&base)
+        }
+    }
+
     #[tokio::test]
     async fn anonymous_api_rate_limit_falls_back_to_public_atom() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2232,8 +2243,7 @@ mod tests {
             ToolSources {
                 pin: Some("fixture".into()),
                 disable: vec!["github".into(), "ghproxy".into()],
-                custom: vec![Source::official("fixture", &format!("http://{address}/"))
-                    .with_index(&format!("http://{address}/"))],
+                custom: vec![loopback_source(address)],
                 ..Default::default()
             },
         );
@@ -2295,8 +2305,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let ctx = test_ctx(temp.path());
         let backend = GithubBackend::from_id("github:example/tool").unwrap();
-        let sources = vec![Source::official("fixture", &format!("http://{address}/"))
-            .with_index(&format!("http://{address}/"))];
+        let sources = vec![loopback_source(address)];
         let release = backend
             .release_for_tag(&ctx, &sources, "1.2.3")
             .await
@@ -2348,8 +2357,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let ctx = test_ctx(temp.path());
         let backend = GithubBackend::from_id("github:example/tool").unwrap();
-        let sources = vec![Source::official("fixture", &format!("http://{address}/"))
-            .with_index(&format!("http://{address}/"))];
+        let sources = vec![loopback_source(address)];
 
         let release = backend
             .release_for_tag(&ctx, &sources, "1.2.3")
@@ -2410,8 +2418,7 @@ mod tests {
             ToolSources {
                 pin: Some("fixture".into()),
                 disable: vec!["github".into(), "ghproxy".into()],
-                custom: vec![Source::official("fixture", &format!("http://{address}/"))
-                    .with_index(&format!("http://{address}/"))],
+                custom: vec![loopback_source(address)],
                 ..Default::default()
             },
         );
@@ -2513,8 +2520,7 @@ mod tests {
             ToolSources {
                 pin: Some("fixture".into()),
                 disable: vec!["github".into(), "ghproxy".into()],
-                custom: vec![Source::official("fixture", &format!("http://{address}/"))
-                    .with_index(&format!("http://{address}/"))],
+                custom: vec![loopback_source(address)],
                 ..Default::default()
             },
         );
