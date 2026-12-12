@@ -50,14 +50,24 @@ jobs:
           cache-key: ci-rust-1.91.1-python-3.12-v1
           install-tools: true
           install-deps: false
+      # Resolve rustup beside the minimal project. In the checkout the
+      # bootstrap shim would select the repository's newer Rust toolchain.
+      - name: Export the minimum toolchain for the cache and build
+        working-directory: ${{ runner.temp }}/osdk-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo=$(rustup which --toolchain 1.91.1 cargo)
+          bin=$(dirname "$cargo")
+          "$bin/rustc" --version | grep -E '^rustc 1[.]91[.]1 '
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "MSRV_CARGO=$cargo" >> "$GITHUB_ENV"
       - name: Select a Cargo source
         shell: bash
         run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: check minimum supported Rust version
-        # Resolve the concrete 1.91.1 Cargo: wrapping Python in `rustup run`
-        # would still let the helper find the repository's 1.98.0 Cargo first.
-        run: python scripts/cargo-source.py run --rust-toolchain 1.91.1 -- check --locked --workspace
+        run: python scripts/cargo-source.py run --cargo "$MSRV_CARGO" -- check --locked --workspace
 
   installers:
     name: installer smoke (${{ matrix.os }})

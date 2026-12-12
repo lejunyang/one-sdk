@@ -169,7 +169,11 @@ sparse registry，把 config 和 `credentials.toml` 放在 HOME 默认位置及�
 在 `test` 之后执行同一条命令，本地门禁与远端门禁因此是同一组检查；脚本在 `unittest`
 跑完 0 个用例时以非零退出，避免改名或漏发现把门禁变成空跑通过。
 
-MSRV 任务另外传入 `--rust-toolchain 1.91.1`。辅助脚本执行
+CI 在只声明最低 Rust 版本的临时项目里定位 Cargo，检查同目录的 rustc 版本，
+再把工具链的 bin 目录放到缓存步骤的 PATH 开头。编译时通过 `--cargo` 传入这个可执行文件，
+避免 shim 在仓库目录里选中开发用的新版 Rust。
+
+本地 MSRV 任务另外传入 `--rust-toolchain 1.91.1`。辅助脚本执行
 `rustup which --toolchain 1.91.1 cargo` 取得真实 Cargo，再把其 `bin` 放到 `PATH`
 最前，使 Cargo 及同目录的 rustc 都固定为最低版本。只用
 `rustup run 1.91.1 python ...` 无法约束 Python 随后从 `PATH` 启动的 Cargo。回归用例把

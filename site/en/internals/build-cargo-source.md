@@ -241,7 +241,12 @@ after `test`, so the local and remote gates check the same set; the script exits
 non-zero when `unittest` ran zero cases, so a renamed or undiscovered class
 cannot turn the gate into a green empty run.
 
-The MSRV task separately passes `--rust-toolchain 1.91.1`. The helper runs
+In CI the MSRV job resolves Cargo inside its minimal tool project before the
+cache step. It checks the sibling compiler version, exports the toolchain bin
+directory and passes the concrete executable via `--cargo`. This keeps the
+checkout’s newer Rust selection out of the bootstrap shim lookup.
+
+The local MSRV task separately passes `--rust-toolchain 1.91.1`. The helper runs
 `rustup which --toolchain 1.91.1 cargo` to obtain the concrete Cargo, then puts
 its `bin` first on `PATH`, fixing both Cargo and its sibling rustc to the minimum
 version. Merely wrapping the Python helper in `rustup run 1.91.1` cannot constrain
