@@ -327,6 +327,9 @@ npm 迁移直接读取其 prefix 的 `node_modules`；pnpm 诊断的有界遍历
 隐式 node-gyp）、当前策略，以及 bin 目标观察（缺失、`ExeShellText`、不可读）。历史执行
 记录固定为未知；声明脚本或目标存在都不单独证明安装成功。
 
+管理器包根使用 `dunce::simplified` 简化 Windows 的 verbatim 路径。配置来源展示去掉
+`\\?\` 前缀，UNC 路径仍显示为 `\\server\share`；文件访问保留原生路径语义。
+
 npm 12 的策略按 CLI/环境、用户、全局、builtin 求值，全局安装跳过项目层；`ignore-scripts`
 优先于 allowlist。allow 条目接受包名、`name@*`、精确版本，以及用 `||` 连接、每段都是精确
 版本的写法；范围与 dist-tag 被忽略。列表只按逗号切分，与 npm 的解析一致。匹配对象是

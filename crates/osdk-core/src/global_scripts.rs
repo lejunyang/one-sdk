@@ -305,9 +305,18 @@ impl GlobalPolicySource {
         match self {
             Self::Cli => crate::t!("global.scripts.source_cli"),
             Self::Environment => crate::t!("global.scripts.source_env"),
-            Self::UserConfig(path) => format!("{}", path.display()),
-            Self::GlobalConfig(path) => format!("{}", path.display()),
-            Self::BuiltinConfig(path) => format!("{}", path.display()),
+            Self::UserConfig(path) | Self::GlobalConfig(path) | Self::BuiltinConfig(path) => {
+                // Render Windows paths consistently even when inspecting them
+                // on another platform. File access keeps the original path.
+                let display = path.display().to_string();
+                match display.strip_prefix(r"\\?\") {
+                    Some(verbatim) => match verbatim.strip_prefix(r"UNC\") {
+                        Some(share) => format!(r"\\{share}"),
+                        None => verbatim.to_string(),
+                    },
+                    None => display,
+                }
+            }
             Self::Default => crate::t!("global.scripts.source_default"),
             Self::OsdkInstall => crate::t!("global.scripts.source_osdk"),
         }
@@ -2224,7 +2233,7 @@ fn named_manager_version(executable: &Path, expected: &str) -> Option<String> {
 
 fn manager_package_root(executable: &Path, expected: &str) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
-    let mut current = canonical.parent();
+    let mut current = dunce::simplified(&canonical).parent();
     let mut depth = 0;
     while let Some(dir) = current {
         if depth > 8 {
@@ -3259,6 +3268,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn policy_sources_display_windows_paths_without_verbatim_prefixes() {
+        let long_path = format!(r"C:\{}npmrc", "中文 目录\\".repeat(40));
+        for (raw, expected) in [
+            (
+                r"\\?\C:\用户 空格\npmrc".to_string(),
+                r"C:\用户 空格\npmrc".to_string(),
+            ),
+            (
+                r"\\?\UNC\server\share\npmrc".to_string(),
+                r"\\server\share\npmrc".to_string(),
+            ),
+            (format!(r"\\?\{long_path}"), long_path),
+            ("/tmp/npmrc".to_string(), "/tmp/npmrc".to_string()),
+        ] {
+            let path = PathBuf::from(raw);
+            for source in [
+                GlobalPolicySource::UserConfig(path.clone()),
+                GlobalPolicySource::GlobalConfig(path.clone()),
+                GlobalPolicySource::BuiltinConfig(path.clone()),
+            ] {
+                let description = source.describe();
+                assert!(!description.starts_with(r"\\?\"), "{description}");
+                assert_eq!(description, expected);
+            }
+        }
+    }
+
     fn osdk_policy(requested: GlobalRequestedPolicy) -> OsdkInstallPolicy {
         OsdkInstallPolicy {
             tool: "npm:pkg".into(),
@@ -3571,7 +3608,7 @@ mod tests {
             .map(|(_, path)| path)
             .collect::<Vec<_>>();
         // Only the built-in npmrc follows the canonical executable path.
-        let builtin = npm.canonicalize().unwrap().join("npmrc");
+        let builtin = dunce::canonicalize(&npm).unwrap().join("npmrc");
         assert_eq!(paths, [user.clone(), global, builtin]);
         let config = config_layers(&context);
         assert!(matches!(

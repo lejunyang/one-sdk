@@ -441,6 +441,10 @@ policy, and bin-target observations (missing, `ExeShellText`, unreadable).
 Execution history is always unknown; a declared script or a present target does
 not by itself prove the install succeeded.
 
+Manager package roots use `dunce::simplified` to simplify Windows verbatim
+paths. Config-source descriptions omit the `\\?\` prefix and retain the
+`\\server\share` spelling for UNC paths; file access keeps native path semantics.
+
 npm 12 resolves policy from CLI/environment, user, global, and builtin layers and
 skips the project layer for global installs; `ignore-scripts` wins over the
 allowlist. Allow entries may be a package name, `name@*`, an exact version, or
