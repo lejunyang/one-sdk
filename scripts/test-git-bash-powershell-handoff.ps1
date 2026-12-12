@@ -6,9 +6,8 @@ param(
 )
 
 # Git Bash records the PATH segment it inserted as an MSYS colon-separated
-# list. MSYS converts PATH back to drive letters when Git Bash starts a native
-# program and passes that record through unchanged, so a PowerShell started
-# from an activated Git Bash has to recognize the segment from the record.
+# list. MSYS converts PATH back to drive letters for native children. Exercise
+# both its default handling of the record and a verbatim MSYS record.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 required' }
@@ -98,11 +97,21 @@ if ($Scenario -eq 'deleted-directory') {
     $restoredRight = $Right.Substring(0, 1).ToLowerInvariant() + $Right.Substring(1)
     $original = "$Left;$restoredShims;$Right;$restoredShims;$restoredRight"
 }
+# pwsh can put its own directory in front of the inherited PATH. It must
+# survive each refresh and deactivation, just like any other user entry.
+if ($env:PATH.StartsWith("$PSHOME;", [StringComparison]::OrdinalIgnoreCase)) {
+    $prefix = $env:PATH.Substring(0, $PSHOME.Length + 1)
+    $active = $prefix + $active
+    $original = $prefix + $original
+}
 Write-Output "inherited PATH=$env:PATH"
 Write-Output "inherited OSDK_ADDED_PATH=$env:OSDK_ADDED_PATH"
 Write-Output "inherited OSDK_ADDED_PATH_MATCH=$env:OSDK_ADDED_PATH_MATCH"
 Check ($env:PATH -ceq $active) "Git Bash did not hand over its inserted segment: $env:PATH"
-Check ($env:OSDK_ADDED_PATH -ceq "$(MsysPath $Shims):$(MsysPath $GoBin)") "unexpected MSYS record: $env:OSDK_ADDED_PATH"
+$msysRecord = "$(MsysPath $Shims):$(MsysPath $GoBin)"
+$expectedRecords = @($msysRecord)
+if ($Scenario -eq 'inserted-segment') { $expectedRecords += "$Shims;$GoBin" }
+Check ($env:OSDK_ADDED_PATH -cin $expectedRecords) "unexpected path record: $env:OSDK_ADDED_PATH"
 Check ($env:OSDK_ADDED_PATH_MATCH -ceq '1/1') "unexpected match marker: $env:OSDK_ADDED_PATH_MATCH"
 if ($Scenario -eq 'deleted-directory') {
     $moved = $env:OSDK_ZSH_PATH_MOVED
@@ -186,6 +195,9 @@ cd "$a"
 eval "$("$cli" --offline activate bash)"
 if [ "$scenario" = deleted-directory ]; then
     test "$PATH" = "$shims:$gobin:$left:$middle:$right"
+    # Exercise the unconverted metadata form. Leave PATH conversion enabled
+    # and use default MSYS conversion for the inserted-segment case.
+    export MSYS2_ENV_CONV_EXCL="OSDK_ADDED_PATH;OSDK_ZSH_PATH_MOVED"
     # Supply the record a unique Zsh PATH would have produced from
     # left:shims:middle:right:shims:middle:right. Git Bash itself keeps duplicates.
     export OSDK_ZSH_PATH_MOVED="alr:$left:$middle:$shims:al:$right::$shims:al:$right::$middle:al:$right::$right:"
