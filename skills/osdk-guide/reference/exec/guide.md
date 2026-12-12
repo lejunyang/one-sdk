@@ -44,7 +44,7 @@ stdio，后者在任务脚本内捕获子进程输出。相关配置是 `[tools]
 `prettier.cjs`。显式路径保持不变；多个所选工具公开同名命令时应只选择其中一个。
 
 
-显式配置 `tool_order=["system"]` 可使用受支持的已有 PATH/home 工具；默认不启用。显式版本及托管锁/frozen 仍保持权威。参见[system 配置、适配器和限制](../configuration/settings.md#system-执行来源)。
+显式配置 `tool_order=["system"]` 可使用受支持的已有 PATH/home 工具；默认不启用。显式版本及托管锁/frozen 仍保持权威。系统 npm/pnpm/Yarn 经 shim 搭配受管 Node 时，子进程优先使用共享 npm 普通命令，运行时入口仍按所选 Node。参见[system 配置、适配器和限制](../configuration/settings.md#system-执行来源)。
 
 执行计划已提供宿主时，已知原生全局命令直接使用该宿主，不再次进入 shim 改用项目版本：
 

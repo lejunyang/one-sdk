@@ -409,12 +409,15 @@ osdk uninstall --global 'npm:@antfu/ni@0.21.12'
 `osdk reshim` 可更新已有 Node/npm 安装的默认值；仍支持显式覆盖 npm prefix。
 
 Node 版本目录中的旧全局命令需迁移后再发布托管 shim；共享 npm 目录中的命令继续可用。
+两份副本共存时，Node 子进程优先使用共享目录中的普通命令。npm、pnpm 或 Yarn 的 shim
+选中系统安装并搭配受管 Node 时也适用。选中的 Node 自带的运行时命令仍优先于共享目录里的同名命令。
 
 命令发生冲突时，`osdk reshim` 仍重建其他入口，最后列出全部冲突及来源路径，并返回非零退出码。
 
 旧全局包若仍在 Node 版本目录，`osdk doctor` 会列出版本与位置。先用
-`osdk node migrate-packages --from VERSION --to-global` 预览；不同版本用
-`--package NAME` 明确选择源包，加 `--apply` 才迁移。原生或含安装脚本的包默认跳过并保留源副本；
+`osdk node migrate-packages --from VERSION --to-global` 预览。用 `--keep-shared --package NAME`
+保留共享版本并清理旧副本；单独用 `--package NAME` 则用 Node 里的版本替换共享版本。
+确认计划后加 `--apply`。原生或含安装脚本的包默认跳过并保留源副本；
 用 `--package NAME --allow-scripts` 显式纳入，确认预览后再加 `--apply`。预览列出替换版本，
 执行时显示进度和结果，不重复选择提示。未选中的本地包链接保持原样。
 

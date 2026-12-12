@@ -1073,6 +1073,76 @@ pub fn generate_shim(dirs: &Dirs, name: &str, osdk_shim_bin: &Path) -> Result<()
     generate_shim_in(&shims, name, osdk_shim_bin)
 }
 
+/// Publish a command while preserving any unrelated entry at its shim path.
+#[cfg(feature = "install")]
+pub fn ensure_shim(dirs: &Dirs, name: &str, osdk_shim_bin: &Path) -> Result<()> {
+    let _lock = crate::lock::FileLock::acquire(dirs.data.join("locks/shims.lock"))?;
+    let shims = dirs.shims();
+    let entry = shims.join(name);
+    #[cfg(unix)]
+    let existing = [(entry, None::<Vec<u8>>)];
+    #[cfg(windows)]
+    let wrapper = windows_cmd_wrapper_bytes(osdk_shim_bin);
+    #[cfg(windows)]
+    let existing = [
+        (entry, None),
+        (shims.join(format!("{name}.cmd")), Some(wrapper)),
+    ];
+    let mut missing = false;
+    for (path, wrapper) in existing {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(error) => return Err(Error::io(&path, error)),
+            Ok(_metadata) => {
+                let matches = match wrapper {
+                    Some(bytes) => std::fs::read(&path).is_ok_and(|actual| actual == bytes),
+                    None => {
+                        let same_file =
+                            same_file::is_same_file(&path, osdk_shim_bin).unwrap_or(false);
+                        #[cfg(windows)]
+                        let same_file = same_file
+                            || (_metadata.is_file()
+                                && copied_shim_matches(&path, osdk_shim_bin).unwrap_or(false));
+                        same_file
+                    }
+                };
+                if !matches {
+                    return Err(Error::other(format!(
+                        "refusing to replace unrelated shim entry {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    if missing {
+        generate_shim_in(&shims, name, osdk_shim_bin)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "install"))]
+fn copied_shim_matches(path: &Path, binary: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    let (mut launcher, mut binary) = (std::fs::File::open(path)?, std::fs::File::open(binary)?);
+    let mut remaining = launcher.metadata()?.len();
+    if remaining != binary.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut actual, mut expected) = ([0; 8192], [0; 8192]);
+    while remaining > 0 {
+        let size = remaining.min(actual.len() as u64) as usize;
+        launcher.read_exact(&mut actual[..size])?;
+        binary.read_exact(&mut expected[..size])?;
+        if actual[..size] != expected[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn generate_shim_in(shims: &Path, name: &str, osdk_shim_bin: &Path) -> Result<()> {
     create_dir_all(shims)?;
@@ -1353,6 +1423,37 @@ pub fn is_launcher_link(dirs: &Dirs, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn ensure_shim_accepts_a_copied_launcher_and_rejects_different_bytes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let dirs = crate::dirs::Dirs {
+            data: root.join("data"),
+            cache: root.join("cache"),
+            config: root.join("config"),
+            store: root.join("store"),
+            installs: root.join("installs"),
+        };
+        let binary = root.join("osdk-shim.exe");
+        std::fs::write(&binary, b"fixture shim binary").unwrap();
+        super::generate_shim(&dirs, "codex", &binary).unwrap();
+
+        // Model the copy fallback without depending on a second volume.
+        let launcher = dirs.shims().join("codex");
+        std::fs::remove_file(&launcher).unwrap();
+        std::fs::copy(&binary, &launcher).unwrap();
+        assert!(!same_file::is_same_file(&launcher, &binary).unwrap());
+        super::ensure_shim(&dirs, "codex", &binary).unwrap();
+        assert!(!same_file::is_same_file(&launcher, &binary).unwrap());
+
+        let unrelated = b"foreign shim binary";
+        std::fs::write(&launcher, unrelated).unwrap();
+        let error = super::ensure_shim(&dirs, "codex", &binary).unwrap_err();
+        assert!(error.to_string().contains("refusing to replace unrelated"));
+        assert_eq!(std::fs::read(&launcher).unwrap(), unrelated);
+    }
+
     #[test]
     fn concurrent_generation_of_one_shim_is_serialized() {
         let temporary = tempfile::tempdir().unwrap();

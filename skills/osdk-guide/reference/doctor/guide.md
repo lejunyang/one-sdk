@@ -27,7 +27,8 @@ osdk doctor --verify --tool node
 
 普通诊断还会列出各 Node 版本目录中的旧 npm 全局包、精确版本和路径，以及共享 npm
 prefix 内的重复包。可先用 `node migrate-packages --from VERSION --to-global` 预览，
-不同版本需 `--package NAME` 明确选择；`--apply` 才执行。本地链接和别名包会提示从原始来源
+用 `--keep-shared --package NAME` 保留共享版本并清理旧副本，或用 `--package NAME`
+选择 Node 版本替换共享版本。`--apply` 才执行。本地链接和别名包会提示从原始来源
 单独处理，不会建议按 registry 包迁移。原生或含安装脚本的包默认保留；共享迁移可显式选择
 `--package NAME --allow-scripts`，预览后加 `--apply`。doctor 本身不迁移或删包。
 

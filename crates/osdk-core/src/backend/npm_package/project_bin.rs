@@ -236,7 +236,7 @@ pub(crate) fn validate_windows_project_launcher(
 }
 
 #[cfg(windows)]
-pub(crate) fn parse_windows_project_wrapper(path: &Path) -> Result<PathBuf> {
+pub fn parse_windows_project_wrapper(path: &Path) -> Result<PathBuf> {
     let metadata = std::fs::metadata(path).map_err(|error| Error::io(path, error))?;
     if !metadata.is_file() || metadata.len() > PROJECT_NPM_LAUNCHER_MAX_BYTES {
         return Err(Error::other(format!(

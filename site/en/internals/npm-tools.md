@@ -484,7 +484,7 @@ suite.
 
 ## Native global-command routing
 
-Direct native global installs are separate from dynamic npm receipts. The shim scans known shared bin directories; npm/pnpm/Yarn applications use the shared Managed/System Node resolver, without resolving or requiring the package-manager installation. Missing selection or a broken selected host fails before executing the launcher; installed-version inventory is never a default. System hosts restore injected locator variables using a complete child environment. Selected host bins precede global bins. Recognized native executable headers skip runtime selection, and direct env shebangs can select Bun/Deno. Native wrappers and absolute interpreters are preserved, not parsed into a replacement install plan.
+Direct native global installs are separate from dynamic npm receipts. The shim scans known shared bin directories; npm/pnpm/Yarn applications use the shared Managed/System Node resolver, without resolving or requiring the package-manager installation. Missing selection or a broken selected host fails before executing the launcher; installed-version inventory is never a default. System hosts restore injected locator variables using a complete child environment. With a managed Node host, `execution::node_child_path` orders the child PATH: explicit tool directories listed after the first Node directory and the shared npm bin move ahead of the full Node directory, so ordinary commands there win over legacy globals. When one of those directories carries a runtime name, osdk adds an earlier cached directory containing the selected Node's launchers only for the colliding names (`node`, `npm`, `npx` or `corepack`). The original directories and shared launchers remain available to the child. Node shims, dynamic npm tools, npm/pnpm/Yarn shims (including system package managers paired with managed Node) and `osdk exec --tool` share this rule; external Node directories keep their order. Recognized native executable headers skip runtime selection, and direct env shebangs can select Bun/Deno. Native wrappers and absolute interpreters are preserved, not parsed into a replacement install plan.
 
 Yarn Classic discovery scans `node_modules/.bin`. Go/Cargo output directories also participate in global discovery; their application shims do not resolve compiler versions. Rust SDK binaries and reserved/identity-verified rustup proxies stay in toolchain ownership. `reshim` discovers these native applications without creating managed receipts or portable locks. Native package removal remains the native manager's responsibility.
 
@@ -524,6 +524,18 @@ and migrated artifacts pass verification, their original link text is restored
 before publication. Occupied link paths or symlinked parent directories abort
 publication. External projects are never copied or written; relative links resolve
 to their original targets once published at the original location.
+
+`--keep-shared --package NAME` holds both the shared migration lock and the osdk
+global npm state lock. It checks installation keys, real directories, bin targets
+and launcher ownership using symlinks on Unix and batch and existing shell
+wrappers on Windows. An unselected link into a legacy package stops cleanup.
+After confirming the retained commands can route through osdk shims, it moves
+owned launchers and then package directories into a same-volume directory under
+the source prefix. Failed moves roll back in reverse order. If a live path is
+occupied during rollback, osdk reports the quarantine path and preserves it.
+After interruption, the `.npm-keep-shared-*` directory records the original
+relative paths of moved entries. The shared prefix stays read-only and neither
+cleanup nor rollback runs npm. Direct npm processes do not take osdk's locks.
 
 Node-to-Node migration (`--to`) also pins prefixes explicitly, independent of
 activation variables and builtin defaults. Before installing, it resolves the

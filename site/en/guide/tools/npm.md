@@ -232,8 +232,9 @@ afterwards to publish commands.
 
 For legacy packages inside a Node version directory, inspect `osdk doctor` and
 follow the [Node migration workflow](../runtimes/node#move-legacy-node-global-packages-into-the-shared-prefix)
-with `node migrate-packages --from VERSION --to-global`. Differing versions
-require explicit source package selection.
+with `node migrate-packages --from VERSION --to-global`. Use
+`--keep-shared --package NAME` to keep the shared copy and remove the old one.
+Use `--package NAME` alone to replace the shared copy with the Node copy.
 
 ### When global install scripts are blocked
 

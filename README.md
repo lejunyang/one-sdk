@@ -470,13 +470,19 @@ installations; explicit npm prefix overrides remain supported.
 
 Node-directory globals need migration before they can receive managed shims;
 commands in the shared npm prefix remain available.
+When both copies exist, Node subprocesses use the shared copy of ordinary commands.
+This also applies when an npm, pnpm, or Yarn shim uses a system installation
+with a managed Node.
+The selected Node's own runtime commands keep priority over any shared namesakes.
 
 When commands conflict, `osdk reshim` rebuilds unaffected shims and reports all
 remaining conflicts with source paths, returning a nonzero exit code.
 
 If older globals remain inside a Node version, `osdk doctor` shows their versions
 and locations. Preview `osdk node migrate-packages --from VERSION --to-global`;
-select differing source versions with `--package NAME` and add `--apply` to move them.
+use `--keep-shared --package NAME` to keep the shared version and remove the old
+copy. Use `--package NAME` alone to replace the shared version with the Node
+copy. Add `--apply` after checking the plan.
 Unselected local package links remain in place. Native or install-script packages
 are skipped by default; opt in with `--package NAME --allow-scripts`, then add
 `--apply` after reviewing the plan. Preview lists replacements; apply reports

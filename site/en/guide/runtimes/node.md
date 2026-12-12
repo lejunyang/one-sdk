@@ -41,23 +41,41 @@ in the same directory. `reshim` neither moves nor deletes legacy packages. If
 only a version-local copy exists, migrate it below before publishing a managed
 shim. Same-named commands in the shared npm prefix no longer conflict with Node.
 
+Before migration, child processes of `node`, shim-launched global commands,
+dynamic npm tools and `osdk exec --tool node@VERSION` find ordinary commands from
+explicitly selected tools first, then from shared npm, and finally from legacy
+copies in the selected Node directory. The selected Node's own `node`, `npm`,
+`npx` and `corepack` retain priority over the same names in the shared prefix.
+For example, with `node` and a newer `codex` in the shared prefix, children use
+the selected Node and the shared `codex`.
+`osdk exec --tool` publishes shims first and reports any publication conflict
+before starting the child process.
+
 ## Move legacy Node-global packages into the shared prefix
 
 `osdk doctor` lists legacy packages inside each Node version, their exact versions
-and paths, and duplicates in the shared prefix. Preview first, then explicitly
-select the source package version to retain:
+and paths, and duplicates in the shared prefix. Preview first, then choose
+which copy to keep:
 
 ```bash
 osdk node migrate-packages --from 24.18.1 --to-global
+osdk node migrate-packages --from 24.18.1 --to-global --keep-shared --package @openai/codex
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts --apply
 ```
 
 Choose either `--to-global` or `--to`. Repeat `--package NAME` to migrate only
-selected source packages. A differing shared version requires explicit
-`--package` selection; osdk never chooses by version order. Without `--apply`,
-only package metadata is read and no npm process runs. npm/Corepack themselves
-are excluded. Packages with install scripts or gyp markers are skipped by default,
+selected source packages. Use `--keep-shared --package NAME` to retain the shared
+version or `--package NAME` alone to replace it with the Node copy. Omit
+`--apply` to preview. npm and Corepack themselves are excluded.
+
+Keep-shared mode works for matching and differing versions. The shared copy
+must provide every command declared by the old copy. Cleanup stops if another
+package owns an old launcher or other links still point into the old package.
+This mode does not run npm or lifecycle scripts and cannot be combined with
+`--allow-scripts`. Pause other npm operations on both prefixes before applying.
+
+Reinstallation skips packages with install scripts or gyp markers by default,
 leaving their source copies intact. Add `--allow-scripts` to include them and enable
 npm lifecycle scripts for the selected packages and their dependencies. This flag
 requires `--to-global` and at least one `--package NAME`; `--apply` is still required

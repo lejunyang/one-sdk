@@ -11452,6 +11452,72 @@ fn node_only_exec_provides_cache_for_bundled_npm() {
     assert!(stdout.lines().any(|line| line == expected));
 }
 
+/// `exec --tool node@X` keeps that Node authoritative for `node`, yet lets a
+/// shared npm command win over the legacy copy left inside its directory.
+#[cfg(unix)]
+#[test]
+fn node_exec_prefers_shared_npm_commands_over_legacy_node_launchers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // This exercises child lookup. Exclude the optional runtime command from
+    // shim publication so the separate duplicate-shim check permits exec.
+    std::fs::write(
+        root.join("osdk.toml"),
+        "[settings.shims.tools.node]\nexclude = ['corepack']\n",
+    )
+    .unwrap();
+    let write = |path: &Path, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let node_bin = root.join("installs/node/20.0.0/bin");
+    write(&node_bin.join("node"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo SELECTED_NODE; else exec /bin/sh \"$@\"; fi\n");
+    write(
+        &node_bin.join("corepack"),
+        "#!/bin/sh\necho SELECTED_COREPACK\n",
+    );
+    write(&node_bin.join("probe-cmd"), "#!/bin/sh\necho LEGACY\n");
+    std::fs::write(root.join("installs/node/20.0.0/.osdk-complete"), b"").unwrap();
+    let shared = root.join("data/global/npm/bin");
+    write(
+        &shared.join("probe-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    let probe = "printf '%s|%s|%s|%s\\n' \"$(node --version)\" \"$(corepack)\" \"$(command -v probe-cmd)\" \"$(probe-cmd)\"";
+    let run = || {
+        let output = run_isolated(
+            root,
+            &[
+                "--offline",
+                "exec",
+                "--tool",
+                "node@20.0.0",
+                "--",
+                "/bin/sh",
+                "-c",
+                probe,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+    let expected = format!(
+        "SELECTED_NODE|SELECTED_COREPACK|{}|SHARED",
+        shared.join("probe-cmd").display()
+    );
+    assert_eq!(run(), expected);
+    write(&shared.join("corepack"), "#!/bin/sh\necho WRONG_COREPACK\n");
+    assert_eq!(run(), expected);
+}
+
 #[cfg(unix)]
 fn write_fake_registry_manager(
     root: &Path,
@@ -16343,6 +16409,7 @@ fn doctor_reports_legacy_node_global_packages_and_shared_duplicates() {
         "agentbuddy@1.5.10",
         "other-cli@2.0.0",
         "--to-global",
+        "--keep-shared --package agentbuddy",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
@@ -16759,6 +16826,10 @@ fn shared_node_migration_plans_duplicates_without_changing_packages() {
         text.contains("\n    select Node: --package agentbuddy\n"),
         "{text}"
     );
+    assert!(
+        text.contains("keep shared: --keep-shared --package agentbuddy"),
+        "{text}"
+    );
     assert!(!text.contains(&*source.to_string_lossy()), "{text}");
     let apply = run_isolated(
         temp.path(),
@@ -16951,6 +17022,256 @@ fi
     )
     .unwrap();
     (source, shared)
+}
+
+fn keep_shared_launchers(prefix: &Path, name: &str, target: &str) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let launcher = prefix.join("bin").join(name);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(Path::new("..").join(target), &launcher).unwrap();
+        vec![launcher]
+    }
+    #[cfg(windows)]
+    {
+        let cmd = prefix.join(format!("{name}.cmd"));
+        let sh = prefix.join(name);
+        let ps1 = prefix.join(format!("{name}.ps1"));
+        let windows_target = target.replace('/', "\\");
+        std::fs::write(
+            &cmd,
+            format!(
+                "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nnode \"%dp0%\\{windows_target}\" %*\r\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &sh,
+            format!("#!/bin/sh\nexec node \"$basedir/{target}\" \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &ps1,
+            format!("#!/usr/bin/env pwsh\n& \"node$exe\" \"$basedir/{target}\" $args\n"),
+        )
+        .unwrap();
+        vec![cmd, sh, ps1]
+    }
+}
+
+fn keep_shared_launcher_contents(launchers: &[PathBuf]) -> Vec<Vec<u8>> {
+    launchers
+        .iter()
+        .map(|launcher| {
+            if launcher.is_symlink() {
+                std::fs::read_link(launcher)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec()
+            } else {
+                std::fs::read(launcher).unwrap()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn shared_node_migration_keep_shared_only_cleans_owned_legacy_entries() {
+    use osdk_core::store::dirlink;
+
+    let modules = if cfg!(windows) {
+        "node_modules"
+    } else {
+        "lib/node_modules"
+    };
+    for problem in [
+        "",
+        "missing shared",
+        "same version",
+        "unowned shared",
+        "unowned legacy",
+        "missing package",
+        "linked package",
+        "unselected alias",
+        "unrelated shim",
+    ] {
+        let temp = tempfile::Builder::new()
+            .prefix("Node 迁移 ")
+            .tempdir()
+            .unwrap();
+        let root = temp.path();
+        let old = write_legacy_global_package(root, "20.0.0", "agentbuddy", "1.7.11");
+        add_npm_install_script(&old);
+        let other_version = write_legacy_global_package(root, "22.0.0", "agentbuddy", "1.7.11");
+        let other_package = write_legacy_global_package(root, "20.0.0", "other-cli", "2.0.0");
+        let old_prefix = root.join("installs/node/20.0.0");
+        let npm = if cfg!(windows) {
+            old_prefix.join("npm.cmd")
+        } else {
+            old_prefix.join("bin/npm")
+        };
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(npm, "exit 99").unwrap();
+
+        let target = format!("{modules}/agentbuddy/bin/cli.js");
+        let other_target = format!("{modules}/other-cli/bin/cli.js");
+        let old_bins = keep_shared_launchers(
+            &old_prefix,
+            "agentbuddy",
+            if problem == "unowned legacy" {
+                &other_target
+            } else {
+                &target
+            },
+        );
+        let other_bins = keep_shared_launchers(&old_prefix, "other-cli", &other_target);
+
+        let shared_prefix = root.join("data/global/npm");
+        let shared_modules = shared_prefix.join(modules);
+        let shared = shared_modules.join("agentbuddy");
+        let cli = shared.join("bin/cli.js");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let manifest = serde_json::json!({
+            "name": "agentbuddy",
+            "version": if problem == "same version" { "1.7.11" } else { "2.14.0" },
+            "bin": {"agentbuddy": "bin/cli.js"},
+            "scripts": {"postinstall": "exit 99"},
+        })
+        .to_string();
+        std::fs::write(shared.join("package.json"), &manifest).unwrap();
+        std::fs::write(&cli, "shared fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let external = root.join("local project");
+        std::fs::create_dir_all(external.join("bin")).unwrap();
+        std::fs::write(
+            external.join("package.json"),
+            r#"{"name":"local-cli","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let external_target = external.join("bin/cli.js");
+        std::fs::write(&external_target, "original local project").unwrap();
+        let external_link = shared_modules.join("linked");
+        dirlink::create(&external, &external_link).unwrap();
+        if problem == "linked package" {
+            dirlink::create(&external, &old_prefix.join(modules).join("linked")).unwrap();
+        }
+        if problem == "unselected alias" {
+            dirlink::create(&old, &old_prefix.join(modules).join("another-name")).unwrap();
+        }
+        let shared_bins = match problem {
+            "missing shared" => Vec::new(),
+            "unowned shared" => keep_shared_launchers(
+                &shared_prefix,
+                "agentbuddy",
+                &format!("{modules}/linked/bin/cli.js"),
+            ),
+            _ => keep_shared_launchers(&shared_prefix, "agentbuddy", &target),
+        };
+
+        let shim = root
+            .join("data/bin")
+            .join(format!("osdk-shim{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(shim, "fixture shim").unwrap();
+        let command_shim = root.join("data/shims/agentbuddy");
+        if problem == "unrelated shim" {
+            std::fs::create_dir_all(command_shim.parent().unwrap()).unwrap();
+            std::fs::write(&command_shim, "unrelated").unwrap();
+        }
+        let name = match problem {
+            "linked package" => "linked",
+            "missing package" => "missing",
+            _ => "agentbuddy",
+        };
+        let args = [
+            "node",
+            "migrate-packages",
+            "--from",
+            "20.0.0",
+            "--to-global",
+            "--keep-shared",
+            "--package",
+            name,
+        ];
+
+        let old_contents = keep_shared_launcher_contents(&old_bins);
+        let shared_contents = keep_shared_launcher_contents(&shared_bins);
+        let other_contents = keep_shared_launcher_contents(&other_bins);
+        let preview = run_isolated(root, &args);
+        let good = matches!(problem, "" | "same version");
+        assert_eq!(
+            preview.status.success(),
+            good || problem == "unrelated shim",
+            "{problem}: {preview:?}"
+        );
+        assert!(old.exists(), "{problem}");
+        assert_eq!(keep_shared_launcher_contents(&old_bins), old_contents);
+        assert_eq!(keep_shared_launcher_contents(&shared_bins), shared_contents);
+        if good {
+            assert!(String::from_utf8_lossy(&preview.stdout).contains("keep agentbuddy@"));
+        }
+
+        let output = run_isolated(root, &[args.as_slice(), &["--apply"]].concat());
+        assert_eq!(output.status.success(), good, "{problem}: {output:?}");
+        assert_eq!(old.exists(), !good, "{problem}");
+        if good {
+            assert!(old_bins.iter().all(|bin| bin.symlink_metadata().is_err()));
+            assert!(command_shim.is_file());
+            #[cfg(windows)]
+            assert!(command_shim.with_extension("cmd").is_file());
+        } else {
+            assert_eq!(keep_shared_launcher_contents(&old_bins), old_contents);
+        }
+        assert_eq!(
+            std::fs::read_to_string(shared.join("package.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(std::fs::read_to_string(cli).unwrap(), "shared fixture");
+        assert_eq!(keep_shared_launcher_contents(&shared_bins), shared_contents);
+        assert_eq!(keep_shared_launcher_contents(&other_bins), other_contents);
+        assert!(other_version.exists() && other_package.exists());
+        assert!(dirlink::exists(&external_link));
+        assert_eq!(
+            std::fs::read_to_string(external_target).unwrap(),
+            "original local project"
+        );
+        if problem == "unrelated shim" {
+            assert_eq!(std::fs::read_to_string(&command_shim).unwrap(), "unrelated");
+        }
+    }
+}
+
+#[test]
+fn shared_node_migration_keep_shared_requires_names_and_excludes_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = [
+        "node",
+        "migrate-packages",
+        "--from",
+        "24.18.1",
+        "--keep-shared",
+    ];
+    for (args, expected) in [
+        (vec!["--to-global"], "--package"),
+        (vec!["--to", "22.0.0"], "--to-global"),
+        (
+            vec!["--to-global", "--package", "example", "--allow-scripts"],
+            "--allow-scripts",
+        ),
+    ] {
+        let result = run_isolated(temp.path(), &[base.as_slice(), &args].concat());
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{result:?}"
+        );
+    }
 }
 
 #[cfg(unix)]

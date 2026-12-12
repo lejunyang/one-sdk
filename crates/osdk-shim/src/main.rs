@@ -357,7 +357,10 @@ fn real_main() -> i32 {
             }
         }
     }
-    if backend.id().starts_with("npm:") {
+    let mut runtime_bins = Vec::new();
+    let mut use_system_path = false;
+    let mut pnpm_global_bin = None;
+    let child_bins = if backend.id().starts_with("npm:") {
         let node_backend = registry.get("node").unwrap();
         let node_bin_paths = match manifest_bound_node_bin_paths(
             &ctx,
@@ -373,9 +376,10 @@ fn real_main() -> i32 {
                 return 1;
             }
         };
-        let mut exact_runtime_path = node_bin_paths;
-        exact_runtime_path.extend(bin_dirs.clone());
-        prepend_env_path(&mut exec_env, exact_runtime_path);
+        runtime_bins = node_bin_paths;
+        let mut paths = runtime_bins.clone();
+        paths.extend(bin_dirs);
+        paths
     } else if osdk_core::execution::enabled(&ctx) && matches!(backend.id(), "npm" | "pnpm" | "yarn")
     {
         let (mut node_bins, node_env) = match osdk_core::execution::runtime_environment(
@@ -391,16 +395,10 @@ fn real_main() -> i32 {
             }
         };
         exec_env.extend(node_env);
+        runtime_bins = node_bins.clone();
         node_bins.extend(bin_dirs);
-        match osdk_core::execution::path_with(&ctx, node_bins) {
-            Ok(path) => {
-                exec_env.insert("PATH".into(), path);
-            }
-            Err(error) => {
-                eprintln!("osdk-shim: {error}");
-                return 1;
-            }
-        }
+        use_system_path = true;
+        node_bins
     } else if backend.id() == "pnpm" || backend.id() == "yarn" {
         let node_backend = registry.get("node").unwrap();
         let active_node = match resolve_active_config(
@@ -429,20 +427,45 @@ fn real_main() -> i32 {
             return 1;
         };
         let node = ToolVersion::new("node", node_version);
-        prepend_env_path(
-            &mut exec_env,
-            managed_bin_paths(&ctx, &*node_backend, &node),
-        );
-        prepend_env_path(&mut exec_env, bin_dirs);
+        runtime_bins = managed_bin_paths(&ctx, &*node_backend, &node);
+        let mut paths = bin_dirs;
+        paths.extend(runtime_bins.clone());
         if backend.id() == "pnpm" {
             // pnpm 11 self-checks that its global bin dir ($PNPM_HOME/bin) is on
             // PATH before a global install. Put it there so a redirected
             // `pnpm add -g` is accepted; the user's shell still resolves these
             // commands through the shims dir, which activation keeps ahead.
-            prepend_env_path(&mut exec_env, vec![ctx.dirs.pnpm_global_home().join("bin")]);
+            pnpm_global_bin = Some(ctx.dirs.pnpm_global_home().join("bin"));
+        }
+        paths
+    } else {
+        if backend.id() == "node" {
+            runtime_bins = bin_dirs.clone();
+        }
+        bin_dirs
+    };
+    let child_bins = match osdk_core::execution::node_child_path(&ctx, child_bins, &runtime_bins) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("osdk-shim: {error}");
+            return 1;
+        }
+    };
+    if use_system_path {
+        match osdk_core::execution::path_with(&ctx, child_bins) {
+            Ok(path) => {
+                exec_env.insert("PATH".into(), path);
+            }
+            Err(error) => {
+                eprintln!("osdk-shim: {error}");
+                return 1;
+            }
         }
     } else {
-        prepend_env_path(&mut exec_env, bin_dirs);
+        prepend_env_path(
+            &mut exec_env,
+            pnpm_global_bin.into_iter().chain(child_bins).collect(),
+        );
     }
 
     if package_manager_for_backend(backend.id(), &tool_name, &version).is_some()
@@ -506,16 +529,20 @@ fn exec_system_target(
     args: &[String],
 ) -> i32 {
     let prepare = || -> osdk_core::error::Result<_> {
-        let mut bins = Vec::new();
         let mut env = std::collections::BTreeMap::new();
-        if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn") || matches!(name, "npm" | "npx")
+        let manager_bin = target.bin_dir().to_path_buf();
+        let bins = if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn")
+            || matches!(name, "npm" | "npx")
         {
             let (node_bins, node_env) =
                 osdk_core::execution::runtime_environment(ctx, registry, cwd, "node")?;
-            bins.extend(node_bins);
             env.extend(node_env);
-        }
-        bins.push(target.bin_dir().to_path_buf());
+            let mut bins = node_bins.clone();
+            bins.push(manager_bin);
+            osdk_core::execution::node_child_path(ctx, bins, &node_bins)?
+        } else {
+            vec![manager_bin]
+        };
         env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         Ok(env)
     };
@@ -1044,6 +1071,7 @@ fn exec_global_command(
     let prepare = || -> osdk_core::error::Result<_> {
         let mut env = std::collections::BTreeMap::new();
         let mut bins = Vec::new();
+        let mut runtime_bins = Vec::new();
         let mut external = None;
         if let Some(host) = host {
             let backend = registry.get(host)?;
@@ -1058,7 +1086,8 @@ fn exec_global_command(
                     external = Some(target);
                 }
                 _ => {
-                    let (runtime_bins, runtime_env) =
+                    let runtime_env;
+                    (runtime_bins, runtime_env) =
                         osdk_core::execution::runtime_environment(ctx, registry, &cwd, host)?;
                     let executable = find_exe(&runtime_bins, host).filter(|path| {
                         #[cfg(unix)]
@@ -1078,17 +1107,20 @@ fn exec_global_command(
                             "selected {host} runtime executable is missing or not executable"
                         )));
                     }
-                    bins.extend(runtime_bins);
+                    bins.extend(runtime_bins.clone());
                     env.extend(runtime_env);
                 }
             }
         }
-        // The selected host precedes global bins: a package named `node` must
-        // not replace the interpreter. Keep native launchers intact.
         bins.push(command.bin_dir.clone());
         if external.is_some() {
             env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         } else {
+            let bins = if host == Some("node") {
+                osdk_core::execution::node_child_path(ctx, bins, &runtime_bins)?
+            } else {
+                bins
+            };
             prepend_env_path(&mut env, bins);
         }
         Ok((env, external))

@@ -169,6 +169,9 @@ fn localize_subcommands(cmd: Command) -> Command {
                         a.help(h("help.node.migrate.flag.to_global"))
                     })
                     .mut_arg("package", |a| a.help(h("help.node.migrate.arg.package")))
+                    .mut_arg("keep_shared", |a| {
+                        a.help(h("help.node.migrate.flag.keep_shared"))
+                    })
                     .mut_arg("apply", |a| a.help(h("help.node.migrate.flag.apply")))
             })
     })

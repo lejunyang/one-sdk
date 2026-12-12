@@ -25,8 +25,15 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "help.node.migrate.arg.package",
         (
-            "Select a source package and replace a differing shared version (repeatable)",
-            "选择源包并替换共享目录中的不同版本（可重复）",
+            "Select a source package. Replaces shared versions unless --keep-shared is set (repeatable)",
+            "选择源包。默认替换共享版本，可用 --keep-shared 保留共享版本（可重复）",
+        ),
+    );
+    m.insert(
+        "help.node.migrate.flag.keep_shared",
+        (
+            "Keep selected shared packages and remove only their old Node-local copies",
+            "保留选中的共享包，只清理它们在指定 Node 下的旧副本",
         ),
     );
     m.insert(
@@ -267,8 +274,22 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "msg.node_migrate_duplicate",
         (
-            "{name}: Node {source} / npm {target}\n    select Node: --package {name}",
-            "{name}：Node {source} / npm {target}\n    选择 Node 版本：--package {name}",
+            "{name}: Node {source} / npm {target}\n    keep shared: --keep-shared --package {name}\n    select Node: --package {name}",
+            "{name}：Node {source} / npm {target}\n    保留共享版本：--keep-shared --package {name}\n    选择 Node 版本：--package {name}",
+        ),
+    );
+    m.insert(
+        "msg.node_migrate_keep",
+        (
+            "keep {shared}; remove legacy {legacy}",
+            "保留共享版 {shared}，清理旧副本 {legacy}",
+        ),
+    );
+    m.insert(
+        "msg.node_migrate_kept",
+        (
+            "kept {count} shared package(s); legacy copies removed",
+            "已保留 {count} 个共享包，旧副本已清理",
         ),
     );
     m.insert(

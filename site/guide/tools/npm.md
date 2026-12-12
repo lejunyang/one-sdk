@@ -189,7 +189,8 @@ shim 的退出后对账，安装完成后运行 `osdk reshim` 发布入口。
 
 旧全局包若仍留在 Node 版本目录，用 `osdk doctor` 检查重复安装，再按
 [Node 迁移流程](../runtimes/node#将旧-node-全局包迁往共享目录)预览并执行
-`node migrate-packages --from VERSION --to-global`。不同版本需明确选择源包。
+`node migrate-packages --from VERSION --to-global`。用 `--keep-shared --package NAME`
+保留共享版本并清理旧副本，用 `--package NAME` 显式选择源版本替换共享包。
 
 ### 全局安装脚本被拦时
 

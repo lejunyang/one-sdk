@@ -6,6 +6,7 @@ pub mod diagnostics;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -827,6 +828,159 @@ fn observed_version(tool: &str, text: &str) -> Option<String> {
     None
 }
 
+/// Commands a managed Node directory answers for, whatever else lies beside it.
+const NODE_OWNED_COMMANDS: [&str; 4] = ["node", "npm", "npx", "corepack"];
+#[cfg(unix)]
+const NODE_LAUNCHER_SUFFIXES: &[&str] = &[""];
+#[cfg(windows)]
+const NODE_LAUNCHER_SUFFIXES: &[&str] = &["", ".exe", ".cmd", ".bat", ".ps1"];
+
+/// Child PATH order for a process running on a managed Node.
+///
+/// An unmigrated Node directory still holds launchers from legacy `npm i -g`
+/// runs. Prepending it whole let those stale copies shadow explicitly selected
+/// tools and osdk's shared npm prefix in every subprocess. Node therefore keeps
+/// authority over its own commands through a directory of just those launchers
+/// when there is a collision. The ordinary commands in explicit tool bins and
+/// the shared npm bin can then precede the full Node directory in both cases.
+/// External Node directories are left as they are.
+pub fn node_child_path(
+    ctx: &Ctx,
+    paths: Vec<PathBuf>,
+    node_bins: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let Some(first) = paths.iter().position(|path| node_bins.contains(path)) else {
+        return Ok(paths);
+    };
+    if !node_bins
+        .iter()
+        .all(|path| path.starts_with(&ctx.dirs.installs))
+    {
+        return Ok(paths);
+    }
+    let shared = if cfg!(windows) {
+        ctx.dirs.npm_global_prefix()
+    } else {
+        ctx.dirs.npm_global_prefix().join("bin")
+    };
+    let mut paths = paths;
+    let rest = paths.split_off(first);
+    let listed = paths.contains(&shared) || rest.contains(&shared);
+    paths.retain(|path| path != &shared);
+    let (nodes, mut others): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .filter(|path| path != &shared)
+        .partition(|path| node_bins.contains(path));
+    if listed || shared.is_dir() {
+        others.push(shared);
+    }
+    let launchers: Vec<_> = NODE_OWNED_COMMANDS
+        .into_iter()
+        .filter(|command| {
+            others
+                .iter()
+                .any(|dir| node_launcher_names(command).any(|name| dir.join(name).is_file()))
+        })
+        .flat_map(node_launcher_names)
+        .filter_map(|name| {
+            nodes
+                .iter()
+                .map(|dir| dir.join(&name))
+                .find(|path| path.is_file())
+        })
+        .collect();
+    if !launchers.is_empty() {
+        paths.push(node_runtime_bin(&ctx.dirs.cache, &launchers)?);
+    }
+    paths.extend(others);
+    paths.extend(nodes);
+    Ok(paths)
+}
+
+fn node_launcher_names(command: &str) -> impl Iterator<Item = String> + '_ {
+    NODE_LAUNCHER_SUFFIXES
+        .iter()
+        .map(move |suffix| format!("{command}{suffix}"))
+}
+
+/// Publish the complete directory at once so concurrent launches see the
+/// same set of entries. Version-specific paths keep nested processes bound
+/// to the runtime that prepared their PATH.
+fn node_runtime_bin(cache: &Path, launchers: &[PathBuf]) -> Result<PathBuf> {
+    let mut key = DefaultHasher::new();
+    launchers.hash(&mut key);
+    // Windows native entries may be links to the file itself rather than
+    // its pathname. A forced reinstall needs a fresh directory in that case.
+    #[cfg(windows)]
+    for launcher in launchers
+        .iter()
+        .filter(|path| path.extension() == Some("exe".as_ref()))
+    {
+        same_file::Handle::from_path(launcher)?.hash(&mut key);
+        std::fs::metadata(launcher)?.modified()?.hash(&mut key);
+    }
+    let parent = cache.join("node-runtime-path");
+    let bin = parent.join(format!("{:016x}", key.finish()));
+    if !bin.is_dir() {
+        std::fs::create_dir_all(&parent).map_err(|e| Error::io(&parent, e))?;
+        let staging = tempfile::tempdir_in(&parent).map_err(|e| Error::io(&parent, e))?;
+        link_node_launchers(launchers, staging.path())?;
+        if let Err(error) = std::fs::rename(staging.path(), &bin) {
+            if !bin.is_dir() {
+                return Err(Error::io(&bin, error));
+            }
+        }
+    }
+    Ok(bin)
+}
+
+#[cfg(unix)]
+fn link_node_launchers(launchers: &[PathBuf], bin: &Path) -> Result<()> {
+    for source in launchers {
+        let entry = bin.join(source.file_name().expect("Node launcher file name"));
+        std::os::unix::fs::symlink(source, &entry).map_err(|e| Error::io(&entry, e))?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn link_node_launchers(launchers: &[PathBuf], bin: &Path) -> Result<()> {
+    let mut sources = BTreeMap::new();
+    for source in launchers {
+        let name = source.file_name().expect("Node launcher file name");
+        let entry = bin.join(name);
+        let extension = source.extension().and_then(|ext| ext.to_str());
+        if extension == Some("exe") {
+            std::fs::hard_link(source, &entry)
+                .or_else(|_| std::fs::copy(source, &entry).map(|_| ()))
+                .map_err(|e| Error::io(&entry, e))?;
+            continue;
+        }
+        // The original script still sees its bundled JS down the junction.
+        // The forwarding script only needs ASCII and junctions need no
+        // symlink privilege.
+        let parent = source.parent().expect("Node launcher directory");
+        let next = sources.len();
+        let directory = match sources.entry(parent) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let name = format!("source-{next}");
+                let link = bin.join(&name);
+                crate::fs::create_junction(parent, &link).map_err(|e| Error::io(&link, e))?;
+                entry.insert(name)
+            }
+        };
+        let name = name.to_string_lossy();
+        let script = match extension {
+            Some("cmd" | "bat") => format!("@echo off\r\n\"%~dp0{directory}\\{name}\" %*\r\n"),
+            Some("ps1") => format!("& \"$PSScriptRoot\\{directory}\\{name}\" @args\r\n"),
+            _ => format!("#!/bin/sh\nexec \"${{0%/*}}/{directory}/{name}\" \"$@\"\n"),
+        };
+        std::fs::write(&entry, script).map_err(|e| Error::io(&entry, e))?;
+    }
+    Ok(())
+}
+
 pub fn path_with(ctx: &Ctx, directories: impl IntoIterator<Item = PathBuf>) -> Result<String> {
     let mut paths: Vec<_> = directories.into_iter().collect();
     paths.extend(std::env::split_paths(&ambient_path()).filter(|p| {
@@ -1070,6 +1224,106 @@ fn resolve_inner(
 #[cfg(test)]
 mod tests {
     use super::observed_version;
+
+    /// Legacy launchers in an unmigrated Node directory sit behind explicit
+    /// tools and the shared npm bin, while Node-owned names stay with Node.
+    #[test]
+    fn node_child_path_puts_shared_and_explicit_bins_before_legacy_node_launchers() {
+        use std::path::PathBuf;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dirs = crate::dirs::Dirs::resolve_from(|key| match key {
+            "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
+            "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),
+            "OSDK_CONFIG_DIR" => Some(root.join("config").display().to_string()),
+            "OSDK_INSTALL_DIR" => Some(root.join("installs").display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let ctx = crate::backend::Ctx {
+            dirs: dirs.clone(),
+            platform: crate::platform::Platform::current(),
+            config: crate::config::Config::default(),
+            client: reqwest::Client::new(),
+            cas: std::sync::Arc::new(crate::store::Cas::new(dirs.store.clone())),
+            show_progress: false,
+        };
+        let shared = if cfg!(windows) {
+            dirs.npm_global_prefix()
+        } else {
+            dirs.npm_global_prefix().join("bin")
+        };
+        let launcher = |dir: &std::path::Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = if cfg!(windows) {
+                format!("{name}.cmd")
+            } else {
+                name.to_string()
+            };
+            std::fs::write(dir.join(file), "").unwrap();
+        };
+        let node = dirs.installs.join("node/22.1.0/bin");
+        let tool = root.join("tool/bin");
+        let manager = dirs.installs.join("npm/11.0.0/bin");
+        let before = root.join("project/bin");
+        launcher(&node, "node");
+        launcher(&tool, "tool");
+        let owned = |paths: &[&PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|path| path.to_path_buf()).collect()
+        };
+        let order = |paths: &[&PathBuf], nodes: &[&PathBuf]| -> Vec<PathBuf> {
+            super::node_child_path(&ctx, owned(paths), &owned(nodes)).unwrap()
+        };
+
+        // Explicit tools move ahead and earlier entries keep their place.
+        assert_eq!(
+            order(&[&before, &node, &tool, &manager], &[&node]),
+            owned(&[&before, &tool, &manager, &node])
+        );
+        // An empty shared directory adds an entry that resolves nothing.
+        std::fs::create_dir_all(&shared).unwrap();
+        assert_eq!(order(&[&node], &[&node]), owned(&[&shared, &node]));
+        launcher(&shared, "codex");
+        assert_eq!(
+            order(&[&node, &tool], &[&node]),
+            owned(&[&tool, &shared, &node])
+        );
+        // Already listed (a shared global command): moved, not duplicated.
+        assert_eq!(order(&[&node, &shared], &[&node]), owned(&[&shared, &node]));
+        assert_eq!(order(&[&shared, &node], &[&node]), owned(&[&shared, &node]));
+        // Collisions protect just the selected runtime launchers before the
+        // explicit tool and shared bins. Neither bin loses its priority.
+        launcher(&node, "npm");
+        launcher(&node, "codex");
+        launcher(&manager, "npm");
+        launcher(&shared, "node");
+        let paths = order(&[&before, &node, &tool, &manager], &[&node]);
+        assert_eq!(paths[0], before);
+        assert_eq!(paths[2..], owned(&[&tool, &manager, &shared, &node]));
+        let runtime_bin = &paths[1];
+        assert!(runtime_bin.starts_with(&dirs.cache));
+        for name in ["node", "npm"]
+            .into_iter()
+            .flat_map(super::node_launcher_names)
+            .filter(|name| node.join(name).is_file())
+        {
+            assert!(runtime_bin.join(name).is_file());
+        }
+        let files = std::fs::read_dir(runtime_bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .count();
+        assert_eq!(files, 2);
+        assert_eq!(order(&[&before, &node, &tool, &manager], &[&node]), paths);
+        // Without Node, or with a Node outside osdk's installs, nothing moves.
+        assert_eq!(order(&[&tool, &manager], &[]), owned(&[&tool, &manager]));
+        let external = root.join("usr/bin");
+        assert_eq!(
+            order(&[&external, &tool], &[&external]),
+            owned(&[&external, &tool])
+        );
+    }
 
     #[test]
     fn ambient_path_removes_only_the_recorded_segment() {

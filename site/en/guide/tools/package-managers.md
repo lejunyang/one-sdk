@@ -230,6 +230,10 @@ a runtime: its shim resolves Node from the current project's `tool_order` and
 user defaults, without requiring a separate npm/pnpm/Yarn installation. It never
 chooses an arbitrary installed Node or installs a missing runtime automatically.
 
+When a package-manager shim selects a system npm, pnpm, or Yarn and a managed
+Node, its subprocesses also prefer shared npm commands to old copies in the
+Node directory. The selected Node still takes priority for runtime commands.
+
 ```bash
 # In a project with Node selected and installed:
 npm i -g typescript

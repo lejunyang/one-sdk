@@ -441,15 +441,15 @@ pub async fn exec_cmd(
     let requests = gather_requests(app, tools)?;
     let resolved = install_requests(app, requests, Vec::new(), false, false).await?;
     let mut paths = Vec::new();
+    let mut node_bins = Vec::new();
     let mut env = std::collections::BTreeMap::new();
     for (request, version) in &resolved {
         let backend = app.registry.get(&version.backend)?;
-        paths.extend(managed_bin_paths(
-            &app.ctx,
-            backend.as_ref(),
-            version,
-            Some(request),
-        )?);
+        let bins = managed_bin_paths(&app.ctx, backend.as_ref(), version, Some(request))?;
+        if version.backend == "node" {
+            node_bins.extend(bins.clone());
+        }
+        paths.extend(bins);
         env.extend(backend.exec_env(&app.ctx, version)?);
     }
     // JVM tools that bundle no runtime abort unless a JDK is visible, and no
@@ -472,6 +472,7 @@ pub async fn exec_cmd(
         }
     }
     paths.sort_by_key(|path| managed_runtime_path_priority(path));
+    let mut paths = osdk_core::execution::node_child_path(&app.ctx, paths, &node_bins)?;
     let managed_paths = paths.clone();
     let existing_path = std::env::var_os("PATH").unwrap_or_default();
     paths.extend(std::env::split_paths(&existing_path));

@@ -355,7 +355,7 @@ Linux workspace 测试与完整 Windows GNU Wine 套件。
 
 ## 原生全局命令路由
 
-直接原生全局安装与动态 npm receipt 分开。shim 扫描已知共享 bin 目录；npm/pnpm/Yarn 应用共用 Managed/System Node resolver，不解析或要求包管理器本身的安装。未选择宿主或所选宿主损坏时，在执行 launcher 前失败；已安装版本清单绝不充当默认选择。系统宿主通过完整子进程环境恢复注入的目录变量。所选宿主 bin 排在全局 bin 前面。可识别的原生可执行头跳过运行时选择，直接 env shebang 可选择 Bun/Deno。原生 wrapper 和绝对解释器保持不变，不转换成替代安装计划。
+直接原生全局安装与动态 npm receipt 分开。shim 扫描已知共享 bin 目录；npm/pnpm/Yarn 应用共用 Managed/System Node resolver，不解析或要求包管理器本身的安装。未选择宿主或所选宿主损坏时，在执行 launcher 前失败；已安装版本清单绝不充当默认选择。系统宿主通过完整子进程环境恢复注入的目录变量。所选宿主为受管 Node 时，`execution::node_child_path` 决定子进程 PATH：第一个 Node 目录之后列出的显式工具目录和共享 npm bin 排在完整 Node 目录之前，因此其中的普通命令优先于旧全局副本。遇到运行时命令重名时，osdk 在 PATH 更前面加一个缓存目录，只为发生重名的 `node`、`npm`、`npx` 或 `corepack` 放入所选 Node 已有的入口。原安装目录与共享命令仍可供子进程使用。Node shim、动态 npm 工具、npm/pnpm/Yarn shim（含系统包管理器搭配受管 Node）和 `osdk exec --tool` 共用这条规则；外部 Node 目录保持原顺序。可识别的原生可执行头跳过运行时选择，直接 env shebang 可选择 Bun/Deno。原生 wrapper 和绝对解释器保持不变，不转换成替代安装计划。
 
 Yarn Classic 扫描 `node_modules/.bin`。Go/Cargo 输出目录也参与全局发现，其应用 shim 不解析编译器版本。Rust SDK 二进制及保留名称/文件身份确认的 rustup proxy 仍属于工具链。`reshim` 发现这些原生应用，不创建托管 receipt 或可移植 lock；原生包删除仍由原生管理器负责。
 
@@ -386,6 +386,13 @@ Node 随附 npm（Unix 的 `lib/node_modules/npm`、Windows 的 `node_modules/np
 不交给暂存 npm；npm 退出且迁移产物校验通过后，按原始链接文本恢复，再发布目录。恢复前
 检查位置未被 npm 占用、父目录未被换成链接，冲突则中止发布。因此不会复制或写入外部项目，
 相对链接在发布回原位置后仍指向原目标。
+
+`--keep-shared --package NAME` 同时持有共享迁移锁和 osdk 全局 npm 状态锁。它检查包安装键、
+真实目录、bin 目标和 launcher 归属。Unix 核对符号链接，Windows 核对批处理及已存在的 shell 包装器。
+未选链接仍引用旧包时会停止。共享命令可通过 shim 路由后，先把归属旧包的入口再把包目录移入
+源 prefix 内的同卷暂存目录。移动失败会逆序恢复，恢复遇到已占用的路径会保留暂存并报告位置。
+进程中断时可从 `.npm-keep-shared-*` 按原相对路径恢复已移动的条目。共享 prefix 无写入，
+清理和恢复都不调用 npm。直接运行 npm 的进程不受 osdk 锁约束。
 
 Node 版本间迁移（`--to`）也显式指定 prefix，不受激活变量或 builtin 默认值影响。
 执行前解析目标 prefix，在实际目录内备份全局 `node_modules` 和命令入口。Unix 上也按

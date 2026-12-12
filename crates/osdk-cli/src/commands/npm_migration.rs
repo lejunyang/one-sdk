@@ -15,6 +15,7 @@ use osdk_core::global_scripts::{
 use osdk_core::inventory::{scan_installs, ScanOptions};
 use osdk_core::tool::InstallScope;
 
+mod keep_shared;
 pub(super) mod rollback;
 
 #[derive(Debug)]
@@ -80,10 +81,8 @@ fn packages(prefix: &Path) -> Result<Vec<GlobalPackage>> {
         // npm link and npm aliases need not use their manifest name as the
         // installation key. Inventory them for command ownership, but do not
         // turn them into registry reinstall requests.
-        let linked = std::fs::symlink_metadata(&root)?.file_type().is_symlink()
-            || std::fs::symlink_metadata(root.parent().unwrap())?
-                .file_type()
-                .is_symlink();
+        let linked = osdk_core::store::dirlink::is_link(&root.symlink_metadata()?)
+            || osdk_core::store::dirlink::exists(root.parent().unwrap());
         let registry_package = !linked && name == expected_name;
         if registry_package
             && !matches!(VersionSpec::parse(version), VersionSpec::Exact(ref exact) if exact == version)
@@ -151,7 +150,8 @@ pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
                     path = package.root.display()
                 )
             );
-            if let Some(other) = shared.iter().find(|other| other.name == package.name) {
+            let duplicate = shared.iter().find(|other| other.name == package.name);
+            if let Some(other) = duplicate {
                 println!(
                     "    {}",
                     t!(
@@ -162,9 +162,20 @@ pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
                 );
             }
             if package.registry_package {
+                if duplicate.is_some_and(|other| other.registry_package) {
+                    println!(
+                        "    osdk node migrate-packages --from {version} --to-global --keep-shared --package {}",
+                        package.name
+                    );
+                }
                 println!(
-                    "    osdk node migrate-packages --from {version} --to-global --package {}",
-                    package.name
+                    "    osdk node migrate-packages --from {version} --to-global --package {}{}",
+                    package.name,
+                    if package.native {
+                        " --allow-scripts"
+                    } else {
+                        ""
+                    }
                 );
             } else {
                 println!(
@@ -561,14 +572,22 @@ pub(super) fn migrate_to_shared(
     app: &App,
     from: &str,
     selected: &[String],
+    keep_shared: bool,
     allow_scripts: bool,
     apply: bool,
 ) -> Result<()> {
+    osdk_core::pipeline::validate_safe_filename("Node version", from)?;
     let source = managed_node_tools(app, from)?;
     let prefix = app.ctx.dirs.npm_global_prefix();
     let _lock = osdk_core::lock::FileLock::acquire(
         app.ctx.dirs.data.join("locks/npm-global-migration.lock"),
     )?;
+    if keep_shared {
+        let _node_lock = lock_node_migration(app)?;
+        return crate::global_npm_use::with_global_npm_state_lock(&app.ctx.dirs, || {
+            keep_shared::run(app, from, &source, &prefix, selected, apply)
+        });
+    }
     let source_packages = packages(&source.prefix)?;
     let target_packages = packages(&prefix)?;
     for name in selected {
@@ -761,6 +780,20 @@ pub(super) fn migrate_to_shared(
     reshim(app)
 }
 
+pub(super) fn lock_node_migration(app: &App) -> Result<osdk_core::lock::FileLock> {
+    Ok(osdk_core::lock::FileLock::acquire(
+        app.ctx.dirs.lock_dir("node").join("migrate-packages.lock"),
+    )?)
+}
+
+fn canonical_bin_target(package: &GlobalPackage, root: &Path, target: &str) -> Result<PathBuf> {
+    let path = std::fs::canonicalize(package.root.join(target.replace('\\', "/")))?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(anyhow!("invalid npm bin target {}", path.display()));
+    }
+    Ok(path)
+}
+
 fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
     let actual = packages(prefix)?;
     for package in expected {
@@ -783,10 +816,7 @@ fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
         }
         let root = std::fs::canonicalize(&installed.root)?;
         for (name, target) in &installed.bins {
-            let target = std::fs::canonicalize(installed.root.join(target.replace('\\', "/")))?;
-            if !target.starts_with(&root) || !target.is_file() {
-                return Err(anyhow!("invalid migrated executable {}", target.display()));
-            }
+            let _target = canonical_bin_target(installed, &root, target)?;
             let launcher = if cfg!(windows) {
                 prefix.join(format!("{name}.cmd"))
             } else {
@@ -799,7 +829,7 @@ fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
                 ));
             }
             #[cfg(unix)]
-            if std::fs::canonicalize(&launcher)? != target {
+            if std::fs::canonicalize(&launcher)? != _target {
                 return Err(anyhow!(
                     "migrated launcher {} points at another package",
                     launcher.display()

@@ -108,6 +108,55 @@ fn system_target_pnpm_shim_selects_external_node_and_keeps_native_home() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn system_package_manager_shims_use_shared_npm_commands_with_managed_node() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = root.join("installs/node/24.18.1");
+    let managed = install.join("bin");
+    let system = root.join("external/bin");
+    let shared = root.join("data/global/npm/bin");
+    write_executable(&managed.join("node"), "#!/bin/sh\necho v24.18.1\n");
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    write_executable(&managed.join("codex"), "#!/bin/sh\necho LEGACY\n");
+    write_executable(&shared.join("codex"), "#!/bin/sh\necho SHARED\n");
+    write_executable(&shared.join("node"), "#!/bin/sh\necho WRONG_NODE\n");
+    std::fs::write(
+        root.join("osdk.toml"),
+        "[tools]\nnode='24.18.1'\n[settings.precedence]\ntool_order=['osdk','system']\n",
+    )
+    .unwrap();
+
+    for manager in ["pnpm", "npm", "yarn"] {
+        write_executable(
+            &system.join(manager),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 10.0.0; exit 0; fi\n\
+                 printf '%s\\n' '{manager}:system' \"$(node --version)\" \"$(command -v codex)\"\nexec codex\n"
+            ),
+        );
+        let path = std::env::join_paths([&system, &shared]).unwrap();
+        let output = isolated_command(root, root)
+            .arg0(manager)
+            .arg("run")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{manager}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{manager}:system\nv24.18.1\n{}\nSHARED\n",
+                shared.join("codex").display()
+            ),
+        );
+    }
+    assert!(managed.join("codex").is_file());
+}
+
 fn isolated_command(root: &Path, cwd: &Path) -> Command {
     isolated_command_with(&shim(), root, cwd)
 }
@@ -2850,6 +2899,187 @@ fn native_global_js_uses_selected_node_without_a_package_manager_install() {
     }
 }
 
+/// An unmigrated Node directory still holds launchers from legacy `npm i -g`
+/// runs. Subprocesses of Node, of shared globals and of dynamic npm tools must
+/// reach the shared copy first while `node` stays each project's selection.
+#[cfg(unix)]
+#[test]
+fn unmigrated_node_children_prefer_shared_npm_commands_but_keep_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let child = root.join("child.sh");
+    std::fs::write(
+        &child,
+        "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$(node --version)\" \"$(node -p process.execPath)\" \"$(npm)\" \"$(npx)\" \"$(corepack)\" \"$(command -v probe-cmd)\" \"$(probe-cmd)\"\n",
+    )
+    .unwrap();
+    let shared = root.join("data/global/npm/bin");
+    let write_shared = || {
+        write_executable(
+            &shared.join("probe-cmd"),
+            "#!/usr/bin/env node\necho SHARED\n",
+        );
+        write_executable(
+            &shared.join("parent-probe"),
+            &format!("#!/usr/bin/env node\nexec /bin/sh '{}'\n", child.display()),
+        );
+    };
+    let mut projects = Vec::new();
+    for version in ["20.1.0", "22.1.0"] {
+        let install = root.join("installs/node").join(version);
+        write_executable(
+            &install.join("bin/node"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo v{version};;\n-p) echo '{}';;\n*) exec /bin/sh \"$@\";;\nesac\n",
+                install.join("bin/node").display()
+            ),
+        );
+        write_executable(
+            &install.join("bin/probe-cmd"),
+            &format!("#!/bin/sh\necho LEGACY_{version}\n"),
+        );
+        for command in ["npm", "npx", "corepack"] {
+            write_executable(
+                &install.join("bin").join(command),
+                &format!("#!/bin/sh\necho {command}_{version}\n"),
+            );
+        }
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+        let project = root.join(format!("project-{version}"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("osdk.toml"),
+            format!("[tools]\nnode='{version}'\n"),
+        )
+        .unwrap();
+        projects.push((version, install.join("bin/node"), project));
+    }
+    let run = |project: &Path, args: &[&std::ffi::OsStr]| {
+        let output = isolated_command(root, project)
+            .args(args)
+            .env("OSDK_TRUSTED_CONFIG_PATHS", project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let node_child = [std::ffi::OsStr::new("node"), child.as_os_str()];
+    let global_child = [std::ffi::OsStr::new("parent-probe")];
+    let expected = |version: &str, node: &Path, probe: &Path, marker: &str| {
+        format!(
+            "v{version}|{}|npm_{version}|npx_{version}|corepack_{version}|{}|{marker}\n",
+            node.display(),
+            probe.display()
+        )
+    };
+
+    write_shared();
+    for (version, node, project) in &projects {
+        let expected = expected(version, node, &shared.join("probe-cmd"), "SHARED");
+        assert_eq!(run(project, &node_child), expected, "node shim");
+        assert_eq!(run(project, &global_child), expected, "shared global");
+    }
+
+    // The same child must use the selected Node and the shared ordinary tool
+    // when any of the runtime names is also present in the shared prefix.
+    for reserved in ["node", "npm", "npx", "corepack"] {
+        let collision = shared.join(reserved);
+        write_executable(&collision, "#!/bin/sh\necho HIJACKED\n");
+        for (version, node, project) in &projects {
+            let expected = expected(version, node, &shared.join("probe-cmd"), "SHARED");
+            assert_eq!(
+                run(project, &node_child),
+                expected,
+                "node shim with {reserved}"
+            );
+            assert_eq!(
+                run(project, &global_child),
+                expected,
+                "shared global with {reserved}"
+            );
+        }
+        std::fs::remove_file(collision).unwrap();
+    }
+
+    // An empty or absent shared prefix leaves the legacy copies reachable.
+    for entry in std::fs::read_dir(&shared).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let (version, node, project) = &projects[0];
+    let expected = expected(
+        version,
+        node,
+        &node.with_file_name("probe-cmd"),
+        &format!("LEGACY_{version}"),
+    );
+    assert_eq!(run(project, &node_child), expected);
+    std::fs::remove_dir_all(root.join("data/global")).unwrap();
+    assert_eq!(run(project, &node_child), expected);
+    // Legacy launchers were never touched.
+    for (version, _, _) in &projects {
+        let legacy = root.join(format!("installs/node/{version}/bin/probe-cmd"));
+        assert_eq!(
+            std::fs::read_to_string(legacy).unwrap(),
+            format!("#!/bin/sh\necho LEGACY_{version}\n")
+        );
+    }
+}
+
+/// A dynamic npm tool keeps its own bins first, then the shared npm prefix,
+/// ahead of legacy launchers beside the Node its manifest recorded.
+#[cfg(unix)]
+#[test]
+fn dynamic_npm_tool_children_prefer_own_and_shared_bins_over_legacy_node_launchers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    install_dynamic_npm_fixture(
+        root,
+        &project,
+        "tool.probe",
+        "npm:probe-tool",
+        "1.0.0",
+        "probe-tool",
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$(command -v node)\" \"$(probe-cmd)\" \"$(own-cmd)\"\n",
+        "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+    );
+    let node_bin = root.join("installs/node/1.0.0/bin");
+    write_executable(&node_bin.join("probe-cmd"), "#!/bin/sh\necho LEGACY\n");
+    write_executable(&node_bin.join("own-cmd"), "#!/bin/sh\necho LEGACY\n");
+    let shared = root.join("data/global/npm/bin");
+    write_executable(
+        &shared.join("probe-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    write_executable(
+        &shared.join("own-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    write_executable(
+        &isolated_dynamic_npm_root(root, "npm:probe-tool", "1.0.0")
+            .join("project/node_modules/probe-tool/bin/own-cmd"),
+        "#!/bin/sh\necho TOOL\n",
+    );
+    let output = isolated_command(root, &project)
+        .arg("probe-tool")
+        .env("OSDK_TRUSTED_CONFIG_PATHS", &project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{}|SHARED|TOOL\n", node_bin.join("node").display())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn native_global_system_node_restores_original_prefix() {
@@ -2995,6 +3225,67 @@ fn native_global_binary_needs_no_node_and_rustup_alias_stays_a_tool() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn unmigrated_windows_node_children_prefer_shared_npm_commands_but_keep_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Node packages 中文");
+    let install = root.join("installs/node/22.1.0");
+    let shared = root.join("data/global/npm");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode='22.1.0'\n").unwrap();
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    std::fs::write(install.join("runtime-version"), "v22.1.0\r\n").unwrap();
+    std::fs::write(
+        install.join("node.cmd"),
+        "@echo off\r\nif \"%~1\"==\"--version\" goto version\r\ncall \"%~1\"\r\nexit /b %errorlevel%\r\n:version\r\ntype \"%~dp0runtime-version\"\r\nexit /b %errorlevel%\r\n",
+    )
+    .unwrap();
+    std::fs::write(install.join("probe-cmd.cmd"), "@echo LEGACY\r\n").unwrap();
+    std::fs::write(shared.join("node.cmd"), "@echo HIJACKED\r\n").unwrap();
+    std::fs::write(
+        shared.join("probe-cmd.cmd"),
+        "@echo off\r\necho SHARED\r\necho %~dp0\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.join("parent-probe.cmd"),
+        "@echo off\r\ncall \"%~1\"\r\n",
+    )
+    .unwrap();
+    let child = root.join("child.cmd");
+    std::fs::write(
+        &child,
+        "@echo off\r\ncall node.cmd --version\r\nif errorlevel 1 exit /b %errorlevel%\r\ncall probe-cmd.cmd\r\n",
+    )
+    .unwrap();
+    for entry in ["node", "parent-probe"] {
+        let output = isolated_command(&root, &root)
+            .arg(entry)
+            .arg(&child)
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{entry} exited {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<_> = stdout.lines().map(str::trim_end).collect();
+        assert_eq!(lines.len(), 3, "{entry}: {stdout}");
+        assert_eq!(lines[0], "v22.1.0", "{entry}");
+        assert_eq!(lines[1], "SHARED", "{entry}");
+        assert!(
+            lines[2].ends_with("data\\global\\npm\\"),
+            "{entry}: {stdout}"
+        );
+    }
 }
 
 #[cfg(windows)]

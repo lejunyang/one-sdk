@@ -133,6 +133,109 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     atomic_replace(&temporary, path)
 }
 
+/// Create an NTFS directory junction at `link` resolving to `target`.
+///
+/// Written against the Win32 reparse-point API rather than
+/// `std::os::windows::fs::symlink_dir` because a symlink needs
+/// `SeCreateSymbolicLinkPrivilege` (elevation or Developer Mode) while a
+/// junction needs no privilege at all, and the Android tools only traverse it.
+#[cfg(windows)]
+pub(crate) fn create_junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+
+    // A junction target must be a fully qualified path in the NT namespace
+    // (`\??\C:\...`); a plain path or a `\\?\` prefix is not accepted here.
+    let absolute = std::fs::canonicalize(target)?;
+    let native = absolute.to_string_lossy().replace("\\\\?\\", "");
+    let substitute: Vec<u16> = format!("\\??\\{native}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let print: Vec<u16> = native.encode_utf16().chain(std::iter::once(0)).collect();
+
+    // The junction is a reparse point set on an *existing empty directory*.
+    std::fs::create_dir(link)?;
+
+    let substitute_bytes = substitute.len() * 2;
+    let print_bytes = print.len() * 2;
+    // Path fields, then the two NUL-terminated names back to back.
+    let data_len = 8 + substitute_bytes + print_bytes;
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + data_len);
+    buffer.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend_from_slice(&(data_len as u16).to_le_bytes());
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+    buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+                                                   // Lengths exclude the terminating NUL, offsets are byte offsets into the
+                                                   // path buffer.
+    buffer.extend_from_slice(&((substitute_bytes - 2) as u16).to_le_bytes());
+    buffer.extend_from_slice(&(substitute_bytes as u16).to_le_bytes()); // PrintNameOffset
+    buffer.extend_from_slice(&((print_bytes - 2) as u16).to_le_bytes());
+    for unit in substitute.iter().chain(print.iter()) {
+        buffer.extend_from_slice(&unit.to_le_bytes());
+    }
+
+    let wide: Vec<u16> = link
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the handle is
+    // closed on every path below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(error);
+    }
+    // SAFETY: `handle` is a valid directory handle opened for write above, and
+    // `buffer` describes exactly `buffer.len()` initialised bytes.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    let result = if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: closing a handle we opened and no longer use.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if result.is_err() {
+        let _ = std::fs::remove_dir(link);
+    }
+    result
+}
+
 /// Remove a directory tree, clearing read-only files that would block it.
 ///
 /// `std::fs::remove_dir_all` fails with `PermissionDenied` on Windows as soon

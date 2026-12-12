@@ -212,6 +212,9 @@ pnpm 也会用 osdk 的 store，不会因 store 位置不同而拒绝已有的 `
 选择 Node，不要求另装独立 npm/pnpm/Yarn。它不会任取一个已安装 Node，也不会自动
 安装缺失的运行时。
 
+包管理器的 shim 选中系统 npm、pnpm 或 Yarn 并搭配受管 Node 时，子进程也会优先
+使用共享 npm 命令。运行时命令仍优先使用所选 Node 提供的入口。
+
 ```bash
 # 在已选择并安装 Node 的项目中：
 npm i -g typescript

@@ -798,9 +798,12 @@ pub enum NodeCommand {
         /// Move packages into osdk's shared npm prefix instead of another Node.
         #[arg(long)]
         to_global: bool,
-        /// Select source packages, explicitly replacing differing shared versions.
+        /// Select source packages. Replaces shared versions unless --keep-shared is set.
         #[arg(long, value_name = "NAME", requires = "to_global")]
         package: Vec<String>,
+        /// Keep selected shared packages and remove only their old Node-local copies.
+        #[arg(long, requires_all = ["to_global", "package"], conflicts_with = "allow_scripts")]
+        keep_shared: bool,
         /// Allow npm lifecycle scripts, including dependencies, for selected shared migrations.
         #[arg(long, requires_all = ["to_global", "package"])]
         allow_scripts: bool,
