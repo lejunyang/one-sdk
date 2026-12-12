@@ -528,24 +528,34 @@ class ProcessWiringTests(unittest.TestCase):
         self.assertNotIn("CARGO_HOME", child)
         self.assertNotIn("OSDK_CARGO_SOURCE_CONFIG", child)
 
-    def test_real_cargo_lookup_skips_the_osdk_shim(self):
-        # Unix shims are symlinks to `osdk-shim`; the finder must not stop at
-        # the first `cargo` on PATH. The shim is the red control: choosing it
-        # would rewrite CARGO_HOME and hide the native configuration.
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shims = root / "shims"
-            real = root / "toolchain" / "bin"
-            shims.mkdir()
-            real.mkdir(parents=True)
+    def cargo_path_fixture(self, root: Path) -> tuple[Path, Path]:
+        shims = root / "shims"
+        real = root / "toolchain" / "bin"
+        shims.mkdir()
+        real.mkdir(parents=True)
+        if os.name == "nt":
+            # The Windows shim is an extensionless copy with a cmd wrapper.
+            write(shims / "cargo", "shim")
+            write(shims / "cargo.cmd", "@exit /b 1")
+            real_cargo = real / "cargo.exe"
+        else:
             launcher = shims / "osdk-shim"
-            launcher.write_text("", encoding="utf-8")
+            write(launcher, "")
             try:
                 os.symlink(launcher, shims / "cargo")
             except (OSError, NotImplementedError):
                 self.skipTest("cannot create a shim symlink on this platform")
             real_cargo = real / "cargo"
-            real_cargo.write_text("", encoding="utf-8")
+        write(real_cargo, "")
+        return shims, real_cargo
+
+    def test_real_cargo_lookup_skips_the_osdk_shim(self):
+        # Unix shims are symlinks to `osdk-shim`; the finder must not stop at
+        # the first `cargo` on PATH. The shim is the red control: choosing it
+        # would rewrite CARGO_HOME and hide the native configuration.
+        with tempfile.TemporaryDirectory() as temporary:
+            shims, real_cargo = self.cargo_path_fixture(Path(temporary))
+            real = real_cargo.parent
             env = {"PATH": os.pathsep.join([str(shims), str(real)])}
             found = helper._real_cargo_on_path(env)
         self.assertEqual(found, str(real_cargo))
@@ -647,19 +657,8 @@ class ProcessWiringTests(unittest.TestCase):
     def test_native_direct_cargo_uses_the_toolchain_binary(self):
         completed = mock.Mock(returncode=0)
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shims = root / "shims"
-            real = root / "toolchain" / "bin"
-            shims.mkdir()
-            real.mkdir(parents=True)
-            launcher = shims / "osdk-shim"
-            launcher.write_text("", encoding="utf-8")
-            try:
-                os.symlink(launcher, shims / "cargo")
-            except (OSError, NotImplementedError):
-                self.skipTest("cannot create a shim symlink on this platform")
-            real_cargo = real / "cargo"
-            real_cargo.write_text("", encoding="utf-8")
+            shims, real_cargo = self.cargo_path_fixture(Path(temporary))
+            real = real_cargo.parent
             env = {
                 "PATH": os.pathsep.join([str(shims), str(real), "/usr/bin", "/bin"]),
                 "CARGO_SOURCE_CRATES_IO_REPLACE_WITH": "internal",
@@ -680,18 +679,8 @@ class ProcessWiringTests(unittest.TestCase):
         # means that nested Cargo also skips the shim, not just the direct one.
         completed = mock.Mock(returncode=0)
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            shims = root / "shims"
-            real = root / "toolchain" / "bin"
-            shims.mkdir()
-            real.mkdir(parents=True)
-            launcher = shims / "osdk-shim"
-            launcher.write_text("", encoding="utf-8")
-            try:
-                os.symlink(launcher, shims / "cargo")
-            except (OSError, NotImplementedError):
-                self.skipTest("cannot create a shim symlink on this platform")
-            (real / "cargo").write_text("", encoding="utf-8")
+            shims, real_cargo = self.cargo_path_fixture(Path(temporary))
+            real = real_cargo.parent
             env = {
                 "PATH": os.pathsep.join([str(shims), str(real), "/usr/bin", "/bin"]),
                 "CARGO_SOURCE_CRATES_IO_REPLACE_WITH": "internal",
@@ -725,6 +714,8 @@ class ProcessWiringTests(unittest.TestCase):
                 "CARGO_HOME": str(Path(temporary) / "managed"),
                 "OSDK_ORIG_CARGO_HOME_SET": "1",
                 "OSDK_ORIG_CARGO_HOME_PRESENT": "0",
+                # Cargo defaults to USERPROFILE on Windows and HOME on Unix.
+                "USERPROFILE": str(home),
                 "HOME": str(home),
             }
             base = {
@@ -1933,10 +1924,10 @@ class WineCredentialTests(unittest.TestCase):
     """
 
     def setUp(self):
-        self._previous_cwd = os.getcwd()
-        self._isolated_cwd = tempfile.TemporaryDirectory()
-        os.chdir(self._isolated_cwd.name)
-        self.root = Path(self._isolated_cwd.name)
+        # addCleanup also runs when setUp skips a platform or missing tool.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
         self.cargo = real_cargo()
         self.bash = shutil.which("bash")
         self.openssl = shutil.which("openssl")
@@ -1950,8 +1941,6 @@ class WineCredentialTests(unittest.TestCase):
         for server in self._servers:
             server.shutdown()
             server.server_close()
-        os.chdir(self._previous_cwd)
-        self._isolated_cwd.cleanup()
 
     def start_registry(self) -> dict:
         registry = _loopback_auth_registry(self.openssl, self.root)
@@ -2312,10 +2301,10 @@ class _OsdkRunEntryBase(unittest.TestCase):
     )
 
     def setUp(self):
-        self._previous_cwd = os.getcwd()
-        self._isolated_cwd = tempfile.TemporaryDirectory()
-        os.chdir(self._isolated_cwd.name)
-        self.root = Path(self._isolated_cwd.name)
+        # addCleanup also runs when setUp skips a platform or missing tool.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
         self.project = self.root / "project"
         self.cli = checkout_binary("osdk")
         self.shim = checkout_binary("osdk-shim")
@@ -2329,10 +2318,6 @@ class _OsdkRunEntryBase(unittest.TestCase):
         self.channel = repository_channel()
         if self.channel is None:
             self.skipTest("no rust-toolchain.toml channel")
-
-    def tearDown(self):
-        os.chdir(self._previous_cwd)
-        self._isolated_cwd.cleanup()
 
     def prepare_project(self, fetch_manifest: Path | None = None):
         (self.root / "home" / ".cargo").mkdir(parents=True)
