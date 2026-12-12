@@ -112,7 +112,15 @@ pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式�
 
 deps 命令自己注入所需工具的受管包缓存变量（如 pnpm 的 store、npm cache），默认保留用户已设的值，不依赖 shell 是否已激活；在 IDE、CI 或未激活的 shell 里运行结果与激活后一致。
 
-可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证。任务入口会先跑 `deps-monorepo-selftest`（即 `--self-test`：确认成功判定、超时记录和进程树清理在坏样本上会变红），再执行主跑；主跑默认把逐命令回执写进临时目录，加 `--record-dir <目录>` 可以保留它们。使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
+用 `osdk run deps-monorepo-live` 验证小型 npm 和 Python 项目。任务先运行 `deps-monorepo-selftest`，
+检查退出码、环境隔离、URL 脱敏、超时记录和进程树清理。随后检查安装产物、工作区覆盖范围、
+成员变更、配置继承、自动安装、禁用规则，以及锁定和离线模式下的失败场景。
+子配置可用 `disable = []` 清空继承的禁用列表。
+
+如需保留每条命令的记录，运行
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <目录>`。
+子进程使用独立的状态和缓存目录，不继承外部的索引、代理或工具链设置。
+日志会隐藏 URL 中的凭据和敏感查询参数。
 
 
 显式配置 `tool_order=["system"]` 可使用受支持的已有 PATH/home 工具；默认不启用。显式版本及托管锁/frozen 仍保持权威。参见[system 配置、适配器和限制](../configuration/settings.md#system-执行来源)。

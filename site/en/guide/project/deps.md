@@ -577,7 +577,15 @@ Explicit inheritance: a child `osdk.toml` can set `extends = "../../osdk.toml"`.
 Migration: explicit `sources`/`outputs` paths now belong to their declaring config file, including root declarations for sub-projects; prefix them with the project path where needed (for example `sources = ["apps/api/package.json"]`). Built-in default paths still belong to the detected project. `sources = []` removes default inputs and cannot establish freshness; shared pnpm and uv installs retain mandatory membership and lock inputs. Child tool options and source settings apply during automatic tool preparation; shared workspaces require one consistent effective tool context.
 
 Bare `depends` names order providers in the same project or shared workspace; use `//path:provider` for a different installation unit. Selection does not implicitly enable omitted dependencies. Shared member package-manager version conflicts fail.
-Run the opt-in real-project smoke with `osdk run deps-monorepo-live`, or `python scripts/test-deps-monorepo.py --bin target/debug/osdk`. The task entry first runs `deps-monorepo-selftest` (`--self-test`: it proves the success gate, the timeout record and the process-tree cleanup go red on bad samples), then the live run. Every run writes per-command receipts to a temporary directory; pass `--record-dir <dir>` to keep them. It uses temporary state and small npm/Python packages; it checks actual artifacts, shared coverage, member changes, inheritance, auto/disable and locked/offline failure paths. A discovered child may explicitly replace an inherited `disable` list with `[]`.
+Run `osdk run deps-monorepo-live` to check small npm and Python projects. The task starts with
+`deps-monorepo-selftest`, which checks exit codes, isolation, URL masking, timeouts and process cleanup.
+The live run checks installed files, workspace coverage, changes to members, inheritance, automatic
+installs, disabled providers and locked or offline failures. A child can clear inherited exclusions with `disable = []`.
+
+To keep the per-command logs, run
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <dir>`.
+Each child uses isolated state and caches. It inherits no index, proxy or toolchain settings.
+Logs mask URL credentials and sensitive query parameters.
 
 ## Package sources and native precedence
 

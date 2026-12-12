@@ -718,7 +718,15 @@ pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式�
 迁移：显式 `sources`/`outputs` 路径统一属于声明它的配置文件，根配置声明子项目时需要项目路径前缀（如 `sources = ["apps/api/package.json"]`）；内置默认路径仍属于识别的项目。`sources = []` 去掉默认输入，无法证明 freshness；pnpm 和 uv 的共享安装仍保留必需的成员与锁输入。自动准备工具会应用子项目工具选项和来源设置；共享 workspace 要求有效工具上下文一致。
 
 裸 `depends` 名称限定同项目或共享 workspace 内的 provider；跨安装单元使用 `//path:provider`。依赖顺序不会隐式启用未选择的 provider。共享成员的包管理器版本声明冲突会报错。
-可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证。任务入口会先跑 `deps-monorepo-selftest`（即 `--self-test`：确认成功判定、超时记录和进程树清理在坏样本上会变红），再执行主跑；主跑默认把逐命令回执写进临时目录，加 `--record-dir <目录>` 可以保留它们。使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
+用 `osdk run deps-monorepo-live` 验证小型 npm 和 Python 项目。任务先运行 `deps-monorepo-selftest`，
+检查退出码、环境隔离、URL 脱敏、超时记录和进程树清理。随后检查安装产物、工作区覆盖范围、
+成员变更、配置继承、自动安装、禁用规则，以及锁定和离线模式下的失败场景。
+子配置可用 `disable = []` 清空继承的禁用列表。
+
+如需保留每条命令的记录，运行
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <目录>`。
+子进程使用独立的状态和缓存目录，不继承外部的索引、代理或工具链设置。
+日志会隐藏 URL 中的凭据和敏感查询参数。
 
 执行适配器位于 `package_sources.rs`；版本策略位于 `version/resolver.rs`。原生解析的来源无法确定时只报告候选，不把文件扫描顺序当作包管理器优先级。详见[包管理器](../guide/tools/package-managers.md)。
 

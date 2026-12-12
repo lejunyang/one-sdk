@@ -3,17 +3,23 @@
 
 Usage: python3 scripts/test-deps-monorepo.py [--bin target/debug/osdk]
 Optional --state-prefix points at a previously created, isolated test state.
+Every child runs with an environment built from a whitelist: the caller's
+index, proxy, toolchain and cache settings are not inherited, and each
+ecosystem's state and cache directory is redirected under the run's temporary
+directory. The receipts mask credentials found inside URLs.
 `--self-test` proves the recorder and the inventory comparison go red on
 known-bad samples, then exits without running a scenario.
 Uses only small packages; never downloads models. This is an opt-in live check.
 """
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -22,6 +28,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 parser = argparse.ArgumentParser()
@@ -40,54 +47,107 @@ args = parser.parse_args()
 binary = Path(args.bin).resolve()
 
 # Every location a child could otherwise read from the caller's machine:
-# the home directory, osdk's own state, the XDG lookup paths and the temp
-# directory. Each is redirected to a directory under the run's `base`.
-ISOLATED_DIRS = (('HOME', 'home'), ('OSDK_CONFIG_DIR', 'config'),
+# the home directory, osdk's own state, the XDG lookup paths, the temp
+# directory and the state and cache of each ecosystem the scenarios drive.
+# Each is redirected to a directory under the run's `base`.
+ISOLATED_DIRS = (('HOME', 'home'), ('USERPROFILE', 'home'),
+                 ('OSDK_CONFIG_DIR', 'config'),
                  ('OSDK_DATA_DIR', 'data'), ('OSDK_CACHE_DIR', 'cache'),
                  ('OSDK_INSTALL_DIR', 'installs'), ('OSDK_STORE_DIR', 'store'),
                  ('XDG_CONFIG_HOME', 'xdg-config'), ('XDG_CONFIG_DIRS', 'xdg-config-dirs'),
                  ('XDG_CACHE_HOME', 'xdg-cache'), ('XDG_DATA_HOME', 'xdg-data'),
-                 ('TMPDIR', 'tmp'))
+                 ('XDG_STATE_HOME', 'xdg-state'),
+                 ('APPDATA', 'appdata'), ('LOCALAPPDATA', 'local-appdata'),
+                 ('TMPDIR', 'tmp'), ('TMP', 'tmp'), ('TEMP', 'tmp'),
+                 ('CARGO_HOME', 'cargo-home'), ('RUSTUP_HOME', 'rustup-home'),
+                 ('CARGO_TARGET_DIR', 'cargo-target'),
+                 ('PNPM_HOME', 'pnpm-home'), ('UV_CACHE_DIR', 'uv-cache'),
+                 ('UV_TOOL_DIR', 'uv-tools'), ('PIP_CACHE_DIR', 'pip-cache'),
+                 ('npm_config_cache', 'npm-cache'), ('npm_config_prefix', 'npm-prefix'))
 
-# The npm install policy (whether devDependencies land) is read from these.
-# Clear any inherited value so a developer's exported NODE_ENV or omit
-# setting cannot change what the fixed npm would do, then set them
-# explicitly in the scenarios that exercise the policy.
-POLICY_KEYS = ('NODE_ENV', 'npm_config_omit', 'NPM_CONFIG_OMIT',
-               'npm_config_production', 'NPM_CONFIG_PRODUCTION',
-               'npm_config_include', 'NPM_CONFIG_INCLUDE',
-               'npm_config_only', 'NPM_CONFIG_ONLY',
-               'npm_config_also', 'NPM_CONFIG_ALSO',
-               'npm_config_dev', 'NPM_CONFIG_DEV',
-               'npm_config_optional', 'NPM_CONFIG_OPTIONAL',
-               'npm_config_userconfig', 'NPM_CONFIG_USERCONFIG')
+# The only names copied from the caller's environment. A locale and a time
+# zone are needed to read the output; nothing else about the caller's shell
+# may reach a child.
+INHERITED_KEYS = ('LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM')
+# Windows children need these to start at all; they name the running system,
+# not a user's configuration.
+WINDOWS_KEYS = ('SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
+                'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS')
+# PATH is rebuilt from these and never inherited: a caller's PATH carries
+# its shims, version managers and globally installed package managers.
+SYSTEM_DIRECTORIES = ('/usr/bin', '/bin')
+WINDOWS_DIRECTORIES = ('System32', 'System32\\Wbem',
+                       'System32\\WindowsPowerShell\\v1.0')
 
 
 def isolated_environment(source, base, state):
     """The environment every child of this script runs with.
 
-    Built from `source` (the caller's environment) by redirecting each
-    location in ISOLATED_DIRS, clearing the policy keys and dropping every
-    other inherited `npm_config_*`. npm matches that prefix
-    case-insensitively, and a leftover `prefix`, `proxy` or `registry` would
-    change what the fixed npm does without any scenario asking for it. The
-    policy keys are removed first, so what the drop removes is never one
-    of them; the scenarios that need a policy key set it again explicitly.
+    Built from a whitelist, not from `source`: only INHERITED_KEYS are copied
+    from the caller's environment and PATH is rebuilt from the system
+    directories. Everything else a child sees is set here -- each location in
+    ISOLATED_DIRS under the run's `base` -- or set by the scenario that needs
+    it (the loopback registry's `npm_config_registry`, an npm policy key). A
+    developer's exported index, proxy, toolchain or cache setting therefore
+    cannot change what a scenario does.
     """
-    environment = dict(source)
+    environment = {name: source[name] for name in INHERITED_KEYS if name in source}
     for name, relative in ISOLATED_DIRS:
         directory = (state if name.startswith('OSDK_') else base) / relative
         environment[name] = str(directory)
-    environment.pop('OSDK_TRUSTED_CONFIG_PATHS', None)
-    for name in POLICY_KEYS:
-        environment.pop(name, None)
-    for name in [name for name in environment
-                 if name.upper().startswith('NPM_CONFIG_')]:
-        del environment[name]
-    environment.update(UV_CACHE_DIR=str(base / 'uv-cache'),
-                       npm_config_cache=str(base / 'npm-cache'))
+    if os.name == 'nt':
+        environment.update({name: source[name] for name in WINDOWS_KEYS
+                            if name in source})
+        system_root = environment.get('SYSTEMROOT', '')
+        directories = [os.path.join(system_root, part) for part in WINDOWS_DIRECTORIES]
+    else:
+        directories = SYSTEM_DIRECTORIES
+    environment['PATH'] = os.pathsep.join(directories)
     return environment
 
+
+# An index or proxy URL often carries its credential in the userinfo or in a
+# query parameter. The recorder keeps the URL -- which index, which host, which
+# package path is what makes a receipt reproducible -- and masks only that.
+URL_USERINFO = re.compile(r'(?<=://)[^/@\s]+@')
+URL_SECRET_QUERY = re.compile(
+    r'(?i)([?&][^=&\s#]*(?:token|secret|password|passwd|key|auth|credential'
+    r'|signature)[^=&\s#]*=)[^&#\s]*')
+
+
+def redact(text):
+    """Mask credentials inside every URL in `text`.
+
+    `scheme://user:pass@host/path` becomes `scheme://<redacted>@host/path` and
+    the value of a sensitive query parameter becomes `<redacted>`; the rest of
+    the URL stays readable.
+    """
+    text = URL_USERINFO.sub('<redacted>@', text)
+    return URL_SECRET_QUERY.sub(r'\1<redacted>', text)
+
+
+def redacted(value):
+    """`redact` applied to every string inside a receipt's nested structure."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {key: redacted(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redacted(item) for item in value]
+    return value
+
+
+def _redacting_excepthook(kind, value, trace):
+    """Print an uncaught error with its credentials masked.
+
+    An assertion message quotes the command output that failed, and that
+    output can contain an index or proxy URL. The traceback is the script's
+    own evidence, so it gets the same masking as the receipts.
+    """
+    sys.stderr.write(redact(''.join(traceback.format_exception(kind, value, trace))))
+
+
+sys.excepthook = _redacting_excepthook
 
 with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
     base = Path(temporary)
@@ -108,7 +168,10 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
     record_root.mkdir(parents=True, exist_ok=True)
     sequence = [0]
     # Record every variable so a run is reproducible, but never write a secret
-    # value into the evidence bundle. The key stays visible with a marker.
+    # value into the evidence bundle. A variable whose name marks it as a
+    # credential is replaced whole; every other string -- argv, the two
+    # streams, the environment values, the cleanup notes -- keeps its content
+    # and loses only the credentials inside its URLs.
     secret_markers = ('TOKEN', 'SECRET', 'PASSWORD', 'PASSWD', 'CREDENTIAL',
                       'API_KEY', 'PRIVATE_KEY', 'AUTH')
 
@@ -143,23 +206,26 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         return code, the actual elapsed time against the bound, whether it
         timed out, and the two streams apart. A harness that only sees this
         script's exit code cannot distinguish a real command failure.
+
+        Only the copy written here is masked; the caller keeps the raw output
+        for its own assertions, and the child saw the real environment.
         """
-        stdout_text = text_of(stdout_text)
-        stderr_text = text_of(stderr_text)
+        raw_stdout, raw_stderr = text_of(stdout_text), text_of(stderr_text)
+        stdout_text, stderr_text = redact(raw_stdout), redact(raw_stderr)
         sequence[0] += 1
-        slug = ''.join(ch if ch.isalnum() or ch in '-_.' else '-' for ch in label)[:80]
+        slug = ''.join(ch if ch.isalnum() or ch in '-_.' else '-' for ch in redact(label))[:80]
         destination = record_root / f'{sequence[0]:03d}-{slug}'
         destination.mkdir(parents=True, exist_ok=True)
         (destination / 'stdout.log').write_text(stdout_text)
         (destination / 'stderr.log').write_text(stderr_text)
         visible_env, hidden_env = recorded_env()
-        (destination / 'meta.json').write_text(json.dumps({
+        (destination / 'meta.json').write_text(json.dumps(redacted({
             'argv': list(map(str, argv)), 'cwd': str(cwd), 'env': visible_env,
             'redacted_env_keys': hidden_env,
             'rc': rc, 'elapsed_seconds': elapsed, 'timeout_seconds': timeout,
-            'timed_out': timed_out, 'stdout_bytes': len(stdout_text),
-            'stderr_bytes': len(stderr_text), 'cleanup': cleanup or [],
-        }, indent=2))
+            'timed_out': timed_out, 'stdout_bytes': len(raw_stdout),
+            'stderr_bytes': len(raw_stderr), 'cleanup': cleanup or [],
+        }), indent=2))
 
     def write(path, text):
         path = root / path
@@ -359,7 +425,7 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         rc = process.returncode
         record(entry['label'], entry['argv'], entry['cwd'], rc, elapsed,
                timed_out, output, errors, timeout, cleanup)
-        print(output + errors, flush=True)
+        print(redact(output + errors), flush=True)
         entry.update(recorded=True, output=output + errors, rc=rc,
                      timed_out=timed_out, elapsed=elapsed)
         return entry['output'], rc
@@ -376,7 +442,7 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
             try:
                 finish(entry, timeout)
             except Exception as error:
-                print(f'finish_all: {entry["label"]}: {error!r}', flush=True)
+                print(redact(f'finish_all: {entry["label"]}: {error!r}'), flush=True)
 
     def execute(argv, cwd, label, timeout, success):
         """Run one command through the recorder and the shared success gate.
@@ -387,7 +453,7 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         escaping before the receipt exists.
         """
         argv = [str(part) for part in argv]
-        print('$ ' + ' '.join(argv), flush=True)
+        print(redact('$ ' + ' '.join(argv)), flush=True)
         entry = spawn(label, argv, cwd)
         combined, rc = finish(entry, timeout)
         check_success(rc, combined, success)
@@ -448,8 +514,9 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         #    same success gate `run` uses rejects it;
         # 2. a nested version mutation is rejected by the inventory comparison
         #    even when a package with the same name exists elsewhere;
-        #    the child environment redirects XDG/TMPDIR, drops non-policy
-        #    npm settings, and the receipt shows that environment;
+        #    the child environment is built from a whitelist, redirects every
+        #    ecosystem location, and the receipt shows that environment;
+        #    a URL credential reaches the child but not the evidence;
         # 3. a timed-out command keeps the output it had already written;
         # 4. a timed-out command's whole process tree is killed and the receipt
         #    returns within the bound, even while a grandchild that ignores
@@ -475,38 +542,124 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         else:
             raise AssertionError('the inventory comparison accepted a nested version mutation')
 
-        # 2b. The child environment comes from the caller's shell with every
-        # location redirected and every non-policy npm setting dropped. Feed
-        # the builder a polluted shell, because the real one may happen to be
-        # clean and would then prove nothing.
-        polluted = {'PATH': '/usr/bin', 'HOME': '/elsewhere/home',
-                    'XDG_CONFIG_HOME': '/elsewhere/config',
-                    'XDG_CONFIG_DIRS': '/elsewhere/config-dirs',
-                    'XDG_CACHE_HOME': '/elsewhere/cache',
-                    'XDG_DATA_HOME': '/elsewhere/data', 'TMPDIR': '/elsewhere/tmp',
+        # 2b. The child environment is built from a whitelist. Check the
+        # builder on a polluted shell, because the real one may happen to be
+        # clean and would then prove nothing: an index, a proxy, a toolchain
+        # location, a cache, an npm setting and an unrelated variable are all
+        # fed in, and only the locale may come out.
+        fake_url = 'https://user:fake-password@127.0.0.1:1/index?token=fake-token'
+        fake_secrets = ('fake-password', 'fake-token')
+        polluted = {'PATH': '/elsewhere/bin:/usr/bin', 'HOME': '/elsewhere/home',
+                    'LANG': 'C.UTF-8', 'SHELL': '/elsewhere/shell',
+                    'UV_INDEX_URL': fake_url, 'UV_EXTRA_INDEX_URL': '/elsewhere/uv-extra',
+                    'PIP_INDEX_URL': '/elsewhere/pip-index',
+                    'PIP_EXTRA_INDEX_URL': '/elsewhere/pip-extra',
+                    'npm_config_registry': '/elsewhere/npm-registry',
+                    'HTTP_PROXY': '/elsewhere/http-proxy', 'HTTPS_PROXY': '/elsewhere/https-proxy',
+                    'ALL_PROXY': '/elsewhere/all-proxy', 'NO_PROXY': '/elsewhere/no-proxy',
+                    'CARGO_HOME': '/elsewhere/cargo', 'RUSTUP_HOME': '/elsewhere/rustup',
+                    'CARGO_TARGET_DIR': '/elsewhere/cargo-target',
+                    'CARGO_REGISTRIES_CRATES_IO_PROTOCOL': '/elsewhere/cargo-protocol',
+                    'PNPM_HOME': '/elsewhere/pnpm', 'UV_CACHE_DIR': '/elsewhere/uv-cache',
+                    'UV_TOOL_DIR': '/elsewhere/uv-tools', 'PIP_CACHE_DIR': '/elsewhere/pip-cache',
+                    'npm_config_cache': '/elsewhere/npm-cache',
+                    'npm_config_prefix': '/elsewhere/npm-prefix',
                     'NODE_ENV': 'production', 'npm_config_omit': 'dev',
                     'NPM_CONFIG_USERCONFIG': '/elsewhere/npmrc',
-                    'npm_config_prefix': '/elsewhere/prefix',
-                    'Npm_Config_Proxy': 'http://elsewhere'}
+                    'Npm_Config_Proxy': '/elsewhere/npm-proxy',
+                    'OSDK_TRUSTED_CONFIG_PATHS': '/elsewhere/trusted'}
         isolated = isolated_environment(polluted, base, state)
-        assert isolated['PATH'] == '/usr/bin', isolated
-        assert not set(POLICY_KEYS) & set(isolated), isolated
-        assert {name for name in isolated
-                if name.upper().startswith('NPM_CONFIG_')} == {'npm_config_cache'}, isolated
-        for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_CACHE_HOME',
-                     'XDG_DATA_HOME', 'TMPDIR'):
-            assert isolated[name] != polluted[name], (name, isolated[name])
+        expected = {'LANG', 'PATH'} | {name for name, _ in ISOLATED_DIRS}
+        assert set(isolated) == expected, sorted(set(isolated) ^ expected)
+        assert '/elsewhere/bin' not in isolated['PATH'].split(os.pathsep), isolated['PATH']
+        if os.name != 'nt':
+            assert isolated['PATH'] == os.pathsep.join(SYSTEM_DIRECTORIES), isolated['PATH']
+        for name, _relative in ISOLATED_DIRS:
+            assert isolated[name] != polluted.get(name), (name, isolated[name])
             assert Path(isolated[name]).is_dir(), (name, isolated[name])
-            assert Path(isolated[name]).is_relative_to(base), (name, isolated[name])
+            under = state if name.startswith('OSDK_') else base
+            assert Path(isolated[name]).is_relative_to(under), (name, isolated[name])
+
+        # The environment the live commands really get is the same builder run
+        # on this script's own launch environment. Whoever starts the script
+        # may have exported an index, a proxy or a toolchain location; ask a
+        # real child what it sees, because that is what the scenarios get.
+        allowed = {'PATH', *INHERITED_KEYS, *WINDOWS_KEYS,
+                   *(name for name, _ in ISOLATED_DIRS)}
+        assert set(environment) <= allowed, sorted(set(environment) - allowed)
+        probe = ('import json, os, sys; '
+                 'json.dump({name: os.environ.get(name) for name in sys.argv[1:]}, sys.stdout)')
+        # Every isolated location, plus the names a polluted launch is most
+        # likely to carry. No scenario has run yet, so none of the latter may
+        # be present in a child.
+        outside = ('UV_INDEX_URL', 'UV_EXTRA_INDEX_URL', 'PIP_INDEX_URL',
+                   'PIP_EXTRA_INDEX_URL', 'npm_config_registry', 'HTTP_PROXY',
+                   'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+                   'CARGO_REGISTRIES_CRATES_IO_PROTOCOL', 'RUSTUP_DIST_SERVER',
+                   'NODE_ENV', 'npm_config_omit', 'npm_config_userconfig',
+                   'NPM_CONFIG_USERCONFIG', 'Npm_Config_Proxy',
+                   'OSDK_TRUSTED_CONFIG_PATHS')
+        names = [*(name for name, _ in ISOLATED_DIRS), 'PATH', *outside]
+        combined = execute([sys.executable, '-c', probe, *names], root,
+                           'self-test-child-environment', 30, True)
+        child = json.loads(combined)
+        assert child['PATH'] == environment['PATH'], child['PATH']
+        for name, _relative in ISOLATED_DIRS:
+            assert child[name] == environment[name], (name, child[name])
+            # osdk's own state may live in a `--state-prefix` outside `base`.
+            under = state if name.startswith('OSDK_') else base
+            assert Path(child[name]).is_relative_to(under), \
+                f'{name} is not redirected to the run directory: {child[name]}'
+            assert Path(child[name]).is_dir(), (name, child[name])
+        leaked = {name: child[name] for name in outside if child[name] is not None}
+        assert not leaked, f'the child inherited these from the launch environment: {leaked}'
         # The receipt is what an acceptance check reproduces from, so its
         # environment list must show the isolated values, not the shell's.
         receipt = json.loads(sorted(record_root.glob('*/meta.json'))[-1].read_text())
-        assert not set(POLICY_KEYS) & set(receipt['env']), receipt['env']
-        assert {name for name in receipt['env']
-                if name.upper().startswith('NPM_CONFIG_')} == {'npm_config_cache'}, receipt['env']
-        for name in ('HOME', 'XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_CACHE_HOME',
-                     'XDG_DATA_HOME', 'TMPDIR'):
-            assert Path(receipt['env'][name]).is_relative_to(base), (name, receipt['env'][name])
+        for name, _relative in ISOLATED_DIRS:
+            assert receipt['env'][name] == environment[name], (name, receipt['env'][name])
+        assert not set(outside) & set(receipt['env']), receipt['env']
+
+        # 2c. A scenario that needs an index or a proxy sets it on the real
+        # environment and the child must see the real value. The evidence --
+        # the receipt's environment, argv and both streams -- must keep the
+        # URL and lose only its credentials. A variable named as a credential
+        # is still replaced whole.
+        proxy_url = 'http://proxy-user:fake-password@127.0.0.1:1/'
+        environment.update(UV_INDEX_URL=fake_url, HTTPS_PROXY=proxy_url,
+                           NPM_TOKEN='fake-token')
+        try:
+            entry = spawn('self-test-redaction',
+                          [sys.executable, '-c',
+                           'import os, sys; print(os.environ["UV_INDEX_URL"]); '
+                           'sys.stderr.write(os.environ["HTTPS_PROXY"]); '
+                           'print(sys.argv[1])', fake_url], root)
+            combined, rc = finish(entry, 30)
+        finally:
+            for name in ('UV_INDEX_URL', 'HTTPS_PROXY', 'NPM_TOKEN'):
+                environment.pop(name, None)
+        assert rc == 0, combined
+        assert fake_url in combined and proxy_url in combined, \
+            'the child did not see the real URL the scenario set'
+        receipt_dir = sorted(record_root.glob('*-self-test-redaction'))[-1]
+        for name in ('meta.json', 'stdout.log', 'stderr.log'):
+            text = (receipt_dir / name).read_text()
+            assert '<redacted>' in text, f'{name} has no <redacted> marker'
+            assert not any(secret in text for secret in fake_secrets), \
+                f'{name} wrote a URL credential into the evidence'
+        receipt = json.loads((receipt_dir / 'meta.json').read_text())
+        assert receipt['env']['UV_INDEX_URL'] == 'https://<redacted>@127.0.0.1:1/index?token=<redacted>', \
+            receipt['env']['UV_INDEX_URL']
+        assert receipt['env']['NPM_TOKEN'] == '<redacted>', receipt['env']['NPM_TOKEN']
+        assert 'NPM_TOKEN' in receipt['redacted_env_keys'], receipt['redacted_env_keys']
+        # An uncaught assertion quotes the command output that failed. The
+        # traceback the script prints on failure is masked the same way.
+        buffer = io.StringIO()
+        with contextlib.redirect_stderr(buffer):
+            sys.excepthook(AssertionError, AssertionError('failed: ' + fake_url), None)
+        assert '<redacted>' in buffer.getvalue(), buffer.getvalue()
+        assert not any(secret in buffer.getvalue() for secret in fake_secrets), \
+            'the failure traceback wrote a URL credential'
 
         # 3. Partial output survives the timeout and is marked timed_out.
         partial = ('import sys, time; sys.stdout.write("real-child-stdout\\n"); '
@@ -639,7 +792,8 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
             print('SELF-TEST: skipped the taskkill /T probe; it runs only on Windows',
                   flush=True)
 
-        print('SELF-TEST: rc=7 rejected; nested version mutation rejected; environment isolated; '
+        print('SELF-TEST: rc=7 rejected; nested version mutation rejected; environment built '
+              'from a whitelist; URL credentials masked in the evidence; '
               'timeout output kept; process tree reaped; finish_all survived a failure',
               flush=True)
         sys.exit(0)
