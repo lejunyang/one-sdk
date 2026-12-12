@@ -132,15 +132,19 @@ function Assert-Restored([string]$Step) {
     $go = Get-Command go -ErrorAction SilentlyContinue
     Check ($null -ne $go -and $go.Source -eq (Join-Path $Shims 'go.cmd')) "$Step lost the persistent shim: $($go.Source)"
     if ($Scenario -eq 'deleted-directory') {
-        # Run the actual wrapper by name on the restored PATH. Give cmd its
-        # own pipes so it never waits on the parent Git Bash console.
+        # Run the batch file by name on the restored PATH, using the same
+        # explicit call as the Windows shim does for a managed .cmd target.
         Write-Output "$Step running go --version via $($go.Source)"
         $process = [Diagnostics.Process]::new()
         try {
             $start = $process.StartInfo
             $start.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')
-            $start.Arguments = '/d /c go --version'
+            $start.Arguments = '/d /s /c call go.cmd --version'
             $start.WorkingDirectory = $ProjectA
+            # The parent tests SDK state beyond MAX_PATH. Don't also force
+            # cmd.exe to use that directory for its own temporary files.
+            $start.Environment['TEMP'] = $ProjectA
+            $start.Environment['TMP'] = $ProjectA
             $start.UseShellExecute = $false
             $start.CreateNoWindow = $true
             $start.RedirectStandardInput = $true
@@ -151,8 +155,13 @@ function Assert-Restored([string]$Step) {
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $stderr = $process.StandardError.ReadToEndAsync()
             if (-not $process.WaitForExit(30000)) {
-                $process.Kill($true)
-                throw "$Step Go shim timed out after 30 seconds"
+                try {
+                    $children = Get-Process -Name osdk-shim, go -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Path -like "$([IO.Path]::GetDirectoryName($ProjectA))\*" } |
+                        ForEach-Object { $_.ProcessName }
+                    throw "$Step Go shim timed out after 30 seconds (cmd children: $children)"
+                }
+                finally { $process.Kill($true) }
             }
             $version = $stdout.GetAwaiter().GetResult().Trim()
             $diagnostic = $stderr.GetAwaiter().GetResult().Trim()
