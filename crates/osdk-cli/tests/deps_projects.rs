@@ -1,7 +1,14 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
+    run_with_env(root, cwd, args, &[])
+}
+
+/// `run` with extra variables in osdk's own environment, the inherited layer
+/// under `[deps].env`.
+fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_osdk"));
+    command.envs(extra.iter().copied());
     command
         .args(args)
         .current_dir(cwd)
@@ -1451,6 +1458,37 @@ env = {NPM_CONFIG_USERCONFIG = "../../apps/./policy.npmrc"}
         assert_eq!(stdout.matches("would run in").count(), 1, "{stdout}");
         assert!(stdout.contains("--workspace=apps/one"), "{stdout}");
         assert!(stdout.contains("--workspace=packages/two"), "{stdout}");
+    }
+    // An inherited relative value is as relative for npm as a declared one.
+    // With nothing declared, each member still reads the file its own
+    // directory reaches, so the group must refuse the same way.
+    write(
+        root,
+        "osdk.toml",
+        r#"[deps.projects.'apps/one'.npm]
+timeout = "2m"
+[deps.projects.'packages/two'.npm]
+timeout = "2m"
+"#,
+    );
+    for selection in selections {
+        let output = run_with_env(
+            root,
+            root,
+            &[
+                "deps",
+                selection[0],
+                selection[1],
+                "--dry-run",
+                "--no-install-tools",
+            ],
+            &[("npm_config_userconfig", "../policy.npmrc")],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+        assert!(stderr.contains("npm config location"), "{stderr}");
+        assert!(stderr.contains("apps/policy.npmrc"), "{stderr}");
+        assert!(stderr.contains("packages/policy.npmrc"), "{stderr}");
     }
 }
 

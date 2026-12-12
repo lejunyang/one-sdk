@@ -2540,13 +2540,10 @@ fn anchor_npm_config_paths(
         let joined = cwd.join(value);
         let anchored = dunce::canonicalize(&joined)
             .unwrap_or_else(|_| osdk_core::fs::normalize_lexically(&joined));
-        let spelling = env
-            .keys()
-            .rev()
-            .find(|k| canonical_npm_key(k) == key)
-            .cloned()
-            .unwrap_or_else(|| key.to_owned());
-        env.insert(spelling, anchored.to_string_lossy().into_owned());
+        // Leave one unambiguous value even when the plan contains different
+        // spellings of the same npm option on a case-sensitive host.
+        env.retain(|declared, _| canonical_npm_key(declared) != key);
+        env.insert(key.to_string(), anchored.to_string_lossy().into_owned());
     }
 }
 
@@ -3418,10 +3415,19 @@ mod tests {
             ".././policy.npmrc".to_string(),
         )]);
         super::anchor_npm_config_paths(&cwd, &mut spelled, std::iter::empty());
-        assert_eq!(
-            spelled["NPM_CONFIG_USERCONFIG"],
-            env["npm_config_userconfig"]
-        );
+        assert_eq!(spelled, inherited_only);
+        let mut duplicates = BTreeMap::from([
+            (
+                "NPM_CONFIG_USERCONFIG".to_owned(),
+                "../other.npmrc".to_owned(),
+            ),
+            (
+                "npm_config_userconfig".to_owned(),
+                "../policy.npmrc".to_owned(),
+            ),
+        ]);
+        super::anchor_npm_config_paths(&cwd, &mut duplicates, std::iter::empty());
+        assert_eq!(duplicates, inherited_only);
         let absolute = root.join("apps/policy.npmrc");
         let mut kept = BTreeMap::from([(
             "npm_config_userconfig".to_string(),
@@ -3501,6 +3507,18 @@ mod tests {
         ];
         for indices in [[0, 1], [1, 0]] {
             super::ensure_group_settings_match(&merged, &indices, root).unwrap();
+        }
+        // Absolute locations under two spellings of the key are one setting.
+        let absolute = root.join("apps/policy.npmrc");
+        let shown = |key: &str| (key.to_string(), absolute.to_string_lossy().into_owned());
+        let mut aliased = vec![
+            item(root, "apps/one", &absolute.to_string_lossy()),
+            item(root, "packages/two", &absolute.to_string_lossy()),
+        ];
+        aliased[1].declared_env = BTreeMap::from([shown("NPM_CONFIG_USERCONFIG")]);
+        aliased[1].plan.env = aliased[1].declared_env.clone();
+        for indices in [[0, 1], [1, 0]] {
+            super::ensure_group_settings_match(&aliased, &indices, root).unwrap();
         }
     }
 
