@@ -906,6 +906,28 @@ class OsdkConfigPropagationTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(select.call_args.kwargs["user_config"])
 
+    def test_windows_bootstrap_keeps_system_paths_but_isolates_the_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            caller = {
+                "SYSTEMROOT": "Z:/Windows",
+                "WINDIR": "Z:/Windows",
+                "SYSTEMDRIVE": "Z:",
+                "USERPROFILE": "Z:/profile",
+                "TEMP": "Z:/temp",
+                "OSDK_SOURCE_MODE": "env",
+            }
+            with mock.patch.dict(os.environ, caller, clear=True), mock.patch.object(
+                helper.os, "name", "nt"
+            ):
+                env = helper._bootstrap_env(root, user_config=False)
+            for name in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE"):
+                self.assertEqual(env[name], caller[name])
+            self.assertEqual(env["USERPROFILE"], str(root / "home"))
+            self.assertEqual(env["TEMP"], str(root / "tmp"))
+            self.assertEqual(env["TMP"], str(root / "tmp"))
+            self.assertNotIn("OSDK_SOURCE_MODE", env)
+
     def test_bootstrap_env_only_inherits_osdk_configuration_locally(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

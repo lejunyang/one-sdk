@@ -716,6 +716,13 @@ def _bootstrap_env(root: Path, user_config: bool) -> dict:
         "XDG_CONFIG_HOME": str(root / "xdg-config"),
         "XDG_DATA_HOME": str(root / "xdg-data"),
     }
+    # Windows networking and child processes need the OS installation
+    # paths even though the SDK and the user profile are deliberately isolated.
+    if os.name == "nt":
+        for key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        env.update(USERPROFILE=env["HOME"], TEMP=env["TMPDIR"], TMP=env["TMPDIR"])
     if user_config:
         inherited = _caller_osdk_config_dir(os.environ)
         if inherited:
