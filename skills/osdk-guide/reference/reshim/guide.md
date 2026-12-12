@@ -33,6 +33,10 @@ osdk-shim 会在该工具进程退出后自动对账其全局 bin 目录：为�
 托管 npm 共享 prefix 的包在切换 Node 后仍保留；全局 JS 命令按当前 tool_order 选择 Node，不要求独立 npm，不任取已安装版本。项目外缺少选择时可用 `osdk current node --sources` 排查，再主动 `osdk use --global node@<version>`。system 管理器使用原生目录；native addon、固定解释器 wrapper 和 Python 工具环境仍需各自兼容处理。`override_env` 控制缓存覆盖，不控制托管全局目录。
 
 
+归属明确的已有工具 shim 在无声明目录可以使用原 PATH 上的同名宿主命令；用 `OSDK_SHIM_HOST_FALLBACK=0` 关闭。这个行为在执行时生效，不需要运行 `reshim`。
+未选择 Node 或对应包管理器时，共享 npm 目录里的 `corepack`、pnpm、Yarn、Bun
+启动器不拦宿主回退。已选 Node 缺少随附 Corepack 时，shim 可用该 Node 运行 npm 全局 Corepack。
+
 显式配置 `tool_order=["system"]` 可使用受支持的已有 PATH/home 工具；默认不启用。显式版本及托管锁/frozen 仍保持权威。参见[system 配置、适配器和限制](../configuration/settings.md#system-执行来源)。
 
 自动对账也比较命令集合，快速卸载再安装不依赖目录时间戳一定变化。

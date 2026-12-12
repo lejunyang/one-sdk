@@ -9,7 +9,8 @@ user configuration > built-in defaults`; see
 files merge.
 
 Boolean variables treat `1`, `true`, `yes`, and `on` (case-insensitive) as true
-and any other value as false. An unrecognized value for an enumerated variable is
+and any other value as false. The exception is `OSDK_SHIM_HOST_FALLBACK`,
+which is disabled only by the exact value `0`. An unrecognized value for an enumerated variable is
 ignored and the configured value stays in effect, except for `OSDK_SELECTION`
 as noted below.
 
@@ -49,6 +50,12 @@ These override the fields of the same name in `[settings]`, `[sources]`, and
 | `OSDK_CONTAINER_RUNTIME` | `container.runtime` | `auto`, `docker`, `containerd` |
 | `OSDK_CONTAINER_BUILDER` | `container.builder` | `auto` or a validated Buildx builder name |
 | `OSDK_CONTAINER_PLATFORM` | `container.platform` | `runtime` or `OS/ARCH[/VARIANT]` |
+
+### Shell shims
+
+| Variable | Effect |
+| --- | --- |
+| `OSDK_SHIM_HOST_FALLBACK` | The [original PATH fallback for unselected shims](./tool-selection#unselected-shims) is enabled by default. Only the exact value `0` disables it. |
 
 ## Sources and security
 

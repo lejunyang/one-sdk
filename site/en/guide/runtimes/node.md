@@ -2,6 +2,11 @@
 
 Configuration reference: [applicable tool_order sources](../config/tool-selection#node), [project source diagnostics](../config/tool-selection#inspect-sources), and [this tool’s selectors, managed variables and cache overrides](../config/tool-environment#node).
 
+If you leave a Node project, existing `node`/`npm`/`npx` shims can use
+the [original PATH](../config/tool-selection#unselected-shims) in a directory
+with no declaration. A selected Node still supplies its bundled npm unless
+there is an independent npm selection.
+
 ```bash
 osdk install node@20
 osdk install node@20.19.0 -o corepack=true
@@ -39,7 +44,10 @@ download then verifies each `SHASUMS256.txt` candidate in the same order.
 Node owns only `node` and an actually present `corepack`, not third-party commands
 in the same directory. `reshim` neither moves nor deletes legacy packages. If
 only a version-local copy exists, migrate it below before publishing a managed
-shim. Same-named commands in the shared npm prefix no longer conflict with Node.
+shim. If the selected Node has no bundled `corepack`, its shim can run a
+`corepack` installed with `npm install -g corepack@<version>` using that Node. When
+there is no Node selection, the shim can use the host `corepack` on the
+[original PATH](../config/tool-selection#unselected-shims).
 
 Before migration, child processes of `node`, shim-launched global commands,
 dynamic npm tools and `osdk exec --tool node@VERSION` find ordinary commands from

@@ -39,19 +39,12 @@ shim 5.15 MB. Real binary paths come from the existing `Backend::bin_paths`.
 
 ## Why not through the shim
 
-The first idea was to invoke package managers through osdk's shims. Measured, it
-does not work:
-
-```
-$ <data>/shims/pnpm.cmd install
-osdk-shim: no version of 'pnpm' selected (set one with 'osdk use pnpm@<version>')
-```
-
-A shim requires a version already selected for the current directory, and the
-typical `deps` situation is precisely "pnpm was just installed and the project has
-never run `use`". So `deps` resolves real binaries via `Backend::bin_paths` and
-**prepends** node's bin directory to the child process PATH -- the latter is
-required, because dependency scripts call `node` directly.
+`deps` runs the package manager version selected for dependency installation.
+A newly installed version may have no project declaration yet, and an unselected
+shim can try the [original PATH](../guide/config/tool-selection#unselected-shims).
+`deps` resolves the selected executable via `Backend::bin_paths` and prepends
+the corresponding Node bin directory to the child PATH so dependency scripts
+can call `node` directly.
 
 ## osdk owns the frozen decision
 

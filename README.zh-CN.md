@@ -115,6 +115,11 @@ monorepo 与严格离线/checksum 用法见 [GitHub Actions](site/guide/project/
 
 ## 快速开始
 
+机器上已有 Node.js、Go、Python 或 Java？离开选择了版本的项目后，
+已有的 shim 可以执行原 PATH 上的同名命令。设置
+`OSDK_SHIM_HOST_FALLBACK=0` 可要求 shim 选定版本。
+[无版本声明时使用已有工具](site/guide/config/tool-selection.md#unselected-shims)。
+
 ```bash
 # 安装多个运行时，并发执行下载。
 osdk --jobs 4 install node@20 python@3.12 go@1.22
@@ -354,6 +359,10 @@ osdk install npm@11
 osdk install pnpm@9
 osdk install yarn@4
 ```
+
+如果选中的 Node 没有自带 `corepack`，可用 `npm install -g corepack@<version>` 安装。
+`corepack` shim 会用选中的 Node 运行这个包。切到无版本声明的目录时，shim 可以
+运行原 PATH 上已有的 `corepack`、`pnpm` 等命令。
 
 在包管理器进程启动前，osdk 可以为 npm、pnpm、Yarn、Bun 和 Deno 选择健康的
 已配置 Registry。用以下命令检查当前选择：

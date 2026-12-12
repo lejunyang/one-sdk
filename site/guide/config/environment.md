@@ -6,7 +6,7 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 `命令行参数 > OSDK_* 环境变量 > 项目配置 > 用户配置 > 内置默认值`，配置文件之间的精确合并规则见
 [配置文件](./files#精确的覆盖与合并语义)。
 
-布尔变量接受 `1`、`true`、`yes`、`on`（不区分大小写）为真，其余任何值都视为假。枚举变量的值
+布尔变量接受 `1`、`true`、`yes`、`on`（不区分大小写）为真，其余任何值都视为假。`OSDK_SHIM_HOST_FALLBACK` 是例外，仅精确值 `0` 关闭。枚举变量的值
 无法识别时会被忽略，继续使用配置中的值，`OSDK_SELECTION` 例外，见下表。
 
 ## 目录
@@ -43,6 +43,12 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 | `OSDK_CONTAINER_RUNTIME` | `container.runtime` | `auto`、`docker`、`containerd` |
 | `OSDK_CONTAINER_BUILDER` | `container.builder` | `auto` 或经过验证的 Buildx 构建器名称 |
 | `OSDK_CONTAINER_PLATFORM` | `container.platform` | `runtime` 或 `OS/ARCH[/VARIANT]` |
+
+### Shell shim
+
+| 变量 | 作用 |
+| --- | --- |
+| `OSDK_SHIM_HOST_FALLBACK` | [无版本声明的 shim 回退到原 PATH](./tool-selection#unselected-shims)默认开启。仅精确值 `0` 关闭。 |
 
 ## 下载源与安全
 

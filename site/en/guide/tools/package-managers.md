@@ -66,7 +66,10 @@ launchers in the Node installation. osdk treats those as Node fallback routes,
 not as commands owned by Node: when project or global configuration selects an
 independent manager, its shims always route to that backend; without an
 independent selection, osdk uses an existing Corepack launcher from the active
-Node installation.
+Node installation. If there is no selected manager or bundled launcher,
+a manager installed with `npm install -g` in osdk's shared npm prefix can
+run with the selected Node. With no Node or manager selection, pnpm, Yarn
+and Bun shims can use the [original PATH](../config/tool-selection#unselected-shims).
 
 ## Package-manager version discovery
 

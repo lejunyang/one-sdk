@@ -1242,22 +1242,25 @@ accept-licenses=true to install it anyway",
         Ok(env)
     }
 
-    fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
-        let paths = self.bin_paths(ctx, tv)?;
-        let discovered = crate::backend::bin_names_in_dirs(&paths);
-        if !discovered.is_empty() {
-            return Ok(discovered);
-        }
-        // Before the first install there is nothing to scan, so name the
-        // executables each family is expected to provide.
-        Ok(match self.family {
+    fn declared_bin_names(&self) -> Vec<String> {
+        match self.family {
             "platform-tools" => vec!["adb".into(), "fastboot".into()],
             "cmdline-tools" => vec!["avdmanager".into(), "sdkmanager".into(), "lint".into()],
             "build-tools" => vec!["aapt2".into(), "d8".into(), "apksigner".into()],
             "emulator" => vec!["emulator".into()],
             "cmake" => vec!["cmake".into()],
             _ => Vec::new(),
-        })
+        }
+    }
+
+    fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
+        let paths = self.bin_paths(ctx, tv)?;
+        let discovered = crate::backend::bin_names_in_dirs(&paths);
+        if discovered.is_empty() {
+            Ok(self.declared_bin_names())
+        } else {
+            Ok(discovered)
+        }
     }
 }
 

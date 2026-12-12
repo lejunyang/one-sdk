@@ -65,7 +65,7 @@ tool_conflicts = "prefer"
 
 把 `tool_conflicts` 改为 `"error"` 会拒绝不兼容的 `20` 与 `22` 声明，不再选取其中一个。不配置自定义顺序时，默认项目优先，选中 `22`。显式 CLI 版本与锁重放仍保持权威。
 
-没有 `env` 来源类型，也没有通用 `OSDK_<TOOL>_VERSION` 覆盖：`OSDK_NODE_VERSION`、`OSDK_PYTHON_VERSION` 均未实现。`CLI > OSDK_* > 项目` 只适用于已实现的设置。机器上已有的 PATH/home 工具通过单独、需主动启用的 [`system` 执行来源](#system-tools) 选择；未启用时，shim 未选中版本仍会报错。
+没有 `env` 来源类型，也没有通用 `OSDK_<TOOL>_VERSION` 覆盖：`OSDK_NODE_VERSION`、`OSDK_PYTHON_VERSION` 均未实现。`CLI > OSDK_* > 项目` 只适用于已实现的设置。启用 [`system` 执行来源](#system-tools) 可以让 PATH 或运行时目录中已有的工具参与版本优先级，也可以供 `osdk exec` 使用。满足条件的[无版本声明 shim](#unselected-shims) 默认尝试原 PATH，找不到可用的宿主工具时才报错。
 
 下表每一行还支持 `osdk`、`global`、`.tool-versions`，按该工具的 backend 键匹配。只有在“额外适用”列明确标注 `system` 的工具支持该来源，且必须主动启用。存在版本文件不等于自动请求安装该工具；本表说明请求或激活该工具时如何选择版本。
 
@@ -131,6 +131,29 @@ npm = "native"
 ```
 
 配合[包管理器页的 package.json 示例](../tools/package-managers#包管理器版本发现)，pnpm 选择 `>=10 <11`；精确声明 `10.15.0` 与其兼容，但不会将胜出范围固定到该版本。`npm="native"` 控制 npm 生态（含 pnpm/Yarn）的包 registry，不控制管理器可执行文件版本。需要精确选择时，让 `packageManager` 排在前面，或显式指定版本，例如 `osdk exec -t pnpm@10.15.0 -- pnpm --version`。
+
+### shim 无版本声明时使用已有工具 {#unselected-shims}
+
+PATH 命中已有 shim 时，如果命令能明确归属某个普通受管工具，且项目、生态原生文件和
+用户默认配置都没有声明版本，shim 会尝试原 PATH 上的同名命令。伴随命令也适用，
+例如 `python3`、`pip`、`javadoc`、`rustdoc`、`gofmt` 和 `mvn`。
+如果安装目录已删但 shim 仍在，`jlink`、`jaotc`、`jwebserver`、
+`cargo-clippy` 以及 JDK 8 的
+`native2ascii`、`pack200`、`unpack200` 等已知伴随命令也可以回退。
+已选版本缺失或损坏仍会报错，包括有效锁固定的版本。动态包和原生全局包命令按各自的
+规则路由。归属未知，或归属冲突且没有优先规则可裁决的命令无法使用此回退。
+没有 Node 或对应包管理器的版本声明时，共享 npm 目录中的 `corepack`、pnpm、Yarn、
+Bun 启动器会让出路由，shim 可以使用原 PATH 上的命令。
+
+查找使用绝对 PATH 条目，跳过 osdk 目录和分发器。除 Node、npm/npx、Go/gofmt 保留运行时校验外，其余普通命令直接执行，无需预先探测版本。
+npm/npx 需要 PATH 上有可用的
+Node。Windows 支持可执行文件和标准的 npm/npx `.cmd` 启动器。后者的 CLI 位于启动器目录下的
+`node_modules/npm/bin/{name}-cli.js`。
+gofmt 通过同目录的 Go 可执行文件校验工具链。
+
+设置 `OSDK_SHIM_HOST_FALLBACK=0` 可关闭。找不到合格工具时，用
+`osdk use <tool>@<version>` 安装并选定版本，或通过绝对路径直接运行宿主工具。
+如果要让系统工具参与版本优先级或供 `osdk exec` 使用，请按下节配置 `tool_order`。
 
 ### 机器上已有的系统工具 {#system-tools}
 

@@ -37,17 +37,10 @@ trait 上每多一个方法就多一条 vtable 条目、链接器无法证明它
 
 ## 为什么不走 shim
 
-最初的想法是通过 osdk 的 shim 调包管理器。实测行不通：
-
-```
-$ <data>/shims/pnpm.cmd install
-osdk-shim: no version of 'pnpm' selected (set one with 'osdk use pnpm@<version>')
-```
-
-shim 要求当前目录已经选定版本，而 `deps` 的典型场景恰恰是「刚把 pnpm 装好、
-项目还没 `use` 过」。所以 `deps` 用 `Backend::bin_paths` 拿真实 bin，
-并把 node 的 bin 目录**前置进子进程 PATH**——后者是必需的，
-依赖的脚本里会直接调 `node`。
+`deps` 会使用它为依赖安装选定的包管理器版本。刚装好的工具版本可能尚未写入项目声明，
+而无声明的 shim 会尝试[原 PATH 上的程序](../guide/config/tool-selection#unselected-shims)。
+因此 `deps` 用 `Backend::bin_paths` 拿实际的包管理器路径，并把关联 Node 的 bin 目录前置
+到子进程 PATH，供依赖脚本直接调用 `node`。
 
 ## 冻结判据由 osdk 自己持有
 

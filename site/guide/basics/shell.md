@@ -25,6 +25,9 @@ shim 在每次执行时按当前目录解析版本，因此 IDE、CI 和未安�
 ASCII 安装路径；遇到 OEM 代码页表达不了的字符时，再在引用行前用 `chcp 65001` 切到
 UTF-8 兜底。
 
+当前目录没有适用的版本声明时，归属明确的已有 shim 可使用
+[原 PATH 上的合格工具](../config/tool-selection#unselected-shims)。
+
 Shell 激活命令：
 
 ```text

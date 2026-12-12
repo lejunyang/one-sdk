@@ -326,8 +326,8 @@ impl Backend for ZigBackend {
         Ok(vec![ctx.dirs.install_path(self.id(), &tv.version)])
     }
 
-    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
-        Ok(vec!["zig".into()])
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["zig".into()]
     }
 
     /// `zig` locates its own standard library and the bundled libc headers

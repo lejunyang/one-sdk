@@ -82,7 +82,27 @@ Project and global selections each start from configuration. `osdk use <tool>` w
 
 Activation uses shim-first PATH ordering, but inserts the shim directory only if at least one generated shim and an active real bin directory exist. Package-manager paths follow it, then Node, then other runtimes; see [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300). Unix shims are symlinks to `osdk-shim`. Windows emits a `.cmd` wrapper and an extensionless Git Bash launcher. The extensionless launcher is a hard link when possible, with a copy of `osdk-shim.exe` used across volumes or when hard links are unavailable. A keep-shared npm migration recognizes both the current launcher file and copies with identical bytes. Before invoking a managed `.cmd` or `.bat`, `osdk-shim` resolves its Windows short path so `cmd.exe` can execute installations whose full path exceeds legacy `MAX_PATH`; argument, standard-stream, and exit-code forwarding stay unchanged. Installs generate shims and `reshim` rebuilds them. A missing shim binary is only a warning: activation can still expose real bin directories.
 
-The shim reloads configuration and selects an installed version for its current working directory, without network access. It removes the shim directory from the child PATH to prevent recursion and adds the real backend bin; JavaScript package managers also receive managed Node. Dependency-fetching npm, pnpm, Yarn, Bun, and Deno commands run a registry preflight before execution. Bundled npm/npx can be routed from Node, but the Node backend does not take ownership away from the independent npm backend. See [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) and [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27).
+The shim reloads configuration and selects an installed version for its current working directory, without network access. Managed execution puts the resolved backend bin first and keeps sibling shims reachable. Resolved targets are checked for dispatcher identity to prevent recursion. JavaScript package managers also receive managed Node. Dependency-fetching npm, pnpm, Yarn, Bun, and Deno commands run a registry preflight before execution. Bundled npm/npx can be routed from Node, but the Node backend does not take ownership away from the independent npm backend. See [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) and [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27).
+
+For host fallback, the shim finds the owning backend from its declared executable
+names, published installation commands and package-manager routing. Standard JDK
+tools across releases, including `native2ascii`, `jaotc` and `jwebserver`, and known
+rustup proxies still identify the owner of a leftover shim.
+An installed version publishes shims for optional companions only when it provides them.
+A routing conflict without a precedence rule, a dynamic owner, or an eligible
+native global owner blocks fallback. The redirected npm prefix does not own
+the `node`, `npm`, or `npx` runtime shims. For `corepack`, pnpm, Yarn and Bun,
+the shim uses the npm global launcher only if a Node selection can supply its
+runtime and the selected tool has no applicable launcher. A selected Node
+that lacks the optional Corepack launcher can run npm-global Corepack using
+that Node. Missing selections for these npm-global launchers leave the host
+route available, and invalid or unavailable Node selections report an error.
+After resolving declarations, the shim searches the original
+PATH, skips osdk-owned paths and dispatchers, and restores the owner's native
+environment. General commands run without a version probe. Node, npm and Go
+retain their runtime checks. On Windows, npm/npx runs the JavaScript entry
+under `node_modules/npm/bin` directly through Node.
+See [the shim fallback contract](../guide/config/tool-selection#unselected-shims).
 
 Isolated and global `npm:<package>` installs record commands found under their
 controlled install roots and relative paths in an inventory. A real-project

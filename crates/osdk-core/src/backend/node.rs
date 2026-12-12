@@ -473,15 +473,20 @@ impl Backend for NodeBackend {
         Ok(env)
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["node".into(), "corepack".into()]
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         // Location is not ownership: legacy `npm -g` installs can leave any
         // third-party launcher beside node. Only the runtime and its actual
         // Corepack launcher belong to Node. Package managers are routed by
         // shim::routed_bin_names, and legacy globals have a migration workflow.
         let paths = self.bin_paths(ctx, tv)?;
+        let published = self.declared_bin_names();
         let discovered = crate::backend::bin_names_in_dirs(&paths)
             .into_iter()
-            .filter(|name| matches!(name.as_str(), "node" | "corepack"))
+            .filter(|name| published.contains(name))
             .collect::<Vec<_>>();
         if discovered.is_empty() {
             // Fallback to the canonical set if the dir isn't populated yet.

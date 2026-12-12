@@ -208,8 +208,8 @@ impl Backend for NpmBackend {
         Ok(env)
     }
 
-    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
-        Ok(vec!["npm".into(), "npx".into()])
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["npm".into(), "npx".into()]
     }
 }
 

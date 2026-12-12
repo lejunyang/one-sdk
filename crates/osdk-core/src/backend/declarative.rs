@@ -741,8 +741,8 @@ impl Backend for DeclarativeBackend {
             .collect())
     }
 
-    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
-        Ok(self.bin_names.clone())
+    fn declared_bin_names(&self) -> Vec<String> {
+        self.bin_names.clone()
     }
 
     /// The environment this toolchain needs, with `{install_path}` resolved to

@@ -58,7 +58,20 @@ Rust 运行和安装复用工具链目录校验。目标短名通过隔离 rustu
 
 激活 PATH 是 shim-first，但只在至少存在一个已生成 shim 且存在活跃真实 bin 目录时加入 shim 目录。其后 package-manager 路径排在 Node 路径之前，再是其他运行时，参见 [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300)。Unix shim 是指向 `osdk-shim` 的符号链接；Windows 同时生成 `.cmd` 包装器和供 Git Bash 使用的无扩展名入口。无扩展名入口优先用硬链接，跨卷等无法建硬链接时复制 `osdk-shim.exe`。保留共享 npm 版本的迁移会确认入口指向当前 shim，或与当前 shim 的字节一致。调用托管 `.cmd` 或 `.bat` 前，`osdk-shim` 会解析 Windows 短路径，使 `cmd.exe` 能执行完整路径超过传统 `MAX_PATH` 的安装，同时保持参数、标准流和退出码透传。安装完成后生成 shim，`reshim` 可重建；缺少 shim 二进制只警告，真实 bin 目录仍可通过 activation 使用。
 
-shim 启动时重新加载配置并按当前工作目录选择已安装版本，不访问网络。它会从子进程 PATH 中移除 shim 目录以阻止递归，加入真实 backend bin；JavaScript 包管理器还会加入受管 Node。npm、pnpm、Yarn、Bun 和 Deno 的依赖获取命令在真正执行前运行 registry preflight。Node 自带的 npm/npx 可被路由，但 Node backend 不取得独立 npm backend 的所有权，详见 [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) 与 [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27)。
+shim 启动时重新加载配置并按当前工作目录选择已安装版本，不访问网络。托管执行会前置解析出的 backend bin，并保留兄弟命令的 shim。递归检查核对目标文件的分发器身份。JavaScript 包管理器还会加入受管 Node。npm、pnpm、Yarn、Bun 和 Deno 的依赖获取命令在真正执行前运行 registry preflight。Node 自带的 npm/npx 可被路由，但 Node backend 不取得独立 npm backend 的所有权，详见 [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) 与 [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27)。
+
+宿主回退的归属来自 backend 声明的命令、已安装版本发布的命令和包管理器路由。
+各版 JDK 的标准工具（包括 `native2ascii`、`jaotc` 和 `jwebserver`）和
+已知 rustup 代理仍可为残留 shim 提供归属。已安装版本只为实际提供的可选伴随命令发布 shim。
+归属冲突且没有优先规则、动态包或可路由的原生全局包有同名归属时，shim 不进入回退。
+重定向的 npm 目录不认领 `node`、`npm` 或 `npx` 的运行时 shim。对于 `corepack`、
+pnpm、Yarn 和 Bun，shim 在已选 Node 可提供解释器且已选工具无对应启动器时，才使用
+npm 全局启动器。选中的 Node 缺少可选的 Corepack 时，可以用该 Node 运行 npm 全局
+Corepack。缺少 Node 选择时保留宿主回退，Node 选择无效或不可用时报错。
+完成版本解析后，shim 从原 PATH 查找目标，跳过 osdk 目录和分发器，并恢复所属工具的
+原生环境。普通命令直接执行，Node、npm 和 Go 保留原有校验。Windows 下的 npm/npx
+通过 Node 直接运行 `node_modules/npm/bin` 下的 JavaScript 入口。
+见 [shim 回退契约](../guide/config/tool-selection#unselected-shims)。
 
 隔离与全局 `npm:<package>` 安装会把受控安装根中发现的命令和相对路径写入 inventory；
 真实项目安装则校验请求包声明的 bin，并生成筛选后的

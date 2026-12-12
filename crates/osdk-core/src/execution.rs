@@ -1,6 +1,7 @@
 //! Host executables are execution targets, never managed installations.
 //! Discovery performs no subprocesses. Only explicit verification executes a
 //! bounded version probe. `system` is opt-in and is never appended by defaults.
+//! Unselected shims have their own narrower PATH-only execution path.
 #[cfg(feature = "install")]
 pub mod diagnostics;
 
@@ -526,6 +527,14 @@ fn find_in(ctx: &Ctx, dir: &Path, names: &[&str]) -> Option<PathBuf> {
     })
 }
 
+fn on_ambient_path<T>(mut candidate: impl FnMut(&Path) -> Option<T>) -> Option<T> {
+    // Empty and relative entries would allow the working directory to take
+    // over a command. Only absolute PATH directories are eligible.
+    std::env::split_paths(&ambient_path())
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| candidate(&dir))
+}
+
 fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
     let Some((names, home)) = adapter(tool) else {
         return Ok(None);
@@ -560,17 +569,7 @@ fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
         }
     }
     if chosen.is_none() {
-        for directory in std::env::split_paths(&ambient_path()) {
-            // Empty/relative entries imply the working directory. Never execute
-            // project-local candidates merely because '.' appeared on PATH.
-            if !directory.is_absolute() {
-                continue;
-            }
-            if let Some(path) = find_in(ctx, &directory, names) {
-                chosen = Some((path, "PATH".into()));
-                break;
-            }
-        }
+        chosen = on_ambient_path(|dir| find_in(ctx, dir, names)).map(|path| (path, "PATH".into()));
     }
     let _ = cwd;
     chosen
@@ -618,6 +617,187 @@ fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
         .transpose()
 }
 
+pub const SHIM_HOST_FALLBACK_ENV: &str = "OSDK_SHIM_HOST_FALLBACK";
+
+pub struct ShimHostCommand {
+    pub executable: PathBuf,
+    /// A native Windows npm launcher is run as its JS entry through Node.
+    pub script: Option<PathBuf>,
+    pub env: BTreeMap<OsString, OsString>,
+}
+
+fn shim_host_file(ctx: &Ctx, path: &Path, cli: Option<&Path>) -> bool {
+    ![&ctx.dirs.data, &ctx.dirs.installs, &ctx.dirs.store]
+        .iter()
+        .any(|root| path.starts_with(root))
+        && !excluded(ctx, path)
+        && !cli.is_some_and(|cli| {
+            same_file::is_same_file(path, cli).unwrap_or(false) || same_contents(path, cli)
+        })
+}
+
+fn shim_host_exe(ctx: &Ctx, dir: &Path, name: &str, cli: Option<&Path>) -> Option<PathBuf> {
+    let path = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    (executable(&path) && shim_host_file(ctx, &path, cli)).then_some(path)
+}
+
+/// Resolve and qualify an unselected static shim. This neither participates in
+/// source precedence nor mutates installation or package-manager state.
+pub fn shim_host_command(ctx: &Ctx, tool: &str, name: &str) -> Result<Option<ShimHostCommand>> {
+    let cli_name = format!("osdk{}", std::env::consts::EXE_SUFFIX);
+    let cli = on_ambient_path(|dir| {
+        let path = dir.join(&cli_name);
+        executable(&path).then_some(path)
+    })
+    .or_else(|| {
+        let path = ctx.dirs.data.join("bin").join(cli_name);
+        executable(&path).then_some(path)
+    });
+    let cli = cli.as_deref();
+    let Some((launcher, mut script)) = on_ambient_path(|dir| {
+        if let Some(path) = shim_host_exe(ctx, dir, name, cli) {
+            return Some((path, None::<PathBuf>));
+        }
+        #[cfg(windows)]
+        if tool == "npm" {
+            return windows_shim_npm(ctx, dir, name, cli)
+                .map(|(launcher, script)| (launcher, Some(script)));
+        }
+        None
+    }) else {
+        return Ok(None);
+    };
+    let bin = launcher.parent().expect("absolute launcher");
+    let node = if tool == "npm" {
+        // Native npm.cmd looks next to itself for Node before consulting PATH.
+        let beside_launcher = script
+            .as_ref()
+            .and_then(|_| shim_host_exe(ctx, bin, "node", cli));
+        let node = beside_launcher
+            .or_else(|| on_ambient_path(|dir| shim_host_exe(ctx, dir, "node", cli)))
+            .ok_or_else(|| Error::config("npm/npx on PATH requires an eligible Node on PATH"))?;
+        Some(node)
+    } else {
+        None
+    };
+    let directories = node
+        .iter()
+        .map(|node| node.parent().expect("absolute node").to_path_buf());
+    let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
+    restore_tool_environment(tool, &mut env);
+    env.insert("PATH".into(), ambient_path_with(ctx, directories)?);
+    env.remove(std::ffi::OsStr::new("OSDK_SHIM_ACTIVE"));
+    // A candidate may be a wrapper. Qualification must not recursively
+    // start a new fallback probe if that wrapper invokes a shim explicitly.
+    let spec = |program: &Path| {
+        CommandSpec::new(program)
+            .clear_env()
+            .envs(env.clone())
+            .env(SHIM_HOST_FALLBACK_ENV, "0")
+    };
+    if let Some(node) = &node {
+        probe_version("node", &spec(node).arg("--version"))?;
+    }
+    let executable = if let Some(entry) = script.take() {
+        let node = node.expect("only npm scripts require a launcher");
+        #[cfg(windows)]
+        let entry = windows_npm_prefix_entry(ctx, &entry, &spec(&node), cli).unwrap_or(entry);
+        probe_version(tool, &spec(&node).arg(&entry).arg("--version"))?;
+        script = Some(entry);
+        node
+    } else if tool == "go" && matches!(name, "go" | "gofmt") {
+        let go = if name == "go" {
+            launcher.clone()
+        } else {
+            shim_host_exe(ctx, bin, "go", cli)
+                .ok_or_else(|| Error::config("gofmt on PATH requires a Go executable beside it"))?
+        };
+        probe_version(tool, &spec(&go).arg("version"))?;
+        launcher
+    } else {
+        if matches!((tool, name), ("node", "node") | ("npm", "npm" | "npx")) {
+            probe_version(tool, &spec(&launcher).arg("--version"))?;
+        }
+        launcher
+    };
+    Ok(Some(ShimHostCommand {
+        executable,
+        script,
+        env,
+    }))
+}
+
+#[cfg(windows)]
+fn windows_shim_npm(
+    ctx: &Ctx,
+    dir: &Path,
+    name: &str,
+    cli: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
+    let launcher = dir.join(format!("{name}.cmd"));
+    let entry = format!("node_modules\\npm\\bin\\{name}-cli.js");
+    let script = dir.join(&entry);
+    if !launcher.is_file()
+        || !script.is_file()
+        || !shim_host_file(ctx, &launcher, cli)
+        || !shim_host_file(ctx, &script, cli)
+    {
+        return None;
+    }
+    // The Windows distribution places the CLI at node_modules/npm/bin/{name}-cli.js
+    // relative to the .cmd launcher's directory.
+    // Check that layout, then use Node directly so cmd cannot reinterpret argv
+    // or resolve an interpreter from the working directory.
+    let mut bytes = Vec::new();
+    std::fs::File::open(&launcher)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    (text.contains(&entry) && text.contains("%*")).then_some((launcher, script))
+}
+
+#[cfg(windows)]
+fn windows_npm_prefix_entry(
+    ctx: &Ctx,
+    bundled: &Path,
+    node: &CommandSpec,
+    cli: Option<&Path>,
+) -> Option<PathBuf> {
+    // Current npm.cmd/npx.cmd prefer a native prefix's npm over their bundled
+    // npm. Ask the same bundled helper with the restored native environment.
+    let helper = bundled.with_file_name("npm-prefix.js");
+    if !helper.is_file() || !shim_host_file(ctx, &helper, cli) {
+        return None;
+    }
+    let output = bounded_probe(&node.clone().arg(helper))?;
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let prefix = Path::new(text);
+    if !prefix.is_absolute() {
+        return None;
+    }
+    let entry = prefix
+        .join("node_modules/npm/bin")
+        .join(bundled.file_name()?);
+    (entry.is_file() && shim_host_file(ctx, &entry, cli)).then_some(entry)
+}
+
+fn restore_tool_environment(tool: &str, env: &mut BTreeMap<OsString, OsString>) {
+    // Forced locations are activation outputs. Restore the user's original
+    // value or absence, while retaining their native cache policy.
+    let keys = crate::persistent_env::forced_var_names(tool)
+        .iter()
+        .copied()
+        .chain(adapter(tool).and_then(|(_, home)| home));
+    for key in keys {
+        env.remove(std::ffi::OsStr::new(key));
+        if let Some(value) = original_env(key) {
+            env.insert(key.into(), value);
+        }
+    }
+}
+
 impl SystemTarget {
     pub fn bin_dir(&self) -> &Path {
         self.executable.parent().expect("absolute executable")
@@ -646,19 +826,7 @@ impl SystemTarget {
     }
 
     pub fn restore_environment(&self, env: &mut BTreeMap<OsString, OsString>) {
-        // These existing forced locations are environment outputs, not extra
-        // selection adapters. Restore the user's value (or absence) before
-        // launching an external target; keep cache override policy unchanged.
-        let keys = crate::persistent_env::forced_var_names(&self.tool)
-            .iter()
-            .copied()
-            .chain(adapter(&self.tool).and_then(|(_, home)| home));
-        for key in keys {
-            env.remove(std::ffi::OsStr::new(key));
-            if let Some(value) = original_env(key) {
-                env.insert(key.into(), value);
-            }
-        }
+        restore_tool_environment(&self.tool, env);
         env.extend(
             self.env
                 .iter()
@@ -731,33 +899,7 @@ impl SystemTarget {
             .arg(flag)
             .clear_env()
             .envs(self.environment(env));
-        let outcome = SystemCommandRunner.run_captured(
-            &spec,
-            CaptureLimits::new(Duration::from_secs(3), 8192, 8192),
-        );
-        let CommandOutcome::Exited { status, output } = outcome else {
-            return Err(Error::config(format!(
-                "system {} version probe failed",
-                self.tool
-            )));
-        };
-        if !status.success() || output.stdout_truncated || output.stderr_truncated {
-            return Err(Error::config(format!(
-                "system {} version probe failed",
-                self.tool
-            )));
-        }
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        self.version = Some(observed_version(&self.tool, &text).ok_or_else(|| {
-            Error::config(format!(
-                "system {} version identity is unrecognized",
-                self.tool
-            ))
-        })?);
+        self.version = Some(probe_version(&self.tool, &spec)?);
         if let Some(home) = self.env.get("VIRTUAL_ENV") {
             let spec = CommandSpec::new(&self.executable)
                 .args(["-c", "import sys; print(sys.prefix)"])
@@ -781,6 +923,27 @@ impl SystemTarget {
         }
         Ok(())
     }
+}
+
+fn probe_version(tool: &str, spec: &CommandSpec) -> Result<String> {
+    let output = bounded_probe(spec)
+        .ok_or_else(|| Error::config(format!("system {tool} version probe failed")))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    observed_version(tool, &text)
+        .ok_or_else(|| Error::config(format!("system {tool} version identity is unrecognized")))
+}
+
+fn bounded_probe(spec: &CommandSpec) -> Option<crate::process::CapturedOutput> {
+    let outcome = SystemCommandRunner
+        .run_captured(spec, CaptureLimits::new(Duration::from_secs(3), 8192, 8192));
+    let CommandOutcome::Exited { status, output } = outcome else {
+        return None;
+    };
+    (status.success() && !output.stdout_truncated && !output.stderr_truncated).then_some(output)
 }
 
 // Native banners have small, explicit grammars. Avoid linking a general regex
@@ -981,7 +1144,10 @@ fn link_node_launchers(launchers: &[PathBuf], bin: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn path_with(ctx: &Ctx, directories: impl IntoIterator<Item = PathBuf>) -> Result<String> {
+fn ambient_path_with(
+    ctx: &Ctx,
+    directories: impl IntoIterator<Item = PathBuf>,
+) -> Result<OsString> {
     let mut paths: Vec<_> = directories.into_iter().collect();
     paths.extend(std::env::split_paths(&ambient_path()).filter(|p| {
         p.is_absolute()
@@ -994,8 +1160,11 @@ pub fn path_with(ctx: &Ctx, directories: impl IntoIterator<Item = PathBuf>) -> R
                     },
                 )
     }));
-    std::env::join_paths(paths)
-        .map_err(|_| Error::config("invalid system PATH"))?
+    std::env::join_paths(paths).map_err(|_| Error::config("invalid system PATH"))
+}
+
+pub fn path_with(ctx: &Ctx, directories: impl IntoIterator<Item = PathBuf>) -> Result<String> {
+    ambient_path_with(ctx, directories)?
         .into_string()
         .map_err(|_| Error::config("system PATH must be valid Unicode"))
 }
@@ -1484,6 +1653,50 @@ mod tests {
             remove(r"C:\shims;C:\go\bin;C:\left;C:\middle;C:\right"),
             OsStr::new(r"C:\left;C:\shims;C:\middle;C:\right;C:\middle")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unselected_windows_npm_requires_cli_under_node_modules_npm_bin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dirs = crate::dirs::Dirs {
+            data: root.join("data"),
+            installs: root.join("installs"),
+            store: root.join("store"),
+            config: root.join("config"),
+            cache: root.join("cache"),
+        };
+        let ctx = crate::backend::Ctx {
+            cas: std::sync::Arc::new(crate::store::Cas::new(dirs.store.clone())),
+            dirs,
+            platform: crate::platform::Platform::current(),
+            config: crate::config::Config::default(),
+            client: crate::http::client().unwrap(),
+            show_progress: false,
+        };
+        let dir = root.join("node with spaces 和中文");
+        let cli = dir.join("node_modules/npm/bin");
+        std::fs::create_dir_all(&cli).unwrap();
+        for name in ["npm", "npx"] {
+            let wrapper = dir.join(format!("{name}.cmd"));
+            let script = cli.join(format!("{name}-cli.js"));
+            let native = format!(
+                "@ECHO OFF\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\npm\\bin\\{name}-cli.js\" %*\r\n"
+            );
+            std::fs::write(&wrapper, &native).unwrap();
+            assert!(super::windows_shim_npm(&ctx, &dir, name, None).is_none());
+            std::fs::write(&script, "console.log('11.0.0')").unwrap();
+            assert_eq!(
+                super::windows_shim_npm(&ctx, &dir, name, None),
+                Some((wrapper.clone(), script.clone()))
+            );
+            assert!(super::find_in(&ctx, &dir, &[name]).is_none());
+            std::fs::write(&wrapper, "@echo off\r\necho arbitrary wrapper\r\n").unwrap();
+            assert!(super::windows_shim_npm(&ctx, &dir, name, None).is_none());
+            std::fs::write(&wrapper, native + "rem osdk-shim\r\n").unwrap();
+            assert!(super::windows_shim_npm(&ctx, &dir, name, None).is_none());
+        }
     }
 
     #[test]

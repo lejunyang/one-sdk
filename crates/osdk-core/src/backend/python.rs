@@ -327,6 +327,15 @@ impl Backend for PythonBackend {
         Ok(vec![dir])
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec![
+            "python".into(),
+            "python3".into(),
+            "pip".into(),
+            "pip3".into(),
+        ]
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         let paths = self.bin_paths(ctx, tv)?;
         let discovered = crate::backend::bin_names_in_dirs(&paths);
@@ -340,12 +349,7 @@ impl Backend for PythonBackend {
             } else if tv.version.contains("+freethreaded") {
                 Ok(vec!["pythont".into(), "python3t".into()])
             } else {
-                Ok(vec![
-                    "python".into(),
-                    "python3".into(),
-                    "pip".into(),
-                    "pip3".into(),
-                ])
+                Ok(self.declared_bin_names())
             }
         } else {
             Ok(discovered)

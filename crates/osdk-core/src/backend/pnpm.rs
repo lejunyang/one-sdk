@@ -113,9 +113,8 @@ impl Backend for PnpmBackend {
         Ok(env)
     }
 
-    fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
-        let _ = (ctx, tv);
-        Ok(vec!["pnpm".into(), "pnpx".into()])
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["pnpm".into(), "pnpx".into()]
     }
 }
 

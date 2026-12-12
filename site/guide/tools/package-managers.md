@@ -59,7 +59,10 @@ npm 和 Yarn 的 launcher 调用 `PATH` 中的 Node。只要一次请求含 `npm
 Node 的 Corepack 也可能在 Node 安装目录中提供 `npm`/`npx`、`pnpm`/`pnpx` 和
 `yarn`/`yarnpkg`。osdk 只把这些当作 Node 的回退路由，不把它们算成 Node 自己拥有的
 命令：项目或全局配置选中了独立 manager 时，对应 shim 始终路由到独立 backend；没有
-独立选择时，才使用当前 Node 安装中实际存在的 Corepack launcher。
+独立选择时，才使用当前 Node 安装中实际存在的 Corepack launcher。如果没有独立选择或
+随附启动器，shim 可以用选中的 Node 运行 `npm install -g` 装到共享 npm 目录的包管理器。
+Node 和包管理器均无版本声明时，pnpm、Yarn 和 Bun 的 shim 可以使用
+[原 PATH](../config/tool-selection#unselected-shims) 上的命令。
 
 ## 包管理器版本发现
 

@@ -6,12 +6,17 @@
 //! on a synchronous hot path; dependency-fetching package-manager commands
 //! create a short-lived current-thread runtime for a fresh registry preflight.
 
-use std::path::PathBuf;
+use std::cell::LazyCell;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use osdk_core::backend::registry::Registry;
+use osdk_core::backend::{Backend, Ctx};
 use osdk_core::config::Config;
 use osdk_core::dirs::Dirs;
+use osdk_core::execution;
 use osdk_core::inventory::ScanReport;
 use osdk_core::package_registry::{manager_for_command, PackageManager};
 use osdk_core::platform::Platform;
@@ -44,7 +49,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<_> = std::env::args_os().collect();
     let lang = osdk_core::i18n::detect(None, |key| std::env::var(key).ok());
     osdk_core::i18n::set_lang(lang);
     // The tool name is argv[0]'s basename (e.g. the shim named "node"), unless
@@ -55,15 +60,24 @@ fn real_main() -> i32 {
     // reveals which shim build is installed is unavailable exactly when a
     // version mismatch is the thing being diagnosed (docs/bugs/007).
     if is_direct_invocation(&args)
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("--version") | Some("-V")
-        )
+        && args
+            .get(1)
+            .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
         println!("osdk-shim {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let (tool_name, forward_args) = parse_invocation(&args);
+    let (tool_name, native_args) = parse_invocation(&args);
+    let forward_args = LazyCell::new(|| {
+        native_args
+            .iter()
+            .map(|arg| {
+                arg.to_str()
+                    .expect("tool argument must be Unicode")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    });
     let tool_name = match tool_name {
         Some(t) => t,
         None => {
@@ -140,22 +154,60 @@ fn real_main() -> i32 {
         }
     };
 
-    // Find which backend owns this tool name (its id, or one of the executables
-    // an installed version provides, e.g. pip -> python, npm -> node).
-    let backend = match owning_backend(
+    let system_enabled = execution::enabled(&ctx);
+    let claimants = LazyCell::new(|| {
+        shim_claimants(
+            &registry,
+            &ctx,
+            &idiomatic_probe_cwd,
+            &tool_name,
+            system_enabled,
+        )
+    });
+    let global = LazyCell::new(|| global_command_for_name(&registry, &ctx, &cwd, &tool_name));
+    let dynamic_owner = LazyCell::new(|| has_dynamic_shim_owner(&ctx, &dynamic_report, &tool_name));
+    let npm_runtime_global = LazyCell::new(|| {
+        global
+            .as_ref()
+            .filter(|command| command.preferred_backend.is_some() && !*dynamic_owner)
+    });
+    let host_owner = LazyCell::new(|| {
+        if system_enabled {
+            return None;
+        }
+        let (owner, unambiguous) =
+            select_shim_owner(&tool_name, claimants.iter().map(|claim| &claim.backend))?;
+        if !unambiguous {
+            return None;
+        }
+        if global.is_some() || *dynamic_owner {
+            return None;
+        }
+        Some(owner)
+    });
+
+    let backend = owning_backend(
         &registry,
         &ctx,
         &idiomatic_probe_cwd,
         &tool_name,
-        Some(&dynamic_report),
-    ) {
-        Some(b) => b,
+        &dynamic_report,
+        || installed_shim_owner(&tool_name, &claimants),
+    )
+    .or_else(|| {
+        // A leftover companion shim still has to check the selected version
+        // before using the global launcher, even if no installation ships it.
+        registry.get((*npm_runtime_global)?.preferred_backend?).ok()
+    });
+    let backend = match backend {
+        Some(backend) => backend,
         None => {
-            // A package installed directly with `npm i -g` / `pnpm add -g` is
-            // not a registered tool version; resolve it from the redirected
-            // global bin dir and run it under the owning package manager.
-            if let Some(command) = global_command_for_name(&registry, &ctx, &tool_name) {
-                return exec_global_command(&ctx, &registry, &tools, &command, forward_args);
+            // A native global bin is not a registered tool version.
+            if let Some(command) = global
+                .as_ref()
+                .filter(|command| command.preferred_backend.is_none())
+            {
+                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
             }
             if let Some((request, version)) =
                 configured_dynamic_request_for_bin(&registry, &ctx, &tool_name, &dynamic_report)
@@ -170,12 +222,17 @@ fn real_main() -> i32 {
                     return 1;
                 }
             }
-            eprintln!("osdk-shim: no backend provides `{tool_name}`");
-            return 127;
+            // A known companion may still have a shim after uninstall.
+            if let Some(backend) = host_owner.as_ref() {
+                backend.clone()
+            } else {
+                eprintln!("osdk-shim: no backend provides `{tool_name}`");
+                return 127;
+            }
         }
     };
 
-    if osdk_core::execution::enabled(&ctx) {
+    if system_enabled {
         match osdk_core::execution::resolve(&ctx, backend.as_ref(), &idiomatic_probe_cwd) {
             Ok(selection) => {
                 if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
@@ -187,7 +244,7 @@ fn real_main() -> i32 {
                         &idiomatic_probe_cwd,
                         target,
                         &tool_name,
-                        forward_args,
+                        &forward_args,
                     );
                 }
             }
@@ -230,14 +287,21 @@ fn real_main() -> i32 {
     let (spec, is_range) = match selection {
         Some(active) => active,
         None => {
+            if let Some(command) = *npm_runtime_global {
+                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+            }
+            if host_owner
+                .as_ref()
+                .is_some_and(|owner| owner.id() == backend.id())
+            {
+                return exec_unselected_host(&ctx, backend.id(), &tool_name, native_args);
+            }
             eprintln!(
                 "osdk-shim: no version of `{}` selected (set one with `osdk use {}@<version>`)",
                 backend.id(),
                 backend.id()
             );
-            if matches!(tool_name.as_str(), "npm" | "npx") {
-                eprintln!("For bundled npm, select an installed Node with `osdk use node@<version>` in a project or `osdk use --global node@<version>` as the outside-project default. Inspect `osdk current node --sources`. Installing Node alone does not select a default.");
-            }
+            explain_bundled_npm_selection(&tool_name);
             return 1;
         }
     };
@@ -306,6 +370,13 @@ fn real_main() -> i32 {
     let exe = match exe {
         Some(p) => p,
         None => {
+            // Corepack is optional in an installed Node. A global Corepack
+            // can use that same Node when the installation has no launcher.
+            if backend.id() == "node" && tool_name == "corepack" {
+                if let Some(command) = *npm_runtime_global {
+                    return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+                }
+            }
             eprintln!(
                 "osdk-shim: `{executable_name}` not found in {}@{}",
                 backend.id(),
@@ -482,7 +553,7 @@ fn real_main() -> i32 {
                     &cwd,
                     &tool_name,
                     Some(&version),
-                    forward_args,
+                    &forward_args,
                     &mut exec_env,
                 ))
                 .map_err(|e| e.to_string())
@@ -501,7 +572,7 @@ fn real_main() -> i32 {
             .collect::<Vec<_>>();
         routed_args.as_slice()
     } else {
-        forward_args
+        forward_args.as_slice()
     };
     match global_owner {
         // Package managers that persist global bins: run to completion, then
@@ -517,6 +588,40 @@ fn real_main() -> i32 {
             &exec_env,
         ),
         None => exec(&exe, exec_args, &exec_env),
+    }
+}
+
+fn exec_unselected_host(ctx: &Ctx, tool: &str, name: &str, args: &[OsString]) -> i32 {
+    let reason = if std::env::var_os(execution::SHIM_HOST_FALLBACK_ENV).as_deref()
+        == Some(OsStr::new("0"))
+    {
+        "host PATH fallback is disabled by OSDK_SHIM_HOST_FALLBACK=0".to_string()
+    } else {
+        match execution::shim_host_command(ctx, tool, name) {
+            Ok(Some(target)) => {
+                let args = target
+                    .script
+                    .into_iter()
+                    .map(|path| path.into_os_string())
+                    .chain(args.iter().cloned())
+                    .collect::<Vec<_>>();
+                return exec_environment(&target.executable, &args, &target.env, true);
+            }
+            Ok(None) => "no eligible host executable on the original PATH".to_string(),
+            Err(error) => format!("host PATH executable could not be used: {error}"),
+        }
+    };
+    eprintln!(
+        "osdk-shim: no version of `{tool}` selected for `{name}`: {reason}. \
+         Run `osdk use {tool}@<version>` to install and select a version, or invoke your host `{name}` by absolute path."
+    );
+    explain_bundled_npm_selection(name);
+    1
+}
+
+fn explain_bundled_npm_selection(name: &str) {
+    if matches!(name, "npm" | "npx") {
+        eprintln!("For bundled npm, select an installed Node with `osdk use node@<version>` in a project or `osdk use --global node@<version>` as the outside-project default. Inspect `osdk current node --sources`. Installing Node alone does not select a default.");
     }
 }
 
@@ -752,13 +857,13 @@ fn prepend_env_path(env: &mut std::collections::BTreeMap<String, String>, paths:
 /// Shares `parse_invocation`'s rule so the two cannot drift: only the direct
 /// form may carry shim flags, because under a tool name `--version` belongs to
 /// that tool and must be forwarded untouched.
-fn is_direct_invocation(args: &[String]) -> bool {
-    let argv0 = args.first().map(|s| s.as_str()).unwrap_or("");
+fn is_direct_invocation(args: &[OsString]) -> bool {
+    let argv0 = args.first().map(OsString::as_os_str).unwrap_or_default();
     basename_no_ext(argv0) == "osdk-shim"
 }
 
-fn parse_invocation(args: &[String]) -> (Option<String>, &[String]) {
-    let argv0 = args.first().map(|s| s.as_str()).unwrap_or("");
+fn parse_invocation(args: &[OsString]) -> (Option<String>, &[OsString]) {
+    let argv0 = args.first().map(OsString::as_os_str).unwrap_or_default();
     let base = basename_no_ext(argv0);
     if base == "osdk-shim" {
         // Direct form: osdk-shim <tool> <args...>
@@ -772,8 +877,8 @@ fn parse_invocation(args: &[String]) -> (Option<String>, &[String]) {
     }
 }
 
-fn basename_no_ext(p: &str) -> String {
-    let name = std::path::Path::new(p)
+fn basename_no_ext(p: &OsStr) -> String {
+    let name = Path::new(p)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -788,17 +893,16 @@ fn basename_no_ext(p: &str) -> String {
     name
 }
 
-/// Find the backend that owns a tool name. First checks backend ids directly,
-/// then scans each backend's exposed bin names across installed versions so
-/// tools like `pip`, `npm`, `pnpx`, `gofmt`, `cargo` route to the right SDK.
-/// Also scans dynamically-installed `github:owner/repo` backends.
+/// Resolve direct, package-manager, and dynamic routes before looking for a
+/// companion command in ordinary installations.
 fn owning_backend(
     registry: &Registry,
-    ctx: &osdk_core::backend::Ctx,
-    cwd: &std::path::Path,
+    ctx: &Ctx,
+    cwd: &Path,
     tool_name: &str,
-    dynamic_report: Option<&ScanReport>,
-) -> Option<std::sync::Arc<dyn osdk_core::backend::Backend>> {
+    dynamic_report: &ScanReport,
+    installed_owner: impl FnOnce() -> Option<Arc<dyn Backend>>,
+) -> Option<Arc<dyn Backend>> {
     if let Some(manager_id) = osdk_core::shim::package_manager_backend_for_command(tool_name) {
         let manager = registry.get(manager_id).ok()?;
         // The doctor evaluates the same route, so a standalone manager that is
@@ -810,66 +914,88 @@ fn owning_backend(
             | osdk_core::shim::PackageManagerRoute::Unselected => Some(manager),
         };
     }
-    if let Ok(b) = registry.get(tool_name) {
-        return Some(b);
-    }
-    if let Some(report) = dynamic_report {
-        if let Some(backend) = dynamic_backend_for_bin(registry, ctx, report, tool_name) {
-            return Some(backend);
-        }
-    }
-    // Scan compiled-in backends' installed versions' bin names. Collect every
-    // claimant rather than taking the first: when two families of one ecosystem
-    // ship the same launcher, registry order would otherwise decide, and the
-    // shim would dispatch to a different copy than the one it was written for.
-    let mut claimants: Vec<std::sync::Arc<dyn osdk_core::backend::Backend>> = Vec::new();
-    for backend in registry.all() {
-        // Routing obeys the same shim filter as generation, so a family the
-        // user excluded cannot still be reached through a name that another
-        // family generated.
-        if !osdk_core::shim::shim_is_enabled(&ctx.config.settings.shims, backend.id(), tool_name) {
-            continue;
-        }
-        if osdk_core::execution::enabled(ctx) {
-            if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
-                osdk_core::execution::resolve_without_probes(ctx, backend.as_ref(), cwd)
-                    .ok()
-                    .and_then(|s| s.target)
-            {
-                if target
-                    .published_names(ctx)
-                    .iter()
-                    .any(|name| name == tool_name)
-                {
-                    claimants.push(backend.clone());
-                    continue;
-                }
-            }
-        }
-        if let Ok(versions) = backend.list_installed(ctx) {
-            for v in versions {
-                let tv = ToolVersion::new(backend.id(), &v);
-                if let Ok(names) = backend.bin_names(ctx, &tv) {
-                    if names.iter().any(|n| n == tool_name) {
-                        claimants.push(backend.clone());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if claimants.len() > 1 {
-        let owner_ids = claimants
+    registry
+        .get(tool_name)
+        .ok()
+        .or_else(|| dynamic_backend_for_bin(registry, ctx, dynamic_report, tool_name))
+        .or_else(installed_owner)
+}
+
+struct ShimClaim {
+    backend: Arc<dyn Backend>,
+    installed: bool,
+}
+
+fn installed_shim_owner(name: &str, claimants: &[ShimClaim]) -> Option<Arc<dyn Backend>> {
+    select_shim_owner(
+        name,
+        claimants
             .iter()
-            .map(|backend| backend.id().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        if let Some(winner) = osdk_core::shim::precedence_winner(tool_name, &owner_ids) {
-            if let Some(backend) = claimants.iter().find(|backend| backend.id() == winner) {
-                return Some(backend.clone());
-            }
-        }
+            .filter(|claim| claim.installed)
+            .map(|claim| &claim.backend),
+    )
+    .map(|(backend, _)| backend)
+}
+
+fn shim_claimants(
+    registry: &Registry,
+    ctx: &Ctx,
+    cwd: &Path,
+    name: &str,
+    system_enabled: bool,
+) -> Vec<ShimClaim> {
+    registry
+        .all()
+        .iter()
+        .filter(|backend| {
+            osdk_core::shim::shim_is_enabled(&ctx.config.settings.shims, backend.id(), name)
+        })
+        .filter_map(|backend| {
+            let external = system_enabled
+                && matches!(
+                    execution::resolve_without_probes(ctx, backend.as_ref(), cwd)
+                        .ok()
+                        .and_then(|selection| selection.target),
+                    Some(execution::ExecutionTarget::System(target))
+                        if target.published_names(ctx).iter().any(|bin| bin == name)
+                );
+            let installed = external
+                || backend.list_installed(ctx).is_ok_and(|versions| {
+                    versions.into_iter().any(|version| {
+                        backend
+                            .bin_names(ctx, &ToolVersion::new(backend.id(), version))
+                            .is_ok_and(|bins| bins.iter().any(|bin| bin == name))
+                    })
+                });
+            (installed
+                || (!system_enabled && backend.declared_bin_names().iter().any(|bin| bin == name)))
+            .then(|| ShimClaim {
+                backend: backend.clone(),
+                installed,
+            })
+        })
+        .collect()
+}
+
+/// On a conflict, return the first claimant for legacy managed routing. Host
+/// fallback requires a sole claimant or an existing publication precedence rule.
+fn select_shim_owner<'a>(
+    name: &str,
+    claimants: impl Iterator<Item = &'a Arc<dyn Backend>>,
+) -> Option<(Arc<dyn Backend>, bool)> {
+    let claimants: Vec<_> = claimants.collect();
+    let first = *claimants.first()?;
+    if claimants.len() == 1 {
+        return Some((first.clone(), true));
     }
-    claimants.into_iter().next()
+    let ids = claimants
+        .iter()
+        .map(|backend| backend.id().to_owned())
+        .collect();
+    let winner = osdk_core::shim::precedence_winner(name, &ids)
+        .and_then(|winner| claimants.iter().find(|backend| backend.id() == winner))
+        .copied();
+    Some((winner.unwrap_or(first).clone(), winner.is_some()))
 }
 
 fn dynamic_backend_for_bin(
@@ -943,22 +1069,37 @@ fn configured_dynamic_request_for_bin(
         if registry.get(&backend_id).is_err() {
             continue;
         }
-        let directly_configured = ctx.config.tools.iter().any(|(key, value)| {
-            let direct_id = osdk_core::inventory::canonical_dynamic_id(key).ok();
-            let targets_backend = direct_id.as_deref() == Some(backend_id.as_str())
-                || osdk_core::version::ToolRequest::parse(value)
-                    .is_ok_and(|candidate| candidate.backend == backend_id);
-            targets_backend
-                && (key.strip_prefix("tool.") == Some(tool_name)
-                    || direct_id
-                        .as_deref()
-                        .is_some_and(|id| dynamic_default_bin(id) == Some(tool_name)))
-        });
-        if directly_configured {
+        if directly_configured_dynamic_bin(ctx, &backend_id, tool_name) {
             return Some((request, version));
         }
     }
     None
+}
+
+fn directly_configured_dynamic_bin(
+    ctx: &osdk_core::backend::Ctx,
+    backend_id: &str,
+    name: &str,
+) -> bool {
+    ctx.config.tools.iter().any(|(key, value)| {
+        let direct_id = osdk_core::inventory::canonical_dynamic_id(key).ok();
+        let targets_backend = direct_id.as_deref() == Some(backend_id)
+            || osdk_core::version::ToolRequest::parse(value)
+                .is_ok_and(|candidate| candidate.backend == backend_id);
+        targets_backend
+            && (key.strip_prefix("tool.") == Some(name)
+                || direct_id
+                    .as_deref()
+                    .is_some_and(|id| dynamic_default_bin(id) == Some(name)))
+    })
+}
+
+fn has_dynamic_shim_owner(ctx: &osdk_core::backend::Ctx, report: &ScanReport, name: &str) -> bool {
+    osdk_core::shim::dynamic_bin_ownership_with_settings(report, &ctx.config.settings.shims)
+        .contains_key(name)
+        || osdk_core::shim::configured_dynamic_ids(ctx, report)
+            .iter()
+            .any(|id| directly_configured_dynamic_bin(ctx, id, name))
 }
 
 fn dynamic_default_bin(backend_id: &str) -> Option<&str> {
@@ -1025,6 +1166,7 @@ struct GlobalCommand {
     owner: std::sync::Arc<dyn osdk_core::backend::Backend>,
     launcher: PathBuf,
     bin_dir: PathBuf,
+    preferred_backend: Option<&'static str>,
 }
 
 /// Find a package installed directly with `npm i -g` / `pnpm add -g`, by name,
@@ -1032,9 +1174,18 @@ struct GlobalCommand {
 fn global_command_for_name(
     registry: &Registry,
     ctx: &osdk_core::backend::Ctx,
+    cwd: &Path,
     name: &str,
 ) -> Option<GlobalCommand> {
     for source in osdk_core::shim::global_bin_sources(ctx) {
+        // Updating npm (or installing node) in the redirected npm prefix
+        // does not claim Node's or the npm backend's runtime shims.
+        if source.owner == "npm"
+            && (name == "node"
+                || osdk_core::shim::package_manager_backend_for_command(name) == Some("npm"))
+        {
+            continue;
+        }
         if !source.names.iter().any(|candidate| candidate == name) {
             continue;
         }
@@ -1044,11 +1195,35 @@ fn global_command_for_name(
         let Ok(owner) = registry.get(source.owner) else {
             continue;
         };
+        let preferred_backend = if source.owner == "npm" {
+            match osdk_core::shim::package_manager_backend_for_command(name) {
+                Some(manager @ ("pnpm" | "yarn")) => Some(manager),
+                _ => match name {
+                    "corepack" => Some("node"),
+                    "bun" | "bunx" => Some("bun"),
+                    _ => None,
+                },
+            }
+        } else {
+            None
+        };
+        if preferred_backend.is_some() {
+            let node = registry.get("node").ok()?;
+            // These npm launchers need a Node selection. Leave the name to
+            // the host PATH when there's none, but keep declaration errors
+            // and unavailable versions authoritative.
+            if execution::resolve_without_probes(ctx, node.as_ref(), cwd)
+                .is_ok_and(|selection| selection.target.is_none())
+            {
+                continue;
+            }
+        }
         return Some(GlobalCommand {
             name: name.into(),
             owner,
             launcher,
             bin_dir: source.bin_dir,
+            preferred_backend,
         });
     }
     None
@@ -1181,7 +1356,7 @@ fn refuse_dispatcher_target(
 #[cfg(unix)]
 fn exec_environment(
     exe: &PathBuf,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     clear: bool,
 ) -> i32 {
@@ -1203,7 +1378,7 @@ fn exec_environment(
 #[cfg(not(unix))]
 fn exec_environment(
     exe: &PathBuf,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     clear: bool,
 ) -> i32 {
@@ -1383,8 +1558,16 @@ fn reconcile_after_run(
     cwd: &std::path::Path,
     owner: &str,
 ) {
-    let is_protected =
-        |name: &str| owning_backend(registry, ctx, cwd, name, Some(dynamic_report)).is_some();
+    let system_enabled = execution::enabled(ctx);
+    let is_protected = |name: &str| {
+        owning_backend(registry, ctx, cwd, name, dynamic_report, || {
+            installed_shim_owner(
+                name,
+                &shim_claimants(registry, ctx, cwd, name, system_enabled),
+            )
+        })
+        .is_some()
+    };
     match osdk_core::shim::sync_owner_global_shims(ctx, owner, is_protected) {
         Ok(outcome) => {
             for name in outcome.added {

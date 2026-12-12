@@ -644,13 +644,21 @@ impl Backend for RustBackend {
         Ok(env)
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        RUSTUP_PROXIES
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         // Cargo-installed applications are global commands, not Rust tools.
         // Only toolchain binaries and rustup proxies require a Rust selection.
-        let mut names: std::collections::BTreeSet<String> =
+        // Optional proxies are only published when present in this installation.
+        let mut names: std::collections::BTreeSet<_> =
             ["rustc", "cargo", "rustup", "clippy-driver", "rustfmt"]
-                .iter()
-                .map(|n| (*n).into())
+                .into_iter()
+                .map(str::to_owned)
                 .collect();
         let paths = self.bin_paths(ctx, tv)?;
         names.extend(crate::backend::bin_names_in_dirs(&paths[..1]));

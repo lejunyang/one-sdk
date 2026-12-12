@@ -32,6 +32,9 @@ console-less cmd that falls back to the OEM code page can still reach a non-ASCI
 install path; characters the OEM code page cannot express fall back to a
 `chcp 65001` line before the quoted path and UTF-8 bytes.
 
+With no matching version declaration, existing shims with a known tool owner can use
+[qualified executables on the original PATH](../config/tool-selection#unselected-shims).
+
 Shell activation syntax is:
 
 ```text

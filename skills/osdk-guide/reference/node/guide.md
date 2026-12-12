@@ -30,6 +30,9 @@ osdk node migrate-packages --from 20.11.1 --to 22.4.0 --apply
 项目依赖迁移不走该命令，使用 `[deps.npm]` / `[deps.pnpm]` 与 `osdk deps`。Node 安装后
 是否启用 Corepack 由 `[settings.node].corepack` 控制；npm 动态工具的默认 installer
 由 `[settings.npm].default_installer` 控制。
+选中的 Node 自带 `corepack` 时优先使用。缺少随附启动器时，可用 `npm install -g corepack@<version>`
+装到共享 npm 目录，shim 会用选中的 Node 运行它。未选择 Node 时，已有 `corepack` shim
+可回退到原 PATH。
 
 未迁移时，`node`、shim 启动的全局命令、动态 npm 工具和 `osdk exec --tool node@版本` 的子进程
 按“显式工具自己的普通命令 → 共享 npm 普通命令 → 该 Node 目录里的旧副本”查找。

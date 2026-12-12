@@ -269,8 +269,17 @@ pub trait Backend: Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// Executable names known without inspecting a particular installation.
+    /// A leftover shim can use these to identify its backend after uninstall.
+    /// Commands discovered only in a release still require an installed copy.
+    fn declared_bin_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Executable names this version exposes (used to generate shims).
-    fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>>;
+    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
+        Ok(self.declared_bin_names())
+    }
 
     /// Exact identity selected for a dynamic install. `None` retains inventory
     /// discovery for backends whose artifact identity is learned at install.

@@ -2,6 +2,10 @@
 
 Configuration reference: [applicable tool_order sources](../config/tool-selection#go), [project source diagnostics](../config/tool-selection#inspect-sources), and [this tool’s selectors, managed variables and cache overrides](../config/tool-environment#go).
 
+Existing `go` and `gofmt` shims can use the [Go toolchain on the original PATH](../config/tool-selection#unselected-shims)
+in directories with no Go version declaration. A `go.mod` version can select
+Go even when the directory has no osdk configuration.
+
 ```bash
 osdk install go@1.22
 osdk use -g golang@1.23

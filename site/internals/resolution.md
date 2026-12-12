@@ -37,6 +37,8 @@ metadata 发现最长 module root。详见 [Go 开发工具实现](./go-tools#�
 
 [用户参考](../guide/config/tool-selection)集中维护来源枚举、默认顺序、继承、各工具适用范围和示例。`selection::candidates` 先收集符合条件的声明再排序，保留覆盖位置而不校验失效值，并检查托管声明冲突；`execution::resolve` 再加入可选外部执行目标。诊断模块复用这些收集器与 backend idiomatic 文件表，文件系统清单与选择证据明确分离。默认使用 `resolve_without_probes`，将延迟的 system 兼容性标明而不静默放宽严格策略；`--probe` 使用真实解析器及有界原生验证。收集失败时标记清单不完整，严格冲突保留候选但不报告有效 winner。
 
+shim 完成版本解析后，才对归属明确的普通受管命令尝试无声明 PATH 回退。回退不向声明优先级或来源诊断加入候选。
+
 ## Backend 解析与例外
 
 CLI 在应用版本 alias 和一次性 backend 选项后调用 [`Backend::resolve_version`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/backend/mod.rs)。默认实现对精确版本直接返回，不请求远端列表，并保留所有 request options；非精确请求通过 `list_remote_versions` 和 `select_version` 解析。精确版本“免查列表”并不决定加密验证保证：安装阶段会应用当前 checksum/attestation 策略；在没有可用证据且 `require_checksums=false` 时仍可能继续。

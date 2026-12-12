@@ -2,6 +2,10 @@
 
 配置参考：[适用的 tool_order 来源](../config/tool-selection#node)、[项目来源诊断](../config/tool-selection#inspect-sources)、[本工具的选择器、托管变量与缓存覆盖](../config/tool-environment#node)。
 
+离开 Node 项目后，已有的 `node`、`npm`、`npx` shim 在无版本声明的目录可使用
+[原 PATH 上的工具](../config/tool-selection#unselected-shims)。有 Node 版本声明
+时，未独立选择的 npm 仍使用该 Node 自带的版本。
+
 ```bash
 osdk install node@20
 osdk install node@20.19.0 -o corepack=true
@@ -33,7 +37,9 @@ Node 版本列表会合并所有可达 source 的 index，并保留排序靠前�
 
 Node 只声明 `node` 和实际存在的 `corepack`，不会把同目录第三方命令当作运行时自带能力。
 旧全局包不会被 `reshim` 搬迁或删除；只有旧目录副本时，需先按下节迁往共享 prefix
-再发布 shim。共享 npm 中的同名命令可以正常发布，不再与 Node 产生归属冲突。
+再发布 shim。选中的 Node 没有自带 `corepack` 时，可以用 `npm install -g corepack@<version>`
+安装，shim 会用选中的 Node 运行它。未选择 Node 时，shim 可以运行
+[原 PATH](../config/tool-selection#unselected-shims) 上的宿主 `corepack`。
 
 迁移前，`node`、shim 启动的全局命令、动态 npm 工具和 `osdk exec --tool node@版本` 的子进程
 先找到显式选中工具自己的普通命令，再找共享 npm 的普通命令，最后才是该 Node 目录里的旧副本。

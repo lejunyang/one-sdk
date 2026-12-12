@@ -167,8 +167,8 @@ impl Backend for YarnBackend {
         Ok(env)
     }
 
-    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
-        Ok(vec!["yarn".into(), "yarnpkg".into()])
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["yarn".into(), "yarnpkg".into()]
     }
 }
 

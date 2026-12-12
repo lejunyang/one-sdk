@@ -53,8 +53,8 @@ pub enum PackageManagerRoute {
     /// The `npm`/`npx` launcher bundled with the selected Node installation
     /// owns the command.
     NodeBundled,
-    /// Nothing selects the manager. The shim refuses to run it; an installed
-    /// copy is only a candidate that callers may inspect separately.
+    /// Nothing selects the manager. Installed copies are only candidates;
+    /// the shim may still find the original command on the host PATH.
     Unselected,
 }
 
@@ -86,34 +86,29 @@ pub fn package_manager_route(
     }
     // An explicit independent selection is authoritative even when the selected
     // version is missing: falling back to Node would hide a broken project pin.
-    if crate::version::resolver::resolve_active_config(
+    let manager_active = crate::version::resolver::resolve_active_config(
         manager_id,
         cwd,
         &ctx.config,
         manager.idiomatic_files(),
-    )
-    .ok()
-    .flatten()
-    .is_some()
-    {
+    );
+    if !matches!(manager_active, Ok(None)) {
         return Some(PackageManagerRoute::Independent);
     }
 
     let node = registry.get("node").ok()?;
-    if let Some(active) = crate::version::resolver::resolve_active_config(
+    let active = crate::version::resolver::resolve_active_config(
         "node",
         cwd,
         &ctx.config,
         node.idiomatic_files(),
-    )
-    .ok()
-    .flatten()
-    {
-        // `npm` and `npx` always belong to the selected Node, even when that
-        // installation is missing; normal resolution reports the broken pin.
-        if matches!(tool_name, "npm" | "npx") {
-            return Some(PackageManagerRoute::NodeBundled);
-        }
+    );
+    // Send resolver errors to the selected backend as well. An invalid Node
+    // declaration must never qualify npm or npx for the host PATH fallback.
+    if matches!(tool_name, "npm" | "npx") && !matches!(active, Ok(None)) {
+        return Some(PackageManagerRoute::NodeBundled);
+    }
+    if let Ok(Some(active)) = active {
         if let Ok(installed) = node.list_installed(ctx) {
             if let Some(version) = crate::version::installed_match(
                 ctx,
@@ -138,9 +133,9 @@ pub fn package_manager_route(
         }
     }
 
-    // Nothing is selected. Name the manager anyway so the shim can report "no
-    // version selected" instead of "no backend provides npm".
-    (tool_name == manager_id || tool_name == "npx").then_some(PackageManagerRoute::Unselected)
+    // The command lookup already identified the manager. Its aliases must
+    // reach the same unselected route as the primary launcher.
+    Some(PackageManagerRoute::Unselected)
 }
 
 /// Executable names that should route through the shim for an installed
@@ -3133,9 +3128,16 @@ mod tests {
         write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
         let ctx = jdk_test_ctx(temporary.path(), &[]);
         let registry = crate::Registry::new();
+        for command in ["npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg"] {
+            assert_eq!(
+                super::package_manager_route(&registry, &ctx, temporary.path(), command),
+                Some(super::PackageManagerRoute::Unselected),
+                "{command}"
+            );
+        }
         assert_eq!(
-            super::package_manager_route(&registry, &ctx, temporary.path(), "npm"),
-            Some(super::PackageManagerRoute::Unselected)
+            super::package_manager_route(&registry, &ctx, temporary.path(), "unrelated"),
+            None
         );
     }
 }

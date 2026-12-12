@@ -149,6 +149,10 @@ impl Backend for BunBackend {
         Ok(env)
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["bun".into(), "bunx".into()]
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         let paths = self.bin_paths(ctx, tv)?;
         Ok(exposed_bin_names(crate::backend::bin_names_in_dirs(&paths)))
@@ -163,7 +167,7 @@ fn exposed_bin_names(discovered: Vec<String>) -> Vec<String> {
     let mut names = discovered
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
-    names.extend(["bun".into(), "bunx".into()]);
+    names.extend(BunBackend.declared_bin_names());
     names.into_iter().collect()
 }
 

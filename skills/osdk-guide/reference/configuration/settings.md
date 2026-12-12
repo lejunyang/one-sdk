@@ -76,6 +76,17 @@ expose = ["make"]
 完整合法值、默认顺序、适用矩阵和配置示例统一维护在[工具选择](https://lejunyang.github.io/one-sdk/guide/config/tool-selection)。
 `global` 是 osdk 用户 config.toml 的工具配置，不是 PATH；`osdk` 是最近项目配置及显式 extends。
 
+### shim 无版本声明时回退到原 PATH
+
+已有 shim 的命令明确归属普通受管工具，且项目、原生文件和全局配置均无相关版本声明时，
+默认从原 PATH 找同名程序。例如 `pip`、`javadoc`、`rustdoc`、`gofmt` 和 `mvn`。
+安装目录删除后，`jlink`、`cargo-clippy`、`jaotc`、`jwebserver`、`native2ascii`、
+`unpack200` 等已知伴随命令的残留 shim 仍可以回退。
+仅 `OSDK_SHIM_HOST_FALLBACK=0` 关闭回退。找不到合格程序时，用
+`osdk use <tool>@<version>` 安装并选定版本，或通过绝对路径运行宿主程序。
+已选版本缺失或损坏、有效锁、动态包及原生全局包继续按各自的执行规则处理。
+回退只在经过 shim 执行时生效，`osdk current` 和 `osdk exec` 仍遵循 `tool_order`。
+
 ### system 执行来源
 
 `tool_order=["system","osdk"]` 启用受支持的已有工具，默认不启用。

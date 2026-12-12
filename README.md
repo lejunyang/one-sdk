@@ -127,6 +127,11 @@ cache keys, monorepo setup, and strict offline/checksum modes.
 
 ## Quick start
 
+Already have tools like Node.js, Go, Python, or Java on PATH? After leaving a
+project that selects a version, an existing shim can run the same command from
+your original PATH. Set `OSDK_SHIM_HOST_FALLBACK=0` to require a version.
+[Existing tools in unconfigured directories](site/en/guide/config/tool-selection.md#unselected-shims).
+
 ```bash
 # Install several runtimes; downloads can run concurrently.
 osdk --jobs 4 install node@20 python@3.12 go@1.22
@@ -400,6 +405,11 @@ osdk install npm@11
 osdk install pnpm@9
 osdk install yarn@4
 ```
+
+If your selected Node has no bundled `corepack`, you can install it with
+`npm install -g corepack@<version>`. The `corepack` shim runs that package with the
+selected Node. In a directory with no version declaration, existing host
+commands such as `corepack` and `pnpm` are available through the shim.
 
 Before a package-manager process starts, osdk can select a healthy configured
 registry for npm, pnpm, Yarn, Bun, and Deno. Inspect the current choice with:
