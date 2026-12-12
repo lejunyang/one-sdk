@@ -627,8 +627,8 @@ pub fn runtime_environment(
         Some(ExecutionTarget::Managed(active)) => {
             let installed = backend.list_installed(ctx)?;
             let chosen = active.choose_installed(|candidate| {
-                ctx.config
-                    .expand_alias(tool, candidate)
+                active
+                    .expand_alias(&ctx.config, candidate)
                     .ok()
                     .and_then(|candidate| {
                         crate::version::installed_match(
@@ -641,7 +641,7 @@ pub fn runtime_environment(
                     })
                     .is_some()
             });
-            let text = ctx.config.expand_alias(tool, &chosen)?;
+            let text = active.expand_alias(&ctx.config, &chosen)?;
             if active.is_range {
                 VersionSpec::parse_range(&text)?;
             }

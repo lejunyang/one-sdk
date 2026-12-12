@@ -16,6 +16,15 @@ osdk rust toolchain link <NAME> <PATH>
   osdk 项目配置（含外部绑定的配置）。省略 `PATH` 时从当前目录开始。找不到项目配置时会报错。
 - `override export` 把当前 osdk Rust pin 显式写成 rustup override。
 - `toolchain link` 将本地路径登记为 osdk/rustup toolchain。
+- 项目声明 `rust = "stable"` 时使用隔离 rustup 的 stable 渠道，可用
+  `osdk install rust@stable` 安装。
+- 目标短名由隔离 rustup 解析，例如 GNU Linux 上的 `stable-gnu`。若实际工具链已经
+  被 rustup 移除，运行相应的 `osdk install` 恢复。已有工具链也会补齐显式请求的
+  `components` 和 `targets`，离线运行安装命令时两者须已齐全。
+- 在项目的 `[tools]` 里用完整登记名选择本地工具链，例如 `rust = "local-dev"`。
+  可以运行 `osdk exec -- cargo build`、使用已激活的 shell，或在 `osdk reshim` 后使用
+  Cargo shim。osdk 为这些运行入口设置 `RUSTUP_TOOLCHAIN`。链接工具链缺少 Cargo 时，
+  隔离 rustup 从已安装的发布渠道借用 Cargo，编译仍使用链接工具链的 `rustc`。
 
 ```bash
 osdk rust component add clippy --toolchain 1.98.0

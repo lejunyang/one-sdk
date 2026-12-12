@@ -199,7 +199,7 @@ fn real_main() -> i32 {
     }
     // Resolve the active version spec for this backend.
     let dynamic_request = osdk_core::shim::dynamic_request_from_config(&ctx, backend.id());
-    let active = (match resolve_active_config(
+    let active = match resolve_active_config(
         backend.id(),
         &idiomatic_probe_cwd,
         &ctx.config,
@@ -210,23 +210,24 @@ fn real_main() -> i32 {
             eprintln!("osdk-shim: {error}");
             return 1;
         }
-    })
-    .map(|active| {
-        let spec = active.choose_installed(|candidate| {
-            let candidate = ctx
-                .config
-                .expand_alias(backend.id(), candidate)
-                .unwrap_or_else(|_| candidate.to_string());
-            resolve_installed(&ctx, backend.as_ref(), &candidate, active.is_range).is_some()
+    };
+    let selection = active
+        .as_ref()
+        .map(|active| {
+            let spec = active.choose_installed(|candidate| {
+                let candidate = active
+                    .expand_alias(&ctx.config, candidate)
+                    .unwrap_or_else(|_| candidate.to_string());
+                resolve_installed(&ctx, backend.as_ref(), &candidate, active.is_range).is_some()
+            });
+            (spec, active.is_range)
+        })
+        .or_else(|| {
+            dynamic_request
+                .as_ref()
+                .map(|request| (request.spec.to_string(), false))
         });
-        (spec, active.is_range)
-    })
-    .or_else(|| {
-        dynamic_request
-            .as_ref()
-            .map(|request| (request.spec.to_string(), false))
-    });
-    let (spec, is_range) = match active {
+    let (spec, is_range) = match selection {
         Some(active) => active,
         None => {
             eprintln!(
@@ -242,18 +243,20 @@ fn real_main() -> i32 {
     };
 
     // Resolve spec -> concrete installed version (offline: pick from installed).
-    let expanded_spec = match ctx.config.expand_alias(backend.id(), &spec) {
+    let expanded_spec = match &active {
+        Some(active) => active.expand_alias(&ctx.config, &spec),
+        None => ctx.config.expand_alias(backend.id(), &spec),
+    };
+    let expanded_spec = match expanded_spec {
         Ok(spec) => spec,
         Err(e) => {
             eprintln!("osdk-shim: {e}");
             return 1;
         }
     };
-    let parsed_dynamic_spec = dynamic_request.as_ref().map(|_| {
-        VersionSpec::parse(osdk_core::version::strip_distribution_prefix(
-            &expanded_spec,
-        ))
-    });
+    let parsed_dynamic_spec = dynamic_request
+        .as_ref()
+        .map(|_| VersionSpec::parse(&expanded_spec));
     let version = match parsed_dynamic_spec {
         Some(VersionSpec::Exact(version)) => Some(version),
         _ => resolve_installed(&ctx, backend.as_ref(), &expanded_spec, is_range),
@@ -297,7 +300,7 @@ fn real_main() -> i32 {
         .or_else(|| {
             dynamic_install
                 .is_none()
-                .then(|| managed_executable_path(&ctx, backend.as_ref(), &tv, executable_name))
+                .then(|| find_exe(&bin_dirs, executable_name))
                 .flatten()
         });
     let exe = match exe {
@@ -974,15 +977,6 @@ fn managed_bin_paths(
     paths.sort();
     paths.dedup();
     paths
-}
-
-fn managed_executable_path(
-    ctx: &osdk_core::backend::Ctx,
-    backend: &dyn osdk_core::backend::Backend,
-    version: &ToolVersion,
-    executable_name: &str,
-) -> Option<PathBuf> {
-    find_exe(&managed_bin_paths(ctx, backend, version), executable_name)
 }
 
 fn find_exe(bin_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {

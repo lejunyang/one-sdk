@@ -112,6 +112,272 @@ fn isolated_command(root: &Path, cwd: &Path) -> Command {
     isolated_command_with(&shim(), root, cwd)
 }
 
+#[cfg(unix)]
+#[test]
+fn cargo_shim_passes_the_selected_rust_toolchain_to_the_proxy() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let linked = root.join("local-sysroot");
+    std::fs::create_dir_all(linked.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0-local-dev")).unwrap();
+    for version in ["local-dev", "1.98.0-local-dev"] {
+        let marker = root.join("installs/rust").join(version);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+    }
+    std::fs::write(
+        root.join("installs/rust/local-dev/.osdk-linked"),
+        linked.to_str().unwrap(),
+    )
+    .unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\"\n",
+    );
+
+    for version in ["local-dev", "1.98.0-local-dev"] {
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{version}'\n"),
+        )
+        .unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .args(["build", "--offline"])
+            .env("RUSTUP_TOOLCHAIN", "stable")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{version}|build --offline\n")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn cargo_shim_uses_stable_rustc_when_a_local_toolchain_is_also_registered() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host_stable = format!(
+        "stable-{}",
+        osdk_core::platform::Platform::current().llvm_triple()
+    );
+    let toolchains = root.join("data/rustup/toolchains");
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nexec \"$RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc\" \"$@\"\n",
+    );
+    for (name, release) in [
+        ("stable", "1.97.1"),
+        (&host_stable, "1.97.1"),
+        ("vendor-dev", "1.98.0"),
+    ] {
+        write_executable(
+            &toolchains.join(name).join("bin/rustc"),
+            &format!("#!/bin/sh\nprintf '%s|%s\\n' 'rustc {release}' \"$*\"\n"),
+        );
+    }
+    let installs = root.join("installs/rust");
+    std::fs::create_dir_all(installs.join("vendor-dev")).unwrap();
+    std::fs::write(installs.join("vendor-dev/.osdk-complete"), b"").unwrap();
+    std::fs::write(
+        installs.join("vendor-dev/.osdk-linked"),
+        toolchains.join("vendor-dev").to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+
+    for stable_marker in ["stable", &host_stable] {
+        let marker = installs.join(stable_marker);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .args(["build", "--offline"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "rustc 1.97.1|build --offline\n",
+            "{stable_marker}"
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+        std::fs::remove_dir_all(toolchains.join(stable_marker)).unwrap();
+    }
+    let missing = isolated_command(root, root).arg0("cargo").output().unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("rust@stable` is not installed"),
+        "{missing:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_honors_the_host_configured_in_the_isolated_rustup_home() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let rustup = root.join("data/rustup");
+    let configured_channel = "stable-i686-pc-windows-gnu";
+    std::fs::create_dir_all(rustup.join("toolchains").join(configured_channel)).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s\\n' \"$RUSTUP_TOOLCHAIN\"\n",
+    );
+
+    for (version, setting) in [
+        ("stable", "default_host_tuple"),
+        (configured_channel, "default_host_triple"),
+    ] {
+        std::fs::write(
+            rustup.join("settings.toml"),
+            format!("{setting} = 'i686-pc-windows-gnu'\n"),
+        )
+        .unwrap();
+        let marker = root.join("installs/rust").join(version);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{version}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{version}\n")
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_uses_the_rustup_directory_for_a_short_toolchain_name() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let rustup = root.join("data/rustup");
+    let full_name = "stable-x86_64-unknown-linux-gnu";
+    std::fs::create_dir_all(&rustup).unwrap();
+    std::fs::write(
+        rustup.join("settings.toml"),
+        "default_host_tuple = 'x86_64-unknown-linux-gnu'\n",
+    )
+    .unwrap();
+    let actual = rustup.join("toolchains").join(full_name);
+    write_executable(&actual.join("bin/rustc"), "#!/bin/sh\nexit 0\n");
+    std::fs::create_dir_all(rustup.join("toolchains/stable-gnu-x86_64-unknown-linux-gnu/bin"))
+        .unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/rustup"),
+        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  'which --toolchain stable-gnu rustc'|'which --toolchain stable-x86_64-unknown-linux-gnu rustc') ;;\n  *) exit 98 ;;\nesac\n[ \"$RUSTUP_AUTO_INSTALL\" = 0 ]\nrustc=\"$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc\"\n[ -f \"$rustc\" ]\nprintf '%s\\n' \"$rustc\"\n",
+    );
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\ncase \":$PATH:\" in *\":$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:\"*) printf '%s\\n' \"$RUSTUP_TOOLCHAIN\";; *) exit 99;; esac\n",
+    );
+    let run = || {
+        isolated_command(root, root)
+            .arg0("cargo")
+            .arg("--version")
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .output()
+            .unwrap()
+    };
+    for (registered, requested) in [
+        ("stable-gnu", "stable"),
+        ("stable", "stable-gnu"),
+        (full_name, "stable-gnu"),
+    ] {
+        let marker = root.join("installs/rust").join(registered);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{requested}'\n"),
+        )
+        .unwrap();
+        let installed = run();
+        assert!(
+            installed.status.success(),
+            "{registered} <- {requested}: {installed:?}"
+        );
+        assert_eq!(
+            installed.stdout,
+            format!("{registered}\n").as_bytes(),
+            "{registered} <- {requested}"
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+    }
+
+    let linked = root.join("installs/rust/vendor-dev");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join(".osdk-complete"), "").unwrap();
+    std::fs::write(linked.join(".osdk-linked"), actual.to_str().unwrap()).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let custom = run();
+    assert_eq!(custom.status.code(), Some(1), "{custom:?}");
+    assert!(
+        String::from_utf8_lossy(&custom.stderr).contains("rust@stable` is not installed"),
+        "{custom:?}"
+    );
+    std::fs::remove_dir_all(linked).unwrap();
+
+    std::fs::remove_dir_all(actual).unwrap();
+    let marker = root.join("installs/rust/stable-gnu");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let missing = run();
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("rust@stable` is not installed"),
+        "{missing:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_does_not_start_rustup_for_a_missing_toolchain() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let marker = root.join("installs/rust/1.98.0");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0-decoy")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = '1.98.0'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf 'rustup proxy launched\\n' >&2\nexit 99\n",
+    );
+
+    let output = isolated_command(root, root)
+        .arg0("cargo")
+        .arg("--version")
+        .env("OSDK_OFFLINE", "true")
+        .env("RUSTUP_AUTO_INSTALL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rust@1.98.0` is not installed"), "{stderr}");
+    assert!(marker.join(".osdk-complete").is_file());
+}
+
 #[test]
 fn shim_honors_registry_approval_with_foreign_system_packages() {
     let temp = tempfile::tempdir().unwrap();

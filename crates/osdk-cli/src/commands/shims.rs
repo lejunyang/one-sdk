@@ -553,26 +553,23 @@ pub(crate) fn installed_shim_owners(
         if installed.is_empty() {
             continue;
         }
-        if let Some((active_spec, active_is_range)) =
-            osdk_core::version::resolver::resolve_active_config(
-                backend.id(),
-                &cwd,
-                &app.ctx.config,
-                backend.idiomatic_files(),
-            )
-            // Ownership maintenance never executes a tool. If project selection
-            // fails, retain the installed commands; implicit dispatch will report
-            // the original selection error. Explicit versions and lock replay
-            // must not be blocked by an unrelated project selection here.
-            .ok()
-            .flatten()
-            .map(|active| (active.spec, active.is_range))
+        if let Some(active) = osdk_core::version::resolver::resolve_active_config(
+            backend.id(),
+            &cwd,
+            &app.ctx.config,
+            backend.idiomatic_files(),
+        )
+        // Ownership maintenance never executes a tool. If project selection
+        // fails, retain the installed commands; implicit dispatch will report
+        // the original selection error. Explicit versions and lock replay
+        // must not be blocked by an unrelated project selection here.
+        .ok()
+        .flatten()
         {
-            let expanded = app
-                .ctx
-                .config
-                .expand_alias(backend.id(), &active_spec)
-                .unwrap_or(active_spec);
+            let expanded = active
+                .expand_alias(&app.ctx.config, &active.spec)
+                .unwrap_or(active.spec);
+            let active_is_range = active.is_range;
             let selected = if backend.id() == "python" {
                 osdk_core::backend::python::select_installed(&expanded, &installed)
             } else {

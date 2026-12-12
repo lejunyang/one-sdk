@@ -1733,7 +1733,9 @@ async fn install_one_with_resolution(
     // validate their exact installation inside the backend.
     let installed = !force
         && osdk_core::pipeline::is_installed(&app.ctx.dirs, backend.id(), &tv.version)
-        && !backend.id().contains(':');
+        && !backend.id().contains(':')
+        && (backend.id() != "rust"
+            || osdk_core::backend::rust::RustBackend::install_is_satisfied(&app.ctx, &tv));
     // An install extracted before zip symlinks were restored is complete by
     // every marker osdk keeps, and broken: `clang` is a text file reading
     // `clang-21`. Reinstall it rather than reporting it as done. Only checked

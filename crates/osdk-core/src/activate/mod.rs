@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use crate::backend::registry::Registry;
 use crate::backend::Ctx;
 use crate::version::resolver::resolve_active_config;
-use crate::version::{select_version, ToolVersion, VersionInfo, VersionSpec};
+use crate::version::{installed_match, ToolVersion, VersionSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shell {
@@ -388,7 +388,6 @@ pub fn compute_env_delta_allowing_missing(
     cwd: &std::path::Path,
 ) -> crate::Result<(EnvDelta, Vec<MissingTool>)> {
     let mut missing = Vec::new();
-    use crate::version::strip_distribution_prefix;
     let mut path_prepend = Vec::new();
     let mut system_paths = Vec::new();
     let mut set_vars = BTreeMap::new();
@@ -439,61 +438,47 @@ pub fn compute_env_delta_allowing_missing(
             continue;
         }
         let active =
-            match resolve_active_config(backend.id(), cwd, &ctx.config, backend.idiomatic_files())?
-            {
-                Some(a) => {
-                    let installed = if a.fallbacks.is_empty() {
-                        Vec::new()
-                    } else {
-                        backend.list_installed(ctx).unwrap_or_default()
-                    };
-                    let spec = a.choose_installed(|candidate| {
-                        let candidate = ctx
-                            .config
-                            .expand_alias(backend.id(), candidate)
-                            .unwrap_or_else(|_| candidate.to_string());
-                        crate::version::installed_match(
-                            ctx,
-                            backend.id(),
-                            &candidate,
-                            a.is_range,
-                            &installed,
-                        )
-                        .is_some()
-                    });
-                    Some((spec, a.is_range))
-                }
-                None => dynamic_request
-                    .as_ref()
-                    .map(|request| (request.spec.to_string(), false)),
-            };
-        let Some((active_spec, active_is_range)) = active else {
+            resolve_active_config(backend.id(), cwd, &ctx.config, backend.idiomatic_files())?;
+        let selection = match &active {
+            Some(a) => {
+                let installed = if a.fallbacks.is_empty() {
+                    Vec::new()
+                } else {
+                    backend.list_installed(ctx).unwrap_or_default()
+                };
+                let spec = a.choose_installed(|candidate| {
+                    let candidate = a
+                        .expand_alias(&ctx.config, candidate)
+                        .unwrap_or_else(|_| candidate.to_string());
+                    installed_match(ctx, backend.id(), &candidate, a.is_range, &installed).is_some()
+                });
+                Some((spec, a.is_range))
+            }
+            None => dynamic_request
+                .as_ref()
+                .map(|request| (request.spec.to_string(), false)),
+        };
+        let Some((active_spec, active_is_range)) = selection else {
             continue;
         };
         // Resolve to an installed version.
-        let expanded = ctx
-            .config
-            .expand_alias(backend.id(), &active_spec)
-            .unwrap_or(active_spec);
-        let spec = strip_distribution_prefix(&expanded);
-        let parsed = if active_is_range {
-            VersionSpec::parse_range(spec).unwrap_or_else(|_| VersionSpec::parse(spec))
-        } else {
-            VersionSpec::parse(spec)
-        };
+        let expanded = match &active {
+            Some(active) => active.expand_alias(&ctx.config, &active_spec),
+            None => ctx.config.expand_alias(backend.id(), &active_spec),
+        }
+        .unwrap_or(active_spec);
         // Exact configured dynamic requests are validated at their requested
         // root even when a backend omits legacy/missing inventories from its
         // installed list. This turns stale complete roots into explicit errors.
         // A version with nothing on disk at all is not stale, just absent: it
         // is missing like an uninstalled static pin, instead of an error that
         // takes every other tool in the directory down with it.
-        let version = match (&dynamic_request, &parsed) {
-            (Some(request), VersionSpec::Exact(version)) => {
-                if crate::shim::dynamic_install_absent(ctx, request, version) {
-                    None
-                } else {
-                    Some(version.clone())
-                }
+        let dynamic_spec = dynamic_request
+            .as_ref()
+            .map(|_| VersionSpec::parse(&expanded));
+        let version = match (&dynamic_request, dynamic_spec) {
+            (Some(request), Some(VersionSpec::Exact(version))) if !active_is_range => {
+                (!crate::shim::dynamic_install_absent(ctx, request, &version)).then_some(version)
             }
             _ => {
                 let installed = if dynamic_request.is_some() {
@@ -501,28 +486,7 @@ pub fn compute_env_delta_allowing_missing(
                 } else {
                     backend.list_installed(ctx).unwrap_or_default()
                 };
-                if backend.id() == "python" {
-                    crate::backend::python::select_installed(spec, &installed)
-                } else if backend.id() == "java" {
-                    // Within the requested distribution, not by version alone.
-                    crate::backend::java::select_installed(
-                        ctx,
-                        &expanded,
-                        active_is_range,
-                        &installed,
-                    )
-                } else {
-                    match &parsed {
-                        VersionSpec::Exact(v) if installed.iter().any(|i| i == v) => {
-                            Some(v.clone())
-                        }
-                        _ => {
-                            let infos: Vec<VersionInfo> =
-                                installed.iter().map(VersionInfo::stable).collect();
-                            select_version(&parsed, &infos).map(|vi| vi.version.clone())
-                        }
-                    }
-                }
+                installed_match(ctx, backend.id(), &expanded, active_is_range, &installed)
             }
         };
         let version = match version {
@@ -536,7 +500,7 @@ pub fn compute_env_delta_allowing_missing(
             None => {
                 missing.push(MissingTool {
                     tool: backend.id().to_string(),
-                    spec: spec.to_string(),
+                    spec: expanded,
                 });
                 continue;
             }

@@ -105,8 +105,22 @@ also names the install `17.0.10+7`; anything else is an error rather than a
 reported success). A prefix selects an installed
 version named exactly that, otherwise the newest installed version whose leading
 segments match (`go@1.2` never matches 1.22.x); other non-exact requests are
-rejected. Bare
-`rust` is the exception and removes `stable`. It asks for confirmation, so pass
+rejected. An explicit Rust name such as `rust@v1.98.0` selects a registration
+with that exact name before applying selector semantics; `latest` has the same
+priority. Without a registration named `latest`, `where rust@latest` follows
+the current selection like a bare `rust`, while `uninstall rust@latest` and a
+bare `uninstall rust` locate `stable` among the installed registrations: an
+equivalent toolchain name (for example when only `stable-gnu` is registered)
+matches too and is removed together with its marker, and with no match the
+command errors instead of reporting success. `where rust@stable` and
+`uninstall rust@stable` apply the same matching rule and select the same
+registration. Several ordinary registrations (such as `stable`, `stable-gnu`,
+and the full host name) can point at one rustup toolchain root: uninstalling
+one of them removes that physical root and every ordinary registration
+resolving to it; linked registrations keep their separate identity and are
+never removed as a side effect. A script that verifies the target before removal should pass the
+actual toolchain name to both `where` and `uninstall`, rather than using
+`rust@latest`. It asks for confirmation, so pass
 `--yes` in automation. When a regular dynamic tool is removed, osdk also removes
 any user-global pin and user lock entry that still select that version; project
 configuration and project locks are unchanged. Newly unreferenced CAS objects
@@ -138,14 +152,16 @@ osdk reshim
 | `list [TOOL]` | List local versions with completion markers; without a tool, include registered backends and inventory-backed dynamic tools found on disk, including GitHub, Cargo, and Go command tools |
 | `list-remote TOOL [FILTER]` | List stable remote versions; optional `FILTER` is a string prefix |
 | `current [TOOL]` | Show the raw request and discovery source for the current directory; the request need not be installed or remotely resolved. When several declarations compete, the losing ones are listed indented under the tool (`shadowed`/`ignored` with the reason); `current TOOL --sources --json` has the full structured record |
-| `where TOOL[@VERSION]` | With an explicit selector (including prefixes such as `21` or build-number-less `21.0.12`), select only from installed versions using the same matching rules as install and error when nothing matches, without reading the project selection; a bare tool resolves the active version (project ecosystem files, config, dynamic shim request), falling back to the last installed entry |
+| `where TOOL[@VERSION]` | With an explicit selector (including prefixes such as `21` or build-number-less `21.0.12`), select only from installed versions using the same matching rules as install and error when nothing matches, without reading the project selection; Rust `@latest` is an exception: it selects a registration with that exact name when present, otherwise it resolves the current selection like a bare `rust`; a bare tool resolves the active version (project ecosystem files, config, dynamic shim request), falling back to the last installed entry |
 | `reshim` | Regenerate shims for installed built-in and inventory-backed dynamic tools, and coordinate npm/npx routing |
 
 `current node` and `where node` answer different questions: the former shows the
 project selection (which need not be installed), while the latter prints an
 installed directory — a bare tool follows the active version, and an explicit
 `where node@<selector>` locates strictly among installed versions. Give a
-selector when a script needs a deterministic path.
+selector when a script needs a deterministic path. For Rust removal, use the
+actual toolchain name: without a registration named `latest`, `where` and
+`uninstall` apply different fallbacks to `rust@latest`.
 
 ## Temporary execution
 

@@ -122,7 +122,8 @@ GIT_TERMINAL_PROMPT      = 0
 ```
 
 精确 toolchain 目录始终排在首位；osdk 会移除自身 shim 与 Cargo-home proxy 路径、
-去重其余项，并保留 linker 与构建辅助程序需要的系统路径。provider 成功后，osdk 先拒绝
+去重其余项，并保留 linker 与构建辅助程序需要的系统路径。安装阶段直接使用精确受管工具链
+的编译器与 Cargo 二进制，独立于项目执行环境里的 `RUSTUP_TOOLCHAIN`。provider 成功后，osdk 先拒绝
 其伪造保留 metadata，再把唯一需要发布的 `bin/` 迁入新的干净 stage；私有 home、Cargo
 home、target、临时目录和 Cargo tracking metadata 留在旧 workspace 中做尽力清理，不会
 成为已安装工具的一部分，也不会因 Windows 系统缓存句柄短暂占用而把成功安装判成失败。

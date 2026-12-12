@@ -14,6 +14,23 @@ Each hook invocation runs `osdk hook-env`. [`compute_env_delta`](https://github.
 
 Active versions use the shared `resolve_active_config` / `resolve_selection` path. `settings.precedence.tool_order` ranks source kinds and selects the nearest declaration within each kind; `tool_conflicts` controls conflict checking. See [resolution](./resolution#configurable-declaration-precedence) for project extends, native files and global layers. Explicit versions and lock replay bypass this ordering.
 
+Activation, shims and `osdk where` share the installed-version matcher. Java
+and Python resolve their distribution or implementation identities first.
+Rust matches custom toolchain names verbatim, including names shaped like
+versions such as `1.98.0-local.1`. Numeric version fallback searches release
+versions. Other tools try the full selector before retrying without a
+distribution prefix.
+Rust's `stable` resolves by channel identity, accepting either `stable` or
+the registration qualified by the isolated rustup home's configured host.
+Rust runtime selection and install reuse check the same toolchain directory.
+Abbreviated targets are resolved by isolated rustup's `which` with automatic
+installation disabled. With only a completion marker left, the Cargo shim
+reports the missing toolchain and `osdk install` restores it. Install reuse
+also checks the compiler and the requested components and targets in rustup’s
+local inventory. The completion marker is written once those checks pass.
+At runtime, a valid lock binds an Android package by its exact identifier.
+Version aliases apply when resolving the declaration before the lock takes effect.
+
 Project and global selections each start from configuration. `osdk use <tool>` writes the nearest project configuration, creating `osdk.toml` in the current directory when none exists, then upserts the actual tool and injected runtimes into the current-platform lock. `osdk use --global <tool>` writes `config.toml` in the user config directory without changing the current project lock. For project-aware `npm:<package>`, local `use` also updates the real Node project's package manifest, native lock, and curated launchers. `use --global npm:<package>` instead updates `$OSDK_CONFIG_DIR/osdk.lock`, as does global `go:<path>`. [`config_edit`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-cli/src/config_edit.rs) publishes one configuration through a unique temporary file, sync, and replace. Project `use` snapshots configuration and `osdk.lock` under a project-identity process lock and restores both if any metadata publication fails; an already completed shared tool installation remains reusable. Global npm mutation uses a separate global-state lock to serialize its user lock, shims, and configuration. Global Go config and lock remain separate atomic replacements.
 
 Activation uses shim-first PATH ordering, but inserts the shim directory only if at least one generated shim and an active real bin directory exist. Package-manager paths follow it, then Node, then other runtimes; see [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300). Unix shims are symlinks to `osdk-shim`. Windows emits both a `.cmd` wrapper and an extensionless Git Bash wrapper. Before invoking a managed `.cmd` or `.bat`, `osdk-shim` resolves its Windows short path so `cmd.exe` can execute installations whose full path exceeds legacy `MAX_PATH`; argument, standard-stream, and exit-code forwarding stay unchanged. Installs generate shims and `reshim` rebuilds them. A missing shim binary is only a warning: activation can still expose real bin directories.

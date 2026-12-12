@@ -154,7 +154,9 @@ GIT_TERMINAL_PROMPT      = 0
 
 The exact toolchain directory is always first; osdk removes its own shims and
 Cargo-home proxies and deduplicates the rest while preserving system paths
-needed by linkers and build helpers. After the provider succeeds, osdk first rejects
+needed by linkers and build helpers. The stage uses the exact managed compiler
+and its Cargo binary independently of the project's `RUSTUP_TOOLCHAIN`.
+After the provider succeeds, osdk first rejects
 provider-forged reserved metadata, then moves only `bin/` into a new clean stage for
 publication. The private home, Cargo home, target, temp directory, and Cargo tracking
 metadata remain in the retired workspace for best-effort cleanup. They never become

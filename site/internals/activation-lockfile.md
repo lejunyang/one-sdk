@@ -14,6 +14,17 @@ PowerShell 的包装会保留你已有的 `prompt`：激活时捕获当前 `prom
 
 活跃版本由共享 `resolve_active_config` / `resolve_selection` 路径选择。`settings.precedence.tool_order` 按来源类型排序，同类选最近声明；`tool_conflicts` 控制冲突检查。项目 `extends`、原生文件与全局配置的完整规则见[版本解析](./resolution#可配置的声明优先级)。显式版本与锁重放不参与重新排序。
 
+激活、shim 和 `osdk where` 共用已安装版本匹配。Java 和 Python 按各自的发行版
+或实现身份查找。Rust 按完整登记名查找自定义工具链，包括 `1.98.0-local.1` 这类
+看起来像版本号的名字。数字版本回退只匹配发行版本。其他工具先用完整
+选择器匹配，找不到时再尝试去掉发行版前缀。
+Rust 的 `stable` 按渠道身份查找，接受 `stable` 和按隔离 rustup 的宿主设置限定的登记名。
+Rust 运行和安装复用工具链目录校验。目标短名通过隔离 rustup 的 `which` 解析，
+查询期间关闭自动安装。仅剩完成标记时，Cargo shim 会直接提示缺失，
+再次运行 `osdk install` 会恢复实际工具链。安装复用前还会核对编译器和 rustup
+记录的显式组件与目标，请求全部满足后才写入完成标记。
+运行时把有效锁选出的 Android 包名作为精确身份匹配，版本别名只参与锁定前的声明解析。
+
 项目选择和全局选择分别以配置为入口。`osdk use <tool>` 写最近的项目配置，找不到时在当前目录创建 `osdk.toml`，并 upsert 实际工具和注入 runtime 的当前平台 lock 条目；`osdk use --global <tool>` 写用户配置目录的 `config.toml`，不修改当前项目 lock。对项目感知的 `npm:<package>`，本地 `use` 还会在真实 Node 项目根更新 package manifest、原生 lock 和筛选 launcher；`use --global npm:<package>` 则更新 `$OSDK_CONFIG_DIR/osdk.lock`，全局 `go:<path>` 也维护用户 lock。[`config_edit`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-cli/src/config_edit.rs) 通过唯一临时文件、sync 与 replace 发布单个配置。项目 `use` 在按项目 identity 的进程锁下快照配置和 `osdk.lock`，任一步失败都恢复两者；已完成的共享工具安装不回滚。全局 npm 变更另用专用 global-state lock 串行发布用户 lock、shim 和配置；全局 Go 工具的配置与 lock 仍是两次独立原子替换。
 
 激活 PATH 是 shim-first，但只在至少存在一个已生成 shim 且存在活跃真实 bin 目录时加入 shim 目录。其后 package-manager 路径排在 Node 路径之前，再是其他运行时，参见 [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300)。Unix shim 是指向 `osdk-shim` 的符号链接；Windows 同时生成 `.cmd` 与 Git Bash wrapper。调用托管 `.cmd` 或 `.bat` 前，`osdk-shim` 会解析 Windows 短路径，使 `cmd.exe` 能执行完整路径超过传统 `MAX_PATH` 的安装，同时保持参数、标准流和退出码透传。安装完成后生成 shim，`reshim` 可重建；缺少 shim 二进制只警告，真实 bin 目录仍可通过 activation 使用。

@@ -52,18 +52,15 @@ impl RustBackend {
         env
     }
 
-    fn rustup_bin(ctx: &Ctx) -> PathBuf {
-        let exe = if ctx.platform.os == crate::platform::Os::Windows {
-            "rustup.exe"
-        } else {
-            "rustup"
-        };
-        ctx.dirs.cargo_home().join("bin").join(exe)
+    fn rustup_bin(dirs: &crate::dirs::Dirs, platform: crate::platform::Platform) -> PathBuf {
+        dirs.cargo_home()
+            .join("bin")
+            .join(format!("rustup{}", platform.os.exe_suffix()))
     }
 
     /// Whether osdk's self-contained rustup has been installed.
     pub fn isolated_rustup_present(ctx: &Ctx) -> bool {
-        Self::rustup_bin(ctx).is_file()
+        Self::rustup_bin(&ctx.dirs, ctx.platform).is_file()
     }
 
     /// Run the managed rustup with osdk's homes and `source` as the mirror.
@@ -79,7 +76,7 @@ impl RustBackend {
         cwd: Option<&std::path::Path>,
         source: Option<&Source>,
     ) -> Result<std::process::Output> {
-        let rustup = Self::rustup_bin(ctx);
+        let rustup = Self::rustup_bin(&ctx.dirs, ctx.platform);
         if !rustup.is_file() {
             return Err(Error::other(format!(
                 "osdk-managed rustup is missing at {}; run `osdk install rust` \
@@ -210,9 +207,113 @@ impl RustBackend {
         path.is_dir().then_some(path)
     }
 
+    /// A completion marker alone does not make the selected toolchain runnable.
+    pub fn toolchain_root_exists(ctx: &Ctx, name: &str) -> bool {
+        Self::installed_toolchain_root(ctx, name).is_some()
+    }
+
+    fn installed_toolchain_root(ctx: &Ctx, name: &str) -> Option<PathBuf> {
+        Self::linked_path(ctx, name)
+            .or_else(|| Self::exact_toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, name))
+    }
+
+    /// Completion marker directories of ordinary registrations whose rustup
+    /// toolchain resolves to the same physical root as `root`.
+    ///
+    /// Linked registrations keep their literal name as their identity, so a
+    /// `.osdk-linked` marker excludes them even when its linked directory has
+    /// vanished. The snapshot must be taken while the root still exists: once
+    /// rustup has uninstalled it, the markers have nothing left to resolve.
+    fn ordinary_markers_for_root(ctx: &Ctx, root: &std::path::Path) -> Result<Vec<PathBuf>> {
+        let marker_root = ctx.dirs.installs.join("rust");
+        let mut markers = Vec::new();
+        let Ok(entries) = std::fs::read_dir(&marker_root) else {
+            return Ok(markers);
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| Error::io(&marker_root, error))?;
+            let marker = entry.path();
+            if !marker.is_dir() || !marker.join(".osdk-complete").is_file() {
+                continue;
+            }
+            // Linked toolchains are removed through their own registration,
+            // never as a side effect of uninstalling a shared ordinary root.
+            if marker.join(".osdk-linked").exists() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(registered_root) =
+                Self::exact_toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, &name)
+            else {
+                continue;
+            };
+            if same_file::is_same_file(&registered_root, root).unwrap_or(false) {
+                markers.push(marker);
+            }
+        }
+        Ok(markers)
+    }
+
+    /// Find the registered managed toolchain that rustup resolves for `requested`.
+    ///
+    /// Rustup accepts a channel, a short target name, or a fully qualified
+    /// target name for the same host toolchain. osdk keeps the name the user
+    /// installed as the durable registration, so compare their resolved roots
+    /// before returning that registration. Linked toolchains deliberately stay
+    /// literal: their registered name is their identity.
+    pub(crate) fn matching_managed_registration(
+        ctx: &Ctx,
+        requested: &str,
+        installed: &[String],
+    ) -> Option<String> {
+        if let Some(registered) = crate::version::installed_registration_name(requested, installed)
+        {
+            return Self::toolchain_root_exists(ctx, registered).then(|| registered.to_owned());
+        }
+        let requested_root =
+            Self::exact_toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, requested)?;
+        installed.iter().find_map(|registered| {
+            if Self::linked_path(ctx, registered).is_some() {
+                return None;
+            }
+            let root = Self::exact_toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, registered)?;
+            same_file::is_same_file(&requested_root, root)
+                .ok()
+                .filter(|same| *same)
+                .map(|_| registered.clone())
+        })
+    }
+
+    /// Check the actual toolchain and the additions requested for this install.
+    #[cfg(feature = "install")]
+    pub fn install_is_satisfied(ctx: &Ctx, tv: &ToolVersion) -> bool {
+        let rustc = format!("rustc{}", ctx.platform.os.exe_suffix());
+        Self::installed_toolchain_root(ctx, &tv.version).is_some_and(|root| {
+            root.join("bin").join(rustc).is_file() && rustup_additions_installed(&root, tv)
+        })
+    }
+
+    /// The host rustup uses to expand bare channels and version numbers.
+    pub(crate) fn rustup_host(
+        dirs: &crate::dirs::Dirs,
+        platform: crate::platform::Platform,
+    ) -> String {
+        #[derive(serde::Deserialize)]
+        struct HostSettings {
+            #[serde(alias = "default_host_triple")]
+            default_host_tuple: Option<String>,
+        }
+
+        std::fs::read_to_string(dirs.rustup_home().join("settings.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<HostSettings>(&text).ok())
+            .and_then(|settings| settings.default_host_tuple)
+            .unwrap_or_else(|| platform.llvm_triple())
+    }
+
     /// Ensure rustup is installed into osdk's isolated cargo home.
     async fn ensure_rustup(ctx: &Ctx, sources: &[Source]) -> Result<PathBuf> {
-        let local = Self::rustup_bin(ctx);
+        let local = Self::rustup_bin(&ctx.dirs, ctx.platform);
         if local.exists() {
             return Ok(local);
         }
@@ -393,55 +494,62 @@ impl Backend for RustBackend {
     #[cfg(feature = "install")]
     async fn install_inner(&self, ictx: &InstallCtx<'_>, tv: &ToolVersion) -> Result<()> {
         let ctx = ictx.ctx;
-        let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-        Self::ensure_rustup(ctx, &sources).await?;
-        let toolchain_bin = Self::toolchain_dir(ctx, &tv.version).join("bin");
-        let rustc = toolchain_bin.join(format!("rustc{}", ctx.platform.os.exe_suffix()));
-        if ctx.config.settings.offline && !rustc.exists() {
+        let rustc = format!("rustc{}", ctx.platform.os.exe_suffix());
+        let installed_root = Self::installed_toolchain_root(ctx, &tv.version);
+        let compiler_exists = installed_root
+            .as_ref()
+            .is_some_and(|root| root.join("bin").join(&rustc).is_file());
+        let satisfied = Self::install_is_satisfied(ctx, tv);
+        if ctx.config.settings.offline && !satisfied {
             return Err(Error::other(format!(
                 "offline rust toolchain cache miss for {}",
                 tv.version
             )));
         }
 
-        // Install the toolchain. Optional profile/components/targets via options.
-        let profile = tv
-            .options
-            .get("profile")
-            .map(|s| s.as_str())
-            .unwrap_or("default");
-        let mut args: Vec<String> = vec![
-            "toolchain".into(),
-            "install".into(),
-            tv.version.clone(),
-            "--profile".into(),
-            profile.into(),
-        ];
-        if let Some(components) = tv.options.get("components") {
-            for c in components.split(',').filter(|s| !s.is_empty()) {
-                args.push("--component".into());
-                args.push(c.to_string());
-            }
-        }
-        if let Some(targets) = tv.options.get("targets") {
-            for t in targets.split(',').filter(|s| !s.is_empty()) {
-                args.push("--target".into());
-                args.push(t.to_string());
-            }
-        }
-        let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        // rustup may fail at the final "link proxies into CARGO_HOME" step when
-        // we point CARGO_HOME at osdk's dir (rustup expects to own it). That's
-        // non-fatal for us: we generate our own shims to the toolchain bin dir.
-        // So we tolerate a nonzero exit iff the toolchain dir materialized.
-        if !rustc.exists() {
-            let run_res =
-                Self::run_rustup_with_source_fallback(ctx, &arg_refs, None, &sources).map(drop);
-            if let Err(e) = run_res {
-                if !rustc.exists() {
-                    return Err(e);
+        if !satisfied || !Self::isolated_rustup_present(ctx) {
+            let sources = crate::source::select::ranked_source_list(ctx, self).await?;
+            Self::ensure_rustup(ctx, &sources).await?;
+            if !satisfied {
+                let result = if compiler_exists {
+                    let root = installed_root.as_ref().expect("compiler root was checked");
+                    let mut result = Ok(());
+                    'additions: for (key, kind) in
+                        [("components", "component"), ("targets", "target")]
+                    {
+                        for value in missing_rustup_additions(root, tv, key) {
+                            let args = [kind, "add", value, "--toolchain", &tv.version];
+                            if let Err(error) =
+                                Self::run_rustup_with_source_fallback(ctx, &args, None, &sources)
+                            {
+                                result = Err(error);
+                                break 'additions;
+                            }
+                        }
+                    }
+                    result
+                } else {
+                    let profile = tv.options.get("profile").map_or("default", String::as_str);
+                    let mut args = vec!["toolchain", "install", &tv.version, "--profile", profile];
+                    for (key, flag) in [("components", "--component"), ("targets", "--target")] {
+                        for value in rustup_additions(tv, key) {
+                            args.extend([flag, value]);
+                        }
+                    }
+                    Self::run_rustup_with_source_fallback(ctx, &args, None, &sources).map(drop)
+                };
+                // rustup can fail while linking proxies at the end. Only accept
+                // that outcome after the compiler and all requested additions exist.
+                if !Self::install_is_satisfied(ctx, tv) {
+                    result?;
+                    return Err(Error::other(format!(
+                        "rustup did not install {} with all requested components and targets",
+                        tv.version
+                    )));
                 }
-                tracing::debug!("rustup returned an error but the toolchain installed; continuing");
+                if let Err(error) = result {
+                    tracing::debug!(%error, "rustup reported an error after materializing the requested toolchain");
+                }
             }
         }
 
@@ -457,9 +565,25 @@ impl Backend for RustBackend {
 
     #[cfg(feature = "install")]
     async fn uninstall(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<()> {
+        let named_marker = ctx.dirs.install_path(self.id(), &tv.version);
         let toolchain_dir = Self::toolchain_dir(ctx, &tv.version);
+        // Snapshot the ordinary registrations sharing this physical root before
+        // rustup removes it: afterwards the markers can no longer resolve their
+        // toolchain and would survive as phantom entries that `list` still
+        // advertises while every shim reports the tool missing. A single root
+        // can carry several registrations (`stable`, `stable-gnu`, the full
+        // host name) when later installs only add components or targets.
+        //
+        // Linked registrations keep their literal name as their identity, so
+        // they never take part in a shared-root sweep.
+        let is_linked = named_marker.join(".osdk-linked").exists();
+        let mut markers_to_remove = if !is_linked && toolchain_dir.exists() {
+            Self::ordinary_markers_for_root(ctx, &toolchain_dir)?
+        } else {
+            Vec::new()
+        };
         if toolchain_dir.exists() {
-            let rustup = Self::rustup_bin(ctx);
+            let rustup = Self::rustup_bin(&ctx.dirs, ctx.platform);
             if !rustup.exists() {
                 return Err(Error::other(format!(
                     "cannot uninstall rust toolchain {}: isolated rustup is missing",
@@ -467,6 +591,7 @@ impl Backend for RustBackend {
                 )));
             }
             let env = Self::rustup_env(ctx, None);
+            // A failed rustup uninstall keeps every registration in place.
             process::run(
                 &rustup.display().to_string(),
                 &["toolchain", "uninstall", &tv.version],
@@ -474,9 +599,19 @@ impl Backend for RustBackend {
                 None,
             )?;
         }
-        let marker_dir = ctx.dirs.install_path(self.id(), &tv.version);
-        if marker_dir.exists() {
-            std::fs::remove_dir_all(&marker_dir).map_err(|error| Error::io(&marker_dir, error))?;
+        // The named marker always goes, even when it has no completion marker
+        // (an interrupted install) or is a linked registration whose directory
+        // has already vanished.
+        if !markers_to_remove
+            .iter()
+            .any(|marker| marker == &named_marker)
+        {
+            markers_to_remove.push(named_marker);
+        }
+        for marker in markers_to_remove {
+            if marker.exists() {
+                std::fs::remove_dir_all(&marker).map_err(|error| Error::io(&marker, error))?;
+            }
         }
         Ok(())
     }
@@ -493,7 +628,7 @@ impl Backend for RustBackend {
         ])
     }
 
-    fn exec_env(&self, ctx: &Ctx, _tv: &ToolVersion) -> Result<BTreeMap<String, String>> {
+    fn exec_env(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<BTreeMap<String, String>> {
         let mut env = BTreeMap::new();
         env.insert(
             "RUSTUP_HOME".to_string(),
@@ -503,6 +638,9 @@ impl Backend for RustBackend {
             "CARGO_HOME".to_string(),
             ctx.dirs.cargo_home().display().to_string(),
         );
+        // rustup proxies must use the selected toolchain, including when they
+        // borrow Cargo for a custom toolchain that supplies only rustc.
+        env.insert("RUSTUP_TOOLCHAIN".to_string(), tv.version.clone());
         Ok(env)
     }
 
@@ -528,6 +666,81 @@ impl Backend for RustBackend {
     fn idiomatic_files(&self) -> &[&str] {
         &["rust-toolchain.toml", "rust-toolchain"]
     }
+}
+
+#[cfg(feature = "install")]
+fn rustup_additions<'a>(tv: &'a ToolVersion, key: &str) -> impl Iterator<Item = &'a str> {
+    tv.options
+        .get(key)
+        .into_iter()
+        .flat_map(|value| value.split(',').filter(|part| !part.is_empty()))
+}
+
+#[cfg(feature = "install")]
+fn rustup_additions_installed(root: &std::path::Path, tv: &ToolVersion) -> bool {
+    missing_rustup_additions(root, tv, "components").is_empty()
+        && missing_rustup_additions(root, tv, "targets").is_empty()
+}
+
+#[cfg(feature = "install")]
+fn missing_rustup_additions<'a>(
+    root: &std::path::Path,
+    tv: &'a ToolVersion,
+    key: &str,
+) -> Vec<&'a str> {
+    #[derive(serde::Deserialize)]
+    struct Component {
+        pkg: String,
+        target: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Installed {
+        components: Vec<Component>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        renames: BTreeMap<String, Rename>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Rename {
+        to: String,
+    }
+
+    // rustup records installed packages (including target-specific rust-std)
+    // here. Reading its local inventory also works when downloads are disabled.
+    let rustlib = root.join("lib/rustlib");
+    let Some(installed) = std::fs::read_to_string(rustlib.join("multirust-config.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Installed>(&text).ok())
+    else {
+        return rustup_additions(tv, key).collect();
+    };
+    let installed = installed.components;
+    let contains_package = |name: &str| installed.iter().any(|part| part.pkg == name);
+    if key == "targets" {
+        return rustup_additions(tv, key)
+            .filter(|target| {
+                !installed
+                    .iter()
+                    .any(|part| part.pkg == "rust-std" && part.target.as_deref() == Some(*target))
+            })
+            .collect();
+    }
+    // The public name (e.g. rustfmt) may differ from the package rustup records
+    // (rustfmt-preview). Read the renames from this toolchain's own manifest.
+    let renames = std::fs::read_to_string(rustlib.join("multirust-channel-manifest.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Manifest>(&text).ok())
+        .map(|manifest| manifest.renames)
+        .unwrap_or_default();
+    rustup_additions(tv, key)
+        .filter(|name| {
+            !contains_package(name)
+                && !renames
+                    .get(*name)
+                    .is_some_and(|rename| contains_package(&rename.to))
+        })
+        .collect()
 }
 
 const RUSTUP_PROXIES: &[&str] = &[
@@ -558,43 +771,12 @@ pub(crate) fn is_rustup_proxy(bin: &std::path::Path, name: &str) -> bool {
 }
 
 impl RustBackend {
-    /// The rustup toolchain directory for a version/channel. rustup expands a
-    /// bare channel like `stable` into `stable-<host-triple>`.
     pub(crate) fn toolchain_dir(ctx: &Ctx, version: &str) -> PathBuf {
-        Self::toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, version)
+        Self::exact_toolchain_dir_for_dirs(&ctx.dirs, ctx.platform, version)
+            .unwrap_or_else(|| ctx.dirs.rustup_home().join("toolchains").join(version))
     }
 
-    pub(crate) fn toolchain_dir_for_dirs(
-        dirs: &crate::dirs::Dirs,
-        platform: crate::platform::Platform,
-        version: &str,
-    ) -> PathBuf {
-        let toolchains = dirs.rustup_home().join("toolchains");
-        let exact = toolchains.join(version);
-        if exact.exists() {
-            return exact;
-        }
-        // Try `<channel>-<host-triple>`.
-        let triple = platform.llvm_triple();
-        let with_triple = toolchains.join(format!("{version}-{triple}"));
-        if with_triple.exists() {
-            return with_triple;
-        }
-        // Best-effort: find a toolchain dir that starts with the channel name.
-        if let Ok(rd) = std::fs::read_dir(&toolchains) {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(version) {
-                    return entry.path();
-                }
-            }
-        }
-        exact
-    }
-
-    /// Resolve an installed toolchain without fuzzy prefix matching. Native
-    /// package installs bind compiler bytes into their durable identity, so an
-    /// ambiguous prefix must never select an arbitrary toolchain tree.
+    /// Resolve the directory rustup would use, including abbreviated targets.
     pub(crate) fn exact_toolchain_dir_for_dirs(
         dirs: &crate::dirs::Dirs,
         platform: crate::platform::Platform,
@@ -605,20 +787,44 @@ impl RustBackend {
         if exact.is_dir() {
             return Some(exact);
         }
-        let triple = platform.llvm_triple();
-        let with_triple = toolchains.join(format!("{version}-{triple}"));
-        if with_triple.is_dir() {
-            return Some(with_triple);
+        if matches!(version, "stable" | "beta" | "nightly")
+            || crate::version::is_rust_release_version(version)
+        {
+            let host = Self::rustup_host(dirs, platform);
+            let directory = toolchains.join(format!("{version}-{host}"));
+            if directory.is_dir() {
+                return Some(directory);
+            }
         }
-        let prefix = format!("{version}-");
-        let mut matches = std::fs::read_dir(toolchains)
-            .ok()?
-            .flatten()
-            .filter(|entry| entry.path().is_dir())
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-            .map(|entry| entry.path());
-        let selected = matches.next()?;
-        matches.next().is_none().then_some(selected)
+        // Rustup owns partial target syntax and older two-part release spellings.
+        // The lookup can only report an existing compiler.
+        if !version.contains('-') && version.split('.').count() != 2 {
+            return None;
+        }
+        let output = process::output(
+            &Self::rustup_bin(dirs, platform).display().to_string(),
+            &["which", "--toolchain", version, "rustc"],
+            &BTreeMap::from([
+                (
+                    "RUSTUP_HOME".to_owned(),
+                    dirs.rustup_home().display().to_string(),
+                ),
+                (
+                    "CARGO_HOME".to_owned(),
+                    dirs.cargo_home().display().to_string(),
+                ),
+                ("RUSTUP_TOOLCHAIN".to_owned(), version.to_owned()),
+                ("RUSTUP_AUTO_INSTALL".to_owned(), "0".to_owned()),
+            ]),
+            None,
+        )
+        .ok()?;
+        let executable = std::path::Path::new(std::str::from_utf8(&output.stdout).ok()?.trim());
+        executable
+            .parent()?
+            .parent()
+            .filter(|_| executable.is_file())
+            .map(std::path::Path::to_path_buf)
     }
 }
 

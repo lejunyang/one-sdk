@@ -17,9 +17,17 @@ osdk install rust@nightly -o profile=minimal \
 | `components` | 逗号分隔的 rustup component | 空 |
 | `targets` | 逗号分隔的 rustup target | 空 |
 
-`latest`、`lts` 和 `system` 都映射为 `stable`；`stable`、`beta`、`nightly` 与精确
-工具链基本原样交给隔离 rustup。rustup bootstrap 自身固定使用 `minimal` 且不装默认
-toolchain。运行时导出 `RUSTUP_HOME=<data>/rustup` 和 `CARGO_HOME=<data>/cargo`。
+安装时，`latest`、`lts` 和 `system` 都映射为 `stable`；`stable`、`beta`、`nightly`
+与精确工具链基本原样交给隔离 rustup。rustup bootstrap 自身固定使用 `minimal` 且不装默认
+toolchain。选中 Rust 工具链时，osdk 导出 `RUSTUP_HOME=<data>/rustup`、
+`CARGO_HOME=<data>/cargo`，并把所选名称写入 `RUSTUP_TOOLCHAIN`。
+项目里的 `rust = "stable"` 选择隔离 rustup 的 stable 渠道。可以先运行
+`osdk install rust@stable`；已链接的本地工具链需要用各自的登记名选择。
+rustup 支持省略目标平台的一部分，例如 GNU Linux 上的 `stable-gnu`。
+安装和运行都会用隔离 rustup 解析这类短名。工具链已存在时，`osdk install`
+会补齐显式请求的 `components` 和 `targets`。离线安装要求这些组件和目标已经齐全。
+通过 rustup 移除过实际工具链时，
+重新运行相应的 `osdk install` 即可恢复，例如 `osdk install rust@1.98.0`。
 Lock 也会原样保存这些浮动 channel，因此以后重装 `stable`、`beta` 或 `nightly` 可能
 得到更新 toolchain；需要不可变结果时请写明确版本或带日期的 toolchain。
 
@@ -32,8 +40,7 @@ component 或 target。所有会下载的 rustup 操作都会按排序逐个运�
 安装和 `osdk reshim` 时，osdk 会为活动工具链 `bin` 与隔离 `CARGO_HOME/bin` 里的**全部**
 可执行文件生成 shim，而不只是 `rustc`、`cargo`、`rustup`、`rustfmt`、`clippy-driver`
 五个核心命令：`rustdoc`、`rust-analyzer`、`cargo-miri` 等 rustup 代理，以及之后用受管
-`cargo` 安装的 CLI 都会被暴露。这些 shim 运行时同样注入隔离的 `RUSTUP_HOME`、`CARGO_HOME`，
-不会误连到系统 rustup。
+`cargo` 安装的 CLI 都会被暴露。Rust 工具链的 shim 使用隔离的 rustup 目录和当前目录选中的工具链。
 
 用受管 `cargo install` 安装的第三方工具进入 `<data>/cargo/bin`（而不是系统 `~/.cargo`），
 装完执行一次 `osdk reshim` 即可让新命令在 shell 中直接可用；`cargo <子命令>` 形式
@@ -92,5 +99,19 @@ osdk rust toolchain link NAME PATH
 - `toolchain link` 要求 `PATH` 可规范化且包含 `bin/`；`NAME` 不能有空白、斜杠，
   也不能是 `.` 或 `..`。
 
-linked toolchain 可被 shim 和 shell 使用，但它是本机路径，`osdk lock` 会拒绝把它
-写成可复现 artifact。
+链接后，在项目的 `osdk.toml` 中填写工具链的完整登记名。
+
+```toml
+[tools]
+rust = "local-dev"
+```
+
+`osdk where rust@local-dev` 可检查这个登记项是否存在。只有 `dev` 时，查询会报告
+`local-dev` 未安装。
+
+可运行 `osdk exec -- cargo build` 或在激活的 shell 中使用。链接后运行 `osdk reshim`
+可以刷新 shim 入口。链接工具链缺少 Cargo 时，rustup 会从隔离目录里已安装的发布渠道
+借用 Cargo，依次尝试 nightly、beta、stable。编译仍由链接工具链的 `rustc` 完成。
+见 [rustup 自定义工具链指南](https://rust-lang.github.io/rustup/concepts/toolchains.html#custom-toolchains)。
+
+链接工具链是本机路径，因此 `osdk lock` 会拒绝记录该工具链。

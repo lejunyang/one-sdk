@@ -312,25 +312,9 @@ fn expose_hint(config: &osdk_core::config::Config, tool: &str, example: &str) ->
 }
 
 pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()> {
-    let explicit_spec = requested_spec_literal(&tool).is_some();
-    if !explicit_spec && !global && osdk_core::execution::enabled(&app.ctx) {
-        let backend = app.registry.get(&tool)?;
-        if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
-            osdk_core::execution::resolve(&app.ctx, backend.as_ref(), &std::env::current_dir()?)?
-                .target
-        {
-            println!(
-                "{}",
-                if bins {
-                    target.bin_dir()
-                } else {
-                    &target.executable
-                }
-                .display()
-            );
-            return Ok(());
-        }
-    }
+    let operand = osdk_core::tool::ToolSpecParts::parse(&tool)?;
+    let literal = operand.selector.filter(|selector| !selector.is_empty());
+    let explicit_spec = literal.is_some();
     let req = if global {
         resolve_explicit_request(
             app,
@@ -349,6 +333,23 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
     let backend = app.registry.get(&req.backend)?;
     if global && !req.backend.starts_with("npm:") {
         anyhow::bail!("--global is only supported for npm:<package> where requests");
+    }
+    if !explicit_spec && !global && osdk_core::execution::enabled(&app.ctx) {
+        if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
+            osdk_core::execution::resolve(&app.ctx, backend.as_ref(), &std::env::current_dir()?)?
+                .target
+        {
+            println!(
+                "{}",
+                if bins {
+                    target.bin_dir()
+                } else {
+                    &target.executable
+                }
+                .display()
+            );
+            return Ok(());
+        }
     }
     let npm_backend = osdk_core::backend::npm_package::NpmPackageBackend::from_id(backend.id());
     let mut selected_npm = None;
@@ -373,74 +374,74 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
             selected_npm = Some(selected);
             version
         }
-    } else if explicit_spec && !matches!(req.spec, VersionSpec::Latest | VersionSpec::System) {
-        // An explicit `tool@<selector>` asks about that selector among the
-        // installed versions; it must never silently answer with the active
-        // project/global version (previously `where java@21.0.12.1+1` printed
-        // the path of the globally configured java@26).
-        let installed = backend.list_installed(&app.ctx)?;
-        let literal =
-            requested_spec_literal(&tool).expect("explicit_spec is derived from the same operand");
-        let selected = if backend.id() == "python" {
-            osdk_core::backend::python::select_installed(&literal, &installed)
-        } else if backend.id() == "java" {
-            // `java@zulu-21`: within that distribution's installs.
-            osdk_core::version::installed_match(
-                &app.ctx,
-                "java",
-                &req.spec.to_string(),
-                false,
-                &installed,
-            )
-        } else {
-            let infos: Vec<_> = installed
-                .iter()
-                .map(osdk_core::version::VersionInfo::stable)
-                .collect();
-            osdk_core::version::select_version(&req.spec, &infos).map(|info| info.version.clone())
-        };
-        selected.ok_or_else(|| anyhow!("{}@{} is not installed", req.backend, literal))?
     } else {
-        let cwd = std::env::current_dir()?;
         let installed = backend.list_installed(&app.ctx)?;
-        let dynamic_request = osdk_core::shim::dynamic_request_from_config(&app.ctx, backend.id());
-        let resolved = osdk_core::version::resolver::resolve_active_config(
-            backend.id(),
-            &cwd,
-            &app.ctx.config,
-            backend.idiomatic_files(),
-        )?
-        .map(|active| {
-            let matches = |spec: &str| {
-                osdk_core::version::installed_match(
-                    &app.ctx,
-                    backend.id(),
-                    spec,
-                    active.is_range,
-                    &installed,
-                )
-            };
-            (
-                active.choose_installed(|spec| matches(spec).is_some()),
-                active.is_range,
-            )
-        })
-        .or_else(|| dynamic_request.map(|request| (request.spec.to_string(), false)));
-        match resolved {
-            // A configured `java = "temurin-21"` names its install `21.x`; the
-            // shared matcher strips the distribution, as the shim does.
-            Some((spec, is_range)) => osdk_core::version::installed_match(
+        let registered = match (backend.id(), literal.as_deref()) {
+            ("rust", Some(name)) => {
+                osdk_core::version::installed_registration_name(name, &installed)
+            }
+            _ => None,
+        };
+        if let Some(literal) = literal.filter(|literal| {
+            registered.is_some()
+                || !matches!(req.spec, VersionSpec::Latest | VersionSpec::System)
+                || (backend.id() == "rust" && literal.trim().eq_ignore_ascii_case("stable"))
+        }) {
+            // An explicit `tool@<selector>` asks about that selector among the
+            // installed versions; it must never silently answer with the active
+            // project/global version (previously `where java@21.0.12.1+1` printed
+            // the path of the globally configured java@26).
+            let pin = registered.map(|name| VersionSpec::Pinned(name.to_owned()).to_string());
+            let selector = pin.as_deref().unwrap_or(&literal);
+            let selected = osdk_core::version::installed_match(
                 &app.ctx,
                 backend.id(),
-                &spec,
-                is_range,
+                selector,
+                false,
                 &installed,
-            )
-            .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
-            None => installed
-                .into_iter()
-                .last()
+            );
+            selected.ok_or_else(|| anyhow!("{}@{} is not installed", req.backend, literal))?
+        } else {
+            let cwd = std::env::current_dir()?;
+            let dynamic_request =
+                osdk_core::shim::dynamic_request_from_config(&app.ctx, backend.id());
+            let active = osdk_core::version::resolver::resolve_active_config(
+                backend.id(),
+                &cwd,
+                &app.ctx.config,
+                backend.idiomatic_files(),
+            )?;
+            let resolved = if let Some(active) = active {
+                let expand = |spec: &str| active.expand_alias(&app.ctx.config, spec);
+                let spec = active.choose_installed(|candidate| {
+                    let candidate = expand(candidate).unwrap_or_else(|_| candidate.to_string());
+                    osdk_core::version::installed_match(
+                        &app.ctx,
+                        backend.id(),
+                        &candidate,
+                        active.is_range,
+                        &installed,
+                    )
+                    .is_some()
+                });
+                Some((expand(&spec)?, active.is_range))
+            } else {
+                dynamic_request.map(|request| (request.spec.to_string(), false))
+            };
+            match resolved {
+                Some((spec, is_range)) => osdk_core::version::installed_match(
+                    &app.ctx,
+                    backend.id(),
+                    &spec,
+                    is_range,
+                    &installed,
+                )
                 .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
+                None => installed
+                    .into_iter()
+                    .last()
+                    .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
+            }
         }
     };
     let dir = if let Some(npm) = npm_backend {

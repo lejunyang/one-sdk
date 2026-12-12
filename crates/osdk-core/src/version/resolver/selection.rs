@@ -121,6 +121,7 @@ fn collect(
                             spec: String::new(),
                             source: VersionOrigin::ProjectConfig(path.clone()),
                             is_range: false,
+                            has_exact_lock_identity: false,
                             fallbacks: Vec::new(),
                         },
                         kind: Osdk,
@@ -484,6 +485,7 @@ fn shadowed(
             spec: String::new(),
             source: VersionOrigin::IdiomaticFile(path.into()),
             is_range: false,
+            has_exact_lock_identity: false,
             fallbacks: Vec::new(),
         },
         kind,
@@ -502,6 +504,7 @@ fn ignored(out: &mut Vec<Candidate>, tool: &str, kind: ToolSource, path: &Path, 
             spec: String::new(),
             source: VersionOrigin::ProjectMetadata(path.into()),
             is_range: false,
+            has_exact_lock_identity: false,
             fallbacks: Vec::new(),
         },
         kind,
@@ -610,6 +613,7 @@ fn push(
             spec: spec.trim().into(),
             source,
             is_range,
+            has_exact_lock_identity: false,
             fallbacks: Vec::new(),
         },
         kind,
@@ -761,6 +765,7 @@ system
             spec: "20.11.1".into(),
             source: VersionOrigin::GlobalConfig,
             is_range: false,
+            has_exact_lock_identity: false,
             fallbacks: fallbacks.iter().map(|s| s.to_string()).collect(),
         };
         let installed = ["18.19.0", "16.20.2"];
@@ -1044,6 +1049,7 @@ system
             spec: s.into(),
             source: VersionOrigin::GlobalConfig,
             is_range,
+            has_exact_lock_identity: false,
             fallbacks: Vec::new(),
         };
         assert_eq!(

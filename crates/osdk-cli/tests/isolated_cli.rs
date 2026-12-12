@@ -1454,6 +1454,92 @@ fn where_runs_the_locked_version_of_a_project_declaration() {
     );
 }
 
+#[test]
+fn where_and_activation_require_the_exact_locked_android_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let installs = root.join("installs/android-platforms");
+    for version in ["android-36", "android-36.1"] {
+        let install = installs.join(version);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    }
+    let config = project.join("osdk.toml");
+    std::fs::write(&config, "[tools]\nandroid-platforms = '=android-36'\n").unwrap();
+    let key = platform_key();
+    std::fs::write(
+        project.join("osdk.lock"),
+        format!(
+            "schema = 4\n[platforms.{key}.tools.android-platforms]\nrequest = '=android-36'\nversion = 'android-36'\n"
+        ),
+    )
+    .unwrap();
+    let query = || run_isolated_in(root, &project, &["where", "android-platforms"]);
+    let alias = run_isolated_in(
+        root,
+        &project,
+        &[
+            "alias",
+            "set",
+            "android-platforms",
+            "=android-36",
+            "=android-36.1",
+        ],
+    );
+    assert!(alias.status.success(), "{alias:?}");
+    let installed = query();
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(installed.stdout).unwrap().trim_end()),
+        installs.join("android-36")
+    );
+    let active = run_isolated_in(root, &project, &["hook-env", "--shell", "bash"]);
+    assert!(active.status.success(), "{active:?}");
+    let script = String::from_utf8_lossy(&active.stdout);
+    assert!(script.contains("android-36"), "{script}");
+    assert!(!script.contains("android-36.1"), "{script}");
+
+    let removed = run_isolated_in(
+        root,
+        &project,
+        &["--yes", "uninstall", "android-platforms@android-36"],
+    );
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!installs.join("android-36").exists());
+    assert!(installs.join("android-36.1/.osdk-complete").is_file());
+    let missing = query();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("android-platforms is not installed"),
+        "{missing:?}"
+    );
+    let hook = run_isolated_in(root, &project, &["hook-env", "--shell", "bash"]);
+    assert!(hook.status.success(), "{hook:?}");
+    assert!(
+        String::from_utf8_lossy(&hook.stderr).contains("android-platforms@=android-36"),
+        "{hook:?}"
+    );
+
+    std::fs::remove_file(project.join("osdk.lock")).unwrap();
+    let alias_without_lock = query();
+    assert!(
+        alias_without_lock.status.success(),
+        "{alias_without_lock:?}"
+    );
+    assert!(String::from_utf8_lossy(&alias_without_lock.stdout)
+        .trim_end()
+        .ends_with("android-36.1"));
+    std::fs::write(&config, "[tools]\nandroid-platforms = 'android-36'\n").unwrap();
+    let unpinned = query();
+    assert!(unpinned.status.success(), "{unpinned:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(unpinned.stdout).unwrap().trim_end()),
+        installs.join("android-36.1")
+    );
+}
+
 /// `java = "temurin-21"` must run a Temurin JDK even when a Zulu one with a
 /// higher number is installed, and `zulu-21` the Zulu one.
 #[test]
@@ -1514,6 +1600,49 @@ java = \"temurin-21\"
         assert!(String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .ends_with("21.0.5+11"));
+    }
+}
+
+#[test]
+fn where_reads_the_selector_after_an_inline_option_containing_at() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_isolated(
+        temp.path(),
+        &["where", "github:acme/tool[asset-regex='asset@linux']@1.2.3"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("github:acme/tool@1.2.3 is not installed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hook_and_where_select_the_requested_python_implementation() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("osdk.toml"), "[tools]\npython = 'pypy-3.11'\n").unwrap();
+    for version in ["3.11.15", "pypy-3.11.15"] {
+        let install = temp.path().join("installs/python").join(version);
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    }
+
+    for args in [
+        &["hook-env", "--shell", "bash"][..],
+        &["where", "python"],
+        &["where", "python@pypy-3.11"],
+    ] {
+        let output = run_isolated_in(temp.path(), &project, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("pypy-3.11.15"), "{args:?}: {stdout}");
     }
 }
 
@@ -7713,6 +7842,721 @@ fn rust_override_import_writes_the_external_project_bundle() {
             .ends_with(&*binding.config_path.to_string_lossy()),
         "{stdout}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_passes_the_registered_rust_toolchain_to_the_cargo_proxy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let linked = root.join("local-sysroot");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(linked.join("bin")).unwrap();
+    write_fake_rustup(root, &project).expect("the unix fixture is always available");
+    let link = run_isolated(
+        root,
+        &[
+            "rust",
+            "toolchain",
+            "link",
+            "local-dev",
+            linked.to_str().unwrap(),
+        ],
+    );
+    assert!(link.status.success(), "{:?}", link);
+    std::fs::write(project.join("osdk.toml"), "[tools]\nrust = 'local-dev'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\"\n",
+    );
+
+    let output = run_isolated_in_with_env(
+        root,
+        &project,
+        &["exec", "--", "cargo", "build", "--offline"],
+        &[("RUSTUP_TOOLCHAIN", "stable")],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "local-dev|build --offline\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rust_repairs_a_completion_marker_without_a_toolchain() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let marker = root.join("installs/rust/1.98.0");
+    let cargo_home = root.join("data/cargo");
+    let toolchains = root.join("data/rustup/toolchains");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::create_dir_all(toolchains.join("1.98.0-decoy")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = '1.98.0'\n").unwrap();
+    write_executable(
+        &cargo_home.join("bin/rustup"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$*" = 'toolchain install 1.98.0 --profile minimal' ]
+bin="$RUSTUP_HOME/toolchains/1.98.0-{host}/bin"
+/bin/mkdir -p "$bin"
+printf '#!/bin/sh\nexit 0\n' > "$bin/rustc"
+printf '#!/bin/sh\nprintf "cargo 1.98.0\\n"\n' > "$bin/cargo"
+/bin/chmod +x "$bin/rustc" "$bin/cargo"
+printf '%s\n' "$*" > "$RUSTUP_HOME/install-called"
+"#
+        ),
+    );
+    write_executable(
+        &cargo_home.join("bin/cargo"),
+        &format!(
+            "#!/bin/sh\n[ \"$RUSTUP_TOOLCHAIN\" = '1.98.0' ] || exit 99\nexec \"$RUSTUP_HOME/toolchains/1.98.0-{host}/bin/cargo\" \"$@\"\n"
+        ),
+    );
+    let reshim = run_isolated(root, &["reshim"]);
+    assert!(reshim.status.success(), "{reshim:?}");
+    let shim = root.join("data/shims/cargo");
+    let run_shim = || {
+        let mut command = isolated_command(root, root, &shim);
+        command
+            .arg("--version")
+            .env("OSDK_OFFLINE", "true")
+            .env("RUSTUP_AUTO_INSTALL", "1");
+        run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT)
+    };
+    let absent = run_shim();
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("rust@1.98.0` is not installed"));
+    assert!(!root.join("data/rustup/install-called").exists());
+
+    let installed = run_isolated(
+        root,
+        &[
+            "--source",
+            "official",
+            "install",
+            "rust@1.98.0",
+            "-o",
+            "profile=minimal",
+        ],
+    );
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("data/rustup/install-called")).unwrap(),
+        "toolchain install 1.98.0 --profile minimal\n"
+    );
+    assert!(marker.join(".osdk-complete").is_file());
+    let recovered = run_shim();
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(recovered.stdout, b"cargo 1.98.0\n");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn install_rust_short_name_materializes_requested_components_and_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+    let marker = root.join("installs/rust/stable-gnu/.osdk-complete");
+    let rustfmt = toolchain.join("bin/rustfmt");
+    let target_std = toolchain.join("lib/rustlib/wasm32-unknown-unknown/lib/libstd.rlib");
+    write_executable(
+        &root.join("data/cargo/bin/rustup"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+root="$RUSTUP_HOME/toolchains/stable-{host}"
+rustlib="$root/lib/rustlib"
+/bin/mkdir -p "$RUSTUP_HOME"
+printf '%s\n' "$*" >> "$RUSTUP_HOME/install-calls"
+case "$*" in
+  'toolchain install stable --profile minimal')
+    /bin/mkdir -p "$root/bin" "$rustlib"
+    /bin/touch "$root/bin/rustc"
+    printf '[[components]]\npkg = "rustc"\ntarget = "{host}"\n' > "$rustlib/multirust-config.toml"
+    ;;
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$root/bin/rustc"
+    ;;
+  'toolchain install stable-gnu --profile minimal --component rustfmt --target wasm32-unknown-unknown')
+    /bin/sed -i 's/old-stable-commit/new-stable-commit/' "$root/bin/rustc"
+    /bin/touch "$RUSTUP_HOME/updated-compiler"
+    /bin/touch "$root/bin/rustfmt"
+    /bin/mkdir -p "$rustlib/wasm32-unknown-unknown/lib"
+    /bin/touch "$rustlib/wasm32-unknown-unknown/lib/libstd.rlib"
+    ;;
+  'component add rustfmt --toolchain stable-gnu')
+    if [ "${{INCOMPLETE_INSTALL:-}}" = 1 ]; then
+      exit 0
+    fi
+    /bin/touch "$root/bin/rustfmt"
+    printf '[[components]]\npkg = "rustfmt-preview"\ntarget = "{host}"\n' >> "$rustlib/multirust-config.toml"
+    printf '[renames.rustfmt]\nto = "rustfmt-preview"\n' > "$rustlib/multirust-channel-manifest.toml"
+    ;;
+  'target add wasm32-unknown-unknown --toolchain stable-gnu')
+    /bin/mkdir -p "$rustlib/wasm32-unknown-unknown/lib"
+    /bin/touch "$rustlib/wasm32-unknown-unknown/lib/libstd.rlib"
+    printf '[[components]]\npkg = "rust-std"\ntarget = "wasm32-unknown-unknown"\n' >> "$rustlib/multirust-config.toml"
+    ;;
+  *) exit 99 ;;
+esac
+"#
+        ),
+    );
+    let minimal = run_isolated(
+        root,
+        &[
+            "--source",
+            "official",
+            "install",
+            "rust@stable",
+            "-o",
+            "profile=minimal",
+        ],
+    );
+    assert!(minimal.status.success(), "{minimal:?}");
+    assert!(toolchain.join("bin/rustc").is_file());
+    assert!(!marker.exists());
+    assert!(!rustfmt.exists());
+    assert!(!target_std.exists());
+    write_executable(
+        &toolchain.join("bin/rustc"),
+        "#!/bin/sh\nprintf 'rustc 1.97.1 (old-stable-commit 2026-01-01)\\nbinary: rustc\\ncommit-hash: old-stable-commit\\n'\n",
+    );
+    let compiler_before = Command::new(toolchain.join("bin/rustc"))
+        .arg("-vV")
+        .output()
+        .unwrap();
+
+    let args = [
+        "--source",
+        "official",
+        "install",
+        "rust@stable-gnu",
+        "-o",
+        "profile=minimal",
+        "-o",
+        "components=rustfmt",
+        "-o",
+        "targets=wasm32-unknown-unknown",
+    ];
+    let incomplete = run_isolated_in_with_env(root, root, &args, &[("INCOMPLETE_INSTALL", "1")]);
+    assert!(!incomplete.status.success(), "{incomplete:?}");
+    assert!(!marker.exists());
+
+    let installed = run_isolated(root, &args);
+    assert!(installed.status.success(), "{installed:?}");
+    assert!(marker.is_file());
+    assert!(rustfmt.is_file());
+    assert!(target_std.is_file());
+    let compiler_after = Command::new(toolchain.join("bin/rustc"))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert_eq!(compiler_after.stdout, compiler_before.stdout);
+    assert!(!root.join("data/rustup/updated-compiler").exists());
+    let calls = std::fs::read_to_string(root.join("data/rustup/install-calls")).unwrap();
+    assert!(
+        calls.contains("component add rustfmt --toolchain stable-gnu\n"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("target add wasm32-unknown-unknown --toolchain stable-gnu\n"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("toolchain install stable-gnu --profile minimal"),
+        "{calls}"
+    );
+
+    std::fs::remove_dir_all(root.join("installs/rust/stable")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let query = run_isolated(root, &["where", "rust"]);
+    assert!(query.status.success(), "{query:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+        root.join("installs/rust/stable-gnu")
+    );
+
+    let offline = run_isolated_in_with_env(root, root, &args, &[("OSDK_OFFLINE", "true")]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(
+        String::from_utf8_lossy(&offline.stdout).contains("already installed"),
+        "{offline:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn where_rust_resolves_project_aliases_like_exec() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    write_fake_rustup(root, &project).expect("the unix fixture is always available");
+    for name in ["local-dev", "dev"] {
+        let sysroot = root.join("sysroots").join(name);
+        write_executable(
+            &sysroot.join("bin/rustc"),
+            &format!("#!/bin/sh\nprintf '%s\\n' '{name}'\n"),
+        );
+        let output = run_isolated(
+            root,
+            &["rust", "toolchain", "link", name, sysroot.to_str().unwrap()],
+        );
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let aliases = "[alias.tools.rust]\nlocal-dev = 'dev'\nwork = 'dev'\n";
+    for selector in ["local-dev", "work", "asdf-fallback"] {
+        let config = if selector == "asdf-fallback" {
+            std::fs::write(
+                project.join(".tool-versions"),
+                "rust missing work local-dev\n",
+            )
+            .unwrap();
+            aliases.to_owned()
+        } else {
+            format!("[tools]\nrust = '{selector}'\n{aliases}")
+        };
+        std::fs::write(project.join("osdk.toml"), config).unwrap();
+
+        let query = run_isolated_in(root, &project, &["where", "rust"]);
+        assert!(query.status.success(), "{selector}: {query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            root.join("installs/rust/dev"),
+            "{selector}"
+        );
+        let run = run_isolated_in(root, &project, &["exec", "--", "rustc", "--version"]);
+        assert!(run.status.success(), "{selector}: {run:?}");
+        assert_eq!(run.stdout, b"dev\n", "{selector}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_rust_prefers_the_same_registered_name_as_where() {
+    for (ordinary_name, linked_name) in [("1.98.0", "v1.98.0"), ("stable", "latest")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fake_rustup(root, root).expect("the unix fixture is always available");
+
+        let ordinary = root.join("installs/rust").join(ordinary_name);
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::write(ordinary.join(".osdk-complete"), "").unwrap();
+        let toolchains = root.join("data/rustup/toolchains");
+        std::fs::create_dir_all(toolchains.join(ordinary_name).join("bin")).unwrap();
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{ordinary_name}'\n"),
+        )
+        .unwrap();
+        let linked = root.join("linked-sysroot");
+        std::fs::create_dir_all(linked.join("bin")).unwrap();
+        let registered = run_isolated(
+            root,
+            &[
+                "rust",
+                "toolchain",
+                "link",
+                linked_name,
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert!(registered.status.success(), "{registered:?}");
+        std::os::unix::fs::symlink(&linked, toolchains.join(linked_name)).unwrap();
+
+        let selector = format!("rust@{linked_name}");
+        let registration = root.join("installs/rust").join(linked_name);
+        let query = run_isolated(root, &["where", &selector]);
+        assert!(query.status.success(), "{query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            registration
+        );
+        let removal = run_isolated(root, &["--yes", "uninstall", &selector]);
+        assert!(removal.status.success(), "{removal:?}");
+        assert!(!registration.exists());
+        assert!(ordinary.join(".osdk-complete").is_file());
+        assert!(linked.join("bin").is_dir());
+        let calls = std::fs::read_to_string(root.join("rustup-calls.log")).unwrap();
+        assert!(
+            calls.contains(&format!("|toolchain uninstall {linked_name}\n")),
+            "{calls}"
+        );
+        assert!(
+            !calls.contains(&format!("|toolchain uninstall {ordinary_name}\n")),
+            "{calls}"
+        );
+
+        let fallback = run_isolated(root, &["where", &selector]);
+        assert!(fallback.status.success(), "{fallback:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(fallback.stdout).unwrap().trim_end()),
+            ordinary
+        );
+    }
+}
+
+#[test]
+fn uninstall_rust_latest_without_an_install_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // No toolchain, no marker: the Latest branch must not print a success for a
+    // `stable` registration that does not exist.
+    for request in [
+        ["--yes", "uninstall", "rust@stable"],
+        ["--yes", "uninstall", "rust"],
+    ] {
+        let output = run_isolated(root, &request);
+        assert!(!output.status.success(), "{request:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("no installed rust version matches `stable`"),
+            "{request:?}: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("uninstalled"),
+            "{request:?}: {output:?}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn uninstall_rust_latest_removes_the_registered_stable_toolchain() {
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    for request in [
+        vec!["--yes", "uninstall", "rust@stable"],
+        vec!["--yes", "uninstall", "rust"],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        // `toolchain_root_exists` only accepts a root whose rustc is a real file.
+        std::fs::write(toolchain.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+        let marker = root.join("installs/rust/stable-gnu");
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        write_executable(
+            &root.join("data/cargo/bin/rustup"),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RUSTUP_HOME/rustup-calls.log"
+case "$*" in
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$RUSTUP_HOME/toolchains/stable-{host}/bin/rustc"
+    ;;
+  'toolchain uninstall stable-gnu')
+    /bin/rm -rf "$RUSTUP_HOME/toolchains/stable-{host}"
+    ;;
+  *) exit 99 ;;
+esac
+"#
+            ),
+        );
+
+        // `where` and `uninstall` must resolve the same registration.
+        let query = run_isolated(root, &["where", "rust@stable"]);
+        assert!(query.status.success(), "{request:?}: {query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            marker,
+            "{request:?}"
+        );
+
+        let removal = run_isolated(root, &request);
+        assert!(removal.status.success(), "{request:?}: {removal:?}");
+        assert!(!marker.exists(), "{request:?}");
+        assert!(!toolchain.exists(), "{request:?}");
+        let calls = std::fs::read_to_string(root.join("data/rustup/rustup-calls.log")).unwrap();
+        assert!(
+            calls.contains("toolchain uninstall stable-gnu\n"),
+            "{request:?}: {calls}"
+        );
+        assert!(
+            !calls.contains("toolchain uninstall stable\n"),
+            "{request:?}: {calls}"
+        );
+        let listed = run_isolated(root, &["list", "rust"]);
+        assert!(listed.status.success(), "{request:?}: {listed:?}");
+        assert!(
+            !String::from_utf8_lossy(&listed.stdout).contains("stable-gnu"),
+            "{request:?}: {listed:?}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn uninstall_rust_shared_root_cleanup_follows_the_rustup_result() {
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let shared_names = [
+        "stable".to_string(),
+        "stable-gnu".to_string(),
+        format!("stable-{host}"),
+    ];
+    // Remove registrations only after rustup has removed the physical root.
+    for fail_uninstall in [false, true] {
+        for request in [
+            vec!["--yes", "uninstall", "rust@stable"],
+            vec!["--yes", "uninstall", "rust@stable-gnu"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+            std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+            std::fs::write(toolchain.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+            // Three ordinary registrations for the same physical root, the shape
+            // left by installing `stable` and then adding targets as `stable-gnu`.
+            for name in &shared_names {
+                let marker = root.join("installs/rust").join(name);
+                std::fs::create_dir_all(&marker).unwrap();
+                std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+            }
+            // An ordinary registration on a different root must survive.
+            let other_root = root.join(format!("data/rustup/toolchains/1.98.0-{host}"));
+            std::fs::create_dir_all(other_root.join("bin")).unwrap();
+            std::fs::write(other_root.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+            let other_marker = root.join("installs/rust/1.98.0");
+            std::fs::create_dir_all(&other_marker).unwrap();
+            std::fs::write(other_marker.join(".osdk-complete"), "").unwrap();
+            // Linked registrations keep their literal identity, including when the
+            // linked directory has already vanished.
+            let linked_sysroot = root.join("sysroots/local-dev");
+            std::fs::create_dir_all(linked_sysroot.join("bin")).unwrap();
+            for (name, target) in [
+                ("local-dev", linked_sysroot.as_path()),
+                ("dangling", root.join("sysroots/gone").as_path()),
+            ] {
+                let marker = root.join("installs/rust").join(name);
+                std::fs::create_dir_all(&marker).unwrap();
+                std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+                std::fs::write(marker.join(".osdk-linked"), target.display().to_string()).unwrap();
+            }
+            let uninstall_case = if fail_uninstall {
+                "echo 'simulated rustup uninstall failure' >&2; exit 1".to_string()
+            } else {
+                format!("/bin/rm -rf \"$RUSTUP_HOME/toolchains/stable-{host}\"")
+            };
+            write_executable(
+                &root.join("data/cargo/bin/rustup"),
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RUSTUP_HOME/rustup-calls.log"
+case "$*" in
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$RUSTUP_HOME/toolchains/stable-{host}/bin/rustc"
+    ;;
+  'toolchain uninstall stable'|'toolchain uninstall stable-gnu'|'toolchain uninstall stable-{host}')
+    {uninstall_case}
+    ;;
+  *) exit 99 ;;
+esac
+"#
+                ),
+            );
+
+            let removal = run_isolated(root, &request);
+            // The CLI really drove the isolated rustup, not a real one on PATH.
+            let calls = std::fs::read_to_string(root.join("data/rustup/rustup-calls.log")).unwrap();
+            assert!(
+                calls
+                    .lines()
+                    .any(|line| line.starts_with("toolchain uninstall ")),
+                "{request:?} (fail={fail_uninstall}): rustup was never asked to uninstall: {calls}"
+            );
+
+            if fail_uninstall {
+                assert!(!removal.status.success(), "{request:?}: {removal:?}");
+                let stderr = String::from_utf8_lossy(&removal.stderr);
+                assert!(
+                    stderr.contains("simulated rustup uninstall failure"),
+                    "{request:?}: {removal:?}"
+                );
+                assert!(
+                    stderr.contains("toolchain uninstall"),
+                    "{request:?}: {removal:?}"
+                );
+                // The physical root and its compiler stay byte-for-byte intact.
+                assert!(toolchain.exists(), "{request:?}");
+                assert_eq!(
+                    std::fs::read_to_string(toolchain.join("bin/rustc")).unwrap(),
+                    "#!/bin/sh\nexit 0\n",
+                    "{request:?}"
+                );
+                // Every ordinary registration sharing the root is retained.
+                for name in &shared_names {
+                    let marker = root.join("installs/rust").join(name);
+                    assert!(
+                        marker.join(".osdk-complete").is_file(),
+                        "{request:?}: marker {name} was removed despite rustup failing"
+                    );
+                }
+                // The other root and its marker, and both linked identities, stay.
+                assert!(other_root.exists(), "{request:?}");
+                assert!(other_marker.join(".osdk-complete").is_file(), "{request:?}");
+                assert!(
+                    root.join("installs/rust/local-dev/.osdk-linked").is_file(),
+                    "{request:?}"
+                );
+                assert!(linked_sysroot.join("bin").is_dir(), "{request:?}");
+                assert!(
+                    root.join("installs/rust/dangling/.osdk-linked").is_file(),
+                    "{request:?}"
+                );
+
+                let listed = run_isolated(root, &["list", "rust"]);
+                assert!(listed.status.success(), "{request:?}: {listed:?}");
+                let listing = String::from_utf8_lossy(&listed.stdout);
+                for name in &shared_names {
+                    assert!(listing.contains(name), "{request:?}: {listing}");
+                }
+                assert!(listing.contains("1.98.0"), "{request:?}: {listing}");
+                assert!(listing.contains("local-dev"), "{request:?}: {listing}");
+                assert!(listing.contains("dangling"), "{request:?}: {listing}");
+
+                // The retained registrations still resolve to the untouched root.
+                let query = run_isolated(root, &["where", "rust@stable-gnu"]);
+                assert!(query.status.success(), "{request:?}: {query:?}");
+                let surviving = run_isolated(root, &["where", "rust@1.98.0"]);
+                assert!(surviving.status.success(), "{request:?}: {surviving:?}");
+                continue;
+            }
+
+            assert!(removal.status.success(), "{request:?}: {removal:?}");
+            // The physical root and every ordinary marker sharing it disappear.
+            assert!(!toolchain.exists(), "{request:?}");
+            for name in &shared_names {
+                assert!(
+                    !root.join("installs/rust").join(name).exists(),
+                    "{request:?}: marker {name} survived"
+                );
+            }
+            // The other root and its marker, and both linked identities, stay.
+            assert!(other_root.exists(), "{request:?}");
+            assert!(other_marker.join(".osdk-complete").is_file(), "{request:?}");
+            assert!(
+                root.join("installs/rust/local-dev/.osdk-linked").is_file(),
+                "{request:?}"
+            );
+            assert!(linked_sysroot.join("bin").is_dir(), "{request:?}");
+            assert!(
+                root.join("installs/rust/dangling/.osdk-linked").is_file(),
+                "{request:?}"
+            );
+
+            let listed = run_isolated(root, &["list", "rust"]);
+            assert!(listed.status.success(), "{request:?}: {listed:?}");
+            let listing = String::from_utf8_lossy(&listed.stdout);
+            assert!(!listing.contains("stable-gnu"), "{request:?}: {listing}");
+            assert!(
+                !listing.contains(&format!("stable-{host}")),
+                "{request:?}: {listing}"
+            );
+            assert!(listing.contains("1.98.0"), "{request:?}: {listing}");
+            assert!(listing.contains("local-dev"), "{request:?}: {listing}");
+            assert!(listing.contains("dangling"), "{request:?}: {listing}");
+
+            let query = run_isolated(root, &["where", "rust@stable-gnu"]);
+            assert!(!query.status.success(), "{request:?}: {query:?}");
+            let surviving = run_isolated(root, &["where", "rust@1.98.0"]);
+            assert!(surviving.status.success(), "{request:?}: {surviving:?}");
+        }
+    }
+}
+
+#[test]
+fn where_rust_does_not_substitute_another_linked_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (name, missing) in [
+        ("dev", "local-dev"),
+        ("local-dev.1", "local-dev"),
+        ("endor-dev", "vendor-dev"),
+        ("1-dev", "v1-dev"),
+        ("1.98.0-local.1", "1.98.0-local"),
+    ] {
+        let sysroot = root.join("sysroots").join(name);
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        let marker = root.join("installs/rust").join(name);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(marker.join(".osdk-linked"), sysroot.to_str().unwrap()).unwrap();
+
+        let installed = run_isolated(root, &["where", &format!("rust@{name}")]);
+        assert!(installed.status.success(), "{name}: {installed:?}");
+        let selector = format!("rust@{missing}");
+        let output = run_isolated(root, &["where", &selector]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{selector} is not installed")),
+            "{name}: {output:?}"
+        );
+    }
+    for selector in ["v1.98.0-local.1", "v1.98"] {
+        let output = run_isolated(root, &["where", &format!("rust@{selector}")]);
+        assert!(!output.status.success(), "{selector}: {output:?}");
+    }
+    let ordinary = root.join("installs/rust/1.98.0");
+    std::fs::create_dir_all(&ordinary).unwrap();
+    std::fs::write(ordinary.join(".osdk-complete"), "").unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0")).unwrap();
+    for selector in ["v1.98.0", "v1.98"] {
+        let output = run_isolated(root, &["where", &format!("rust@{selector}")]);
+        assert!(output.status.success(), "{selector}: {output:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(output.stdout).unwrap().trim_end()),
+            ordinary,
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_rust_does_not_substitute_another_linked_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registered = "1.98.0-local.1";
+    let sysroot = root.join("sysroots").join(registered);
+    std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+    let marker = root.join("installs/rust").join(registered);
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(marker.join(".osdk-linked"), sysroot.to_str().unwrap()).unwrap();
+
+    let removal = run_isolated(root, &["--yes", "uninstall", "rust@1.98.0-local"]);
+    assert!(!removal.status.success(), "{removal:?}");
+    assert!(
+        String::from_utf8_lossy(&removal.stderr)
+            .contains("no installed rust version matches `1.98.0-local`"),
+        "{removal:?}"
+    );
+    assert!(marker.join(".osdk-complete").is_file());
+    assert!(marker.join(".osdk-linked").is_file());
+
+    let residue = root.join("installs/rust/1.98.0-local");
+    std::fs::create_dir_all(&residue).unwrap();
+    std::fs::write(residue.join("partial-download"), "").unwrap();
+    let cleanup = run_isolated(root, &["--yes", "uninstall", "rust@1.98.0-local"]);
+    assert!(cleanup.status.success(), "{cleanup:?}");
+    assert!(!residue.exists());
+    assert!(marker.join(".osdk-complete").is_file());
+    assert!(marker.join(".osdk-linked").is_file());
 }
 
 #[cfg(unix)]

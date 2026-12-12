@@ -450,6 +450,23 @@ android-platforms = "=android-36"
 里存在逐字相同的版本，否则直接解析失败而不降级匹配。`osdk list-remote
 android-platforms` 会在每一行标出解析出的 API 级别，可以先核对再落 pin。
 
+在项目中，裸查询和激活使用同一个选择：只有当前平台的 lock 条目与当前项目声明匹配时，
+它们才按 lock 中记录的完整包名（如 `android-36`）查找：
+
+```bash
+osdk where android-platforms
+```
+
+卸载 `android-36` 后，裸查询会提示缺少该包，即使本机仍装有 `android-36.1`。要显式
+查询逐字相同的包名，也要保留 `=`：
+
+```bash
+osdk where 'android-platforms@=android-36'
+```
+
+`osdk where android-platforms@android-36` 仍是前缀查询；`android-36` 缺失时，它可以返回
+已安装的 `android-36.1`。
+
 #### 预览版不靠渠道识别
 
 Google 把 platform 族的预览版**发布在稳定渠道上**：`platforms;android-37.2-beta3`、

@@ -112,3 +112,5 @@ x86_64-w64-mingw32-gcc "$test_root/wine-ready.c" -o "$test_root/wine-ready.exe"
 (cd "$test_root" && "$wine_root/bin/wine" "$test_root/wine-ready.exe")
 
 "$toolchain_cargo" ${cargo_source_args[@]+"${cargo_source_args[@]}"} test --locked --workspace --target "$target"
+bash "$(dirname "$0")/test-windows-cargo-proxy.sh" \
+  "$wine_root/bin/wine" "$CARGO_TARGET_DIR/$target/debug"

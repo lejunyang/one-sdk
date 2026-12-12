@@ -24,7 +24,7 @@ All source lists and the fixed idiomatic file order are in the [per-tool source 
 | <span id="bun"></span>Bun (`bun`) | PATH → `bun` | `BUN_INSTALL` | `BUN_INSTALL_CACHE_DIR` / `bun` |
 | <span id="deno"></span>Deno (`deno`) | PATH → `deno` | `DENO_INSTALL_ROOT` | `DENO_DIR` / `deno` |
 | <span id="zig"></span>Zig (`zig`) | PATH → `zig` | None | `ZIG_GLOBAL_CACHE_DIR` / `zig` |
-| <span id="rust"></span>Rust (`rust`) | Unsupported; `RUSTUP_HOME`/`CARGO_HOME` are not system selectors | `RUSTUP_HOME`, `CARGO_HOME` | Shared cache layer can emit `CARGO_HOME` / `rust`, but the selected managed Rust backend subsequently sets its own home |
+| <span id="rust"></span>Rust (`rust`) | Unsupported | `RUSTUP_HOME`, `CARGO_HOME`, `RUSTUP_TOOLCHAIN` set to the selected toolchain name | The shared cache policy for `rust` can set `CARGO_HOME`. A selected Rust toolchain takes precedence and uses the isolated Cargo home. |
 | Maven, Gradle, Kotlin | No system adapter for these tools; a supported external Java selection can supply their JDK | JDK environment follows the selected Java runtime | Shared `GRADLE_USER_HOME` uses `java`; no generic `MAVEN_HOME` or `GRADLE_HOME` selector |
 | Android families | No system adapter | SDK families: `ANDROID_HOME`, `ANDROID_SDK_ROOT`; NDK: `ANDROID_NDK_HOME`, `ANDROID_NDK_ROOT` | `ANDROID_AVD_HOME` is a separate explicit-user-value policy, not a cache override selector; see [Android](../runtimes/android) |
 | Dynamic/package tools and declarative plugins | No system adapter | Backend/package environment; plugin declarations may define their own variables | No arbitrary-variable override API; consult the backend guide |
