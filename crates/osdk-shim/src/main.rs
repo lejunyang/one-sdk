@@ -1678,7 +1678,7 @@ fn run_child_status_with_env(
 ) -> i32 {
     #[cfg(windows)]
     {
-        return exec_environment(exe, args, env, true);
+        exec_environment(exe, args, env, true)
     }
     #[cfg(not(windows))]
     let mut command = {
