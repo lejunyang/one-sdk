@@ -1272,18 +1272,18 @@ timeout="2m"
     run('deps', '--verify', '--no-install-tools', '--filter', 'wsgrp/apps/one')
     group_marker.unlink()
 
-    def check_member_config_conflict():
+    def check_member_config_conflict(left, right):
         for order in (('apps/one', 'packages/two'), ('packages/two', 'apps/one')):
             failure = run('deps', '--no-install-tools', '--force',
                           f'//wsgrp/{order[0]}:npm', f'//wsgrp/{order[1]}:npm', '//wsgrp/prep:prep',
                           success=False)
             assert 'npm config location' in failure, failure
-            assert str(one_policy.resolve()) in failure, failure
-            assert str(two_policy.resolve()) in failure, failure
+            assert str(left.resolve()) in failure, failure
+            assert str(right.resolve()) in failure, failure
             assert not group_marker.exists(), 'a conflicting group must fail before its depends steps run'
             node_require(one, 'is-odd')
 
-    check_member_config_conflict()
+    check_member_config_conflict(one_policy, two_policy)
     # Repeat with no declared locations. The same relative environment value
     # still names two files and must stop the group before its prerequisite.
     declared = (root / 'osdk.toml').read_text()
@@ -1293,11 +1293,29 @@ timeout="2m"
     inherited = prefix + '[deps.projects."wsgrp/apps/one".npm]' + group.replace(location, '')
     write('osdk.toml', inherited)
     run('--yes', 'trust', str(root / 'osdk.toml'))
-    environment['NPM_CONFIG_USERCONFIG'] = '../policy.npmrc'
-    try:
-        check_member_config_conflict()
-    finally:
-        environment.pop('NPM_CONFIG_USERCONFIG')
+    # A relative home directory also moves the default user config. Test
+    # the successful install as well as the conflict in both operand orders.
+    for directory, policy in (('apps', one_policy), ('packages', two_policy)):
+        write(f'wsgrp/{directory}/home/.npmrc', policy.read_text())
+    write('home/.npmrc', 'omit=dev\n')
+    for key in ('NPM_CONFIG_USERCONFIG', 'npm_config_userconfig', 'HOME', 'USERPROFILE'):
+        previous = environment.get(key)
+        is_home = key in ('HOME', 'USERPROFILE')
+        environment[key] = '../home' if is_home else '../policy.npmrc'
+        try:
+            run('deps', '--force', '--no-install-tools', '//wsgrp/apps/one:npm', '//wsgrp/prep:prep')
+            node_require(one, 'is-odd')
+            run('deps', '--verify', '--no-install-tools', '--filter', 'wsgrp/apps/one')
+            group_marker.unlink()
+            if is_home:
+                check_member_config_conflict(root / 'wsgrp/apps/home', root / 'wsgrp/packages/home')
+            else:
+                check_member_config_conflict(one_policy, two_policy)
+        finally:
+            if previous is None:
+                environment.pop(key)
+            else:
+                environment[key] = previous
 
     # Different values that reach the same file are one policy: the group
     # installs both members with it, in either order.
@@ -1305,7 +1323,7 @@ timeout="2m"
         '[deps.projects."wsgrp/packages/two".npm]\ntimeout="2m"\n'
         'env={npm_config_userconfig="../policy.npmrc"}',
         '[deps.projects."wsgrp/packages/two".npm]\ntimeout="2m"\n'
-        'env={npm_config_userconfig="../../apps/policy.npmrc"}'))
+        'env={NPM_CONFIG_USERCONFIG="../../apps/./policy.npmrc"}'))
     run('--yes', 'trust', str(root / 'osdk.toml'))
     for order in (('apps/one', 'packages/two'), ('packages/two', 'apps/one')):
         run('deps', '--no-install-tools',

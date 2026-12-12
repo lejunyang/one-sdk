@@ -8,7 +8,6 @@ fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
 /// under `[deps].env`.
 fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_osdk"));
-    command.envs(extra.iter().copied());
     command
         .args(args)
         .current_dir(cwd)
@@ -22,6 +21,8 @@ fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) 
     // fixture install or verify decides.
     for name in [
         "NODE_ENV",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
         "npm_config_omit",
         "NPM_CONFIG_OMIT",
         "npm_config_production",
@@ -39,7 +40,7 @@ fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) 
     ] {
         command.env_remove(name);
     }
-    command.output().unwrap()
+    command.envs(extra.iter().copied()).output().unwrap()
 }
 fn write(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
@@ -1471,24 +1472,34 @@ timeout = "2m"
 timeout = "2m"
 "#,
     );
-    for selection in selections {
-        let output = run_with_env(
-            root,
-            root,
-            &[
-                "deps",
-                selection[0],
-                selection[1],
-                "--dry-run",
-                "--no-install-tools",
-            ],
-            &[("npm_config_userconfig", "../policy.npmrc")],
-        );
-        assert!(!output.status.success(), "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
-        assert!(stderr.contains("npm config location"), "{stderr}");
-        assert!(stderr.contains("apps/policy.npmrc"), "{stderr}");
-        assert!(stderr.contains("packages/policy.npmrc"), "{stderr}");
+    // The home directory also locates the default user config.
+    write(root, "apps/home/.npmrc", "");
+    write(root, "packages/home/.npmrc", "omit=dev\n");
+    for (key, value, target) in [
+        ("npm_config_userconfig", "../policy.npmrc", "policy.npmrc"),
+        ("NPM_CONFIG_USERCONFIG", "../policy.npmrc", "policy.npmrc"),
+        ("HOME", "../home", "home"),
+        ("USERPROFILE", "../home", "home"),
+    ] {
+        for selection in selections {
+            let output = run_with_env(
+                root,
+                root,
+                &[
+                    "deps",
+                    selection[0],
+                    selection[1],
+                    "--dry-run",
+                    "--no-install-tools",
+                ],
+                &[(key, value)],
+            );
+            assert!(!output.status.success(), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+            assert!(stderr.contains("npm config location"), "{stderr}");
+            assert!(stderr.contains(&format!("apps/{target}")), "{stderr}");
+            assert!(stderr.contains(&format!("packages/{target}")), "{stderr}");
+        }
     }
 }
 
