@@ -4,7 +4,7 @@ _osdk_update_path() {
   local _osdk_phase _osdk_needle _osdk_compare _osdk_first _osdk_entry _osdk_left _osdk_right
   local _osdk_matches _osdk_index _osdk_insert=0 _osdk_rank _osdk_width _osdk_count _osdk_end
   local _osdk_moved= _osdk_restore="${OSDK_ZSH_PATH_MOVED-}"
-  local -a _osdk_entries
+  local -a _osdk_entries _osdk_before _osdk_after
   local IFS=:
 @@OSDK_PATH_OPTIONS@@
 
@@ -44,7 +44,9 @@ _osdk_update_path() {
         _osdk_first=${_osdk_needle%%:*}
         _osdk_index=0
         # Split once and compare a window only at matching first entries.
-        for _osdk_entry in "${_osdk_entries[@]:0:_osdk_count}"; do
+        # Bash 3.2 joins a quoted array slice when IFS is ':'. Iterate the
+        # whole array. The width check excludes the final dummy field.
+        for _osdk_entry in "${_osdk_entries[@]}"; do
           if [ "$_osdk_entry" = "$_osdk_first" ] &&
              [ "$((_osdk_index + _osdk_width))" -le "$_osdk_count" ] &&
              [ "${_osdk_entries[*]:_osdk_index:_osdk_width}" = "$_osdk_needle" ]; then
@@ -70,12 +72,16 @@ _osdk_update_path() {
         _osdk_compare="$_osdk_path."
 @@OSDK_PATH_SPLIT@@
         _osdk_end=$((_osdk_insert + _osdk_width))
+        # Bash 3.2 leaks a DEL byte for empty fields in a joined slice.
+        # Slice with the default separator, then join each whole array.
+        IFS=" "
+        _osdk_before=("${_osdk_entries[@]:0:_osdk_insert}")
+        _osdk_after=("${_osdk_entries[@]:_osdk_end:_osdk_count-_osdk_end}")
+        IFS=:
         _osdk_left=
         _osdk_right=
-        if [ "$_osdk_insert" -gt 0 ]; then _osdk_left="${_osdk_entries[*]:0:_osdk_insert}:"; fi
-        if [ "$_osdk_end" -lt "$_osdk_count" ]; then
-          _osdk_right="${_osdk_entries[*]:_osdk_end:_osdk_count-_osdk_end}:"
-        fi
+        if [ "$_osdk_insert" -gt 0 ]; then _osdk_left="${_osdk_before[*]}:"; fi
+        if [ "$_osdk_end" -lt "$_osdk_count" ]; then _osdk_right="${_osdk_after[*]}:"; fi
         if [ "$_osdk_has_marker" = x ] && [ -n "$_osdk_restore" ]; then
           _osdk_restore_moved_path
         fi

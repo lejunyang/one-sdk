@@ -6,6 +6,9 @@ _osdk_restore_moved_path() {
   local base=":$_osdk_left$_osdk_right" total=$((_osdk_count - _osdk_width))
   local before_slot=0
   local -a entries positions
+  # Bash 3.2 needs a space as IFS for quoted array slices to retain each
+  # argument. Use ':' only for the final join below.
+  local IFS=" "
   # Keep a placeholder at the slot to distinguish the two sides of it.
   entries=("${_osdk_entries[@]:0:_osdk_insert}" "" "${_osdk_entries[@]:_osdk_end:_osdk_count-_osdk_end}")
   positions=()
@@ -57,7 +60,10 @@ _osdk_restore_moved_path() {
 
   _osdk_insert=$((_osdk_insert + before_slot))
   offset=$((_osdk_insert + 1))
+  _osdk_before=("${entries[@]:0:_osdk_insert}")
+  _osdk_after=("${entries[@]:$offset}")
+  IFS=:
   _osdk_left= _osdk_right=
-  if (( _osdk_insert > 0 )); then _osdk_left="${entries[*]:0:_osdk_insert}:"; fi
-  if (( offset < ${#entries[@]} )); then _osdk_right="${entries[*]:$offset}:"; fi
+  if (( _osdk_insert > 0 )); then _osdk_left="${_osdk_before[*]}:"; fi
+  if (( offset < ${#entries[@]} )); then _osdk_right="${_osdk_after[*]}:"; fi
 }

@@ -1799,7 +1799,8 @@ test "$(command -v go)" = "$shims/go"
 test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}"
 "#;
     for trigger in ["deactivate", "refresh"] {
-        let mut bash = isolated_command(root, &project_a, Path::new("/bin/bash"));
+        let bash = activation_test_shell("bash").expect("Bash required for activation");
+        let mut bash = isolated_command(root, &project_a, &bash);
         bash.args(["--noprofile", "--norc", "-c", program, "test"])
             .arg(osdk())
             .arg(trigger)
@@ -1930,7 +1931,7 @@ case $variant in
     original="$extra:$shims:$right:$tail"
     ;;
   bash)
-    /bin/bash --noprofile --norc -e -c '
+    "$5" --noprofile --norc -e -c '
       osdk=$1 left=$2 shims=$3 right=$4 action=$5
       eval "$("$osdk" deactivate bash)"
       printf "%s" "$PATH" > child-deactivated
@@ -2022,6 +2023,7 @@ test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}${OSDK_ZSH_PATH_MOVED+x}"
                 .arg(osdk())
                 .arg(root)
                 .args([variant, action])
+                .arg(activation_test_shell("bash").expect("Bash required for handoff"))
                 .env("OSDK_OFFLINE", "true")
                 .env("OSDK_TRUSTED_CONFIG_PATHS", &project_b);
             let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
@@ -2376,9 +2378,12 @@ fi
 test "${PATH#"$shims:$OSDK_INSTALL_DIR/go/1.22.5/bin:"}" != "$PATH"
 test "$(command -v go)" = "$shims/go"
 edited=":$PATH:"
-edited="${edited/":$root/right:$root/middle:"/":$root/right:"}"
+# Bash 3.2 treats slashes in a quoted substitution pattern as delimiters.
+pair=":$root/right:$root/middle:"
+edited="${edited%%"$pair"*}:$root/right:${edited#*"$pair"}"
 if [[ $edit == remove-shim ]]; then
-    edited="${edited/":$root/left:$shims:"/":$root/left:"}"
+    pair=":$root/left:$shims:"
+    edited="${edited%%"$pair"*}:$root/left:${edited#*"$pair"}"
 fi
 edited="${edited#:}"
 export PATH="${edited%:}"
