@@ -91,11 +91,14 @@ expose = ["make", "sh", "bash", "tr", "awk"]
 
 在按工具的列表里，两种写法都可用，但既然作用域已经限定，直接写命令名更清楚。
 
-## 元包：默认一个 shim 都没有
+## 元包：直接依赖决定默认发布 {#元包-默认一个-shim-都没有}
 
-`conda:m2-base` 这类元包自身不安装任何命令——prefix 里的东西都属于它拉进来的包，所以
-默认不生成任何 shim。这是刻意的：否则 msys 版的 `ls`、`test`、`sort` 会盖住 Windows
-同名命令。
+`conda:mysql` 和 `conda:m2-base` 都是元包（自身不安装命令），但默认发布不同：
+`conda:mysql` 直接依赖的 `mysql-server`、`mysql-client` 以 `mysql-` 开头，它们的
+`mysqld`、`mysql`、`mysqladmin` 默认发布；`conda:m2-base` 依赖的 `m2-coreutils` 不匹配
+前缀，prefix 里的命令默认一个 shim 都不生成。规则只看当前 solved 主包的直接
+`depends`，不递归闭包、不按包名特判、不扫 prefix 文件名。`conda:m2-base` 不发布是刻意
+的：否则 msys 版的 `ls`、`test`、`sort` 会盖住 Windows 同名命令。
 
 需要其中几个时用 `expose` 点名：
 

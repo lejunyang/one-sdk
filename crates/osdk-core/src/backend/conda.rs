@@ -518,18 +518,40 @@ enum Ownership {
     Unknown,
 }
 
-/// Read `info/paths.json` for the package that was just unpacked.
+/// Read the file list a package records in its own `info/paths.json`.
 ///
 /// Conda records every file a package installs there, which is what makes
-/// ownership answerable at all. A package that omits it (or writes something
-/// unparseable) yields an empty list; having *seen* the package is what makes
-/// ownership known, so that still counts as `Known`.#[cfg(feature = "install")]
-fn read_package_paths(prefix: &std::path::Path) -> Vec<String> {
-    let manifest = prefix.join("info").join("paths.json");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
+/// ownership answerable at all. The record is read from the verified archive
+/// being unpacked, not from the shared prefix: every package unpacks into the
+/// same prefix and overwrites `info/paths.json`, so a package that omits the
+/// file would otherwise inherit the previous package's list and report its
+/// dependencies' commands as its own. A package that omits it (or writes
+/// something unparseable) yields an empty list; having *seen* the package is
+/// what makes ownership known, so that still counts as `Known`.
+#[cfg(feature = "install")]
+fn read_archive_package_paths(archive: &std::path::Path) -> Vec<String> {
+    use rattler_conda_types::package::CondaArchiveType;
+
+    let Some(archive_type) = CondaArchiveType::try_from(archive) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+    let Ok(file) = std::fs::File::open(archive) else {
+        return Vec::new();
+    };
+    let Ok(content) = rattler_package_streaming::seek::read_package_file_content(
+        file,
+        archive_type,
+        std::path::Path::new("info/paths.json"),
+    ) else {
+        return Vec::new();
+    };
+    parse_package_paths(&content)
+}
+
+/// Parse the `paths` array of an `info/paths.json` payload.
+#[cfg(feature = "install")]
+fn parse_package_paths(content: &[u8]) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(content) else {
         return Vec::new();
     };
     parsed
@@ -584,13 +606,67 @@ fn owned_paths(prefix: &std::path::Path) -> Option<Vec<String>> {
 /// the Windows ones. See docs/bugs/006.
 fn owned_bin_names(prefix: &std::path::Path) -> Option<Vec<String>> {
     let owned = owned_paths(prefix)?;
-    // Which directories count as command directories is platform-dependent, so
-    // reuse the same list PATH is built from instead of a second opinion.
-    let bin_dirs: Vec<String> = conda_bin_dirs(prefix)
+    Some(bin_names_from_paths(prefix, &owned))
+}
+
+/// A command the ownership-empty warning can name as an example.
+///
+/// The manifest lists the whole prefix, so the first withheld name is usually
+/// an unrelated dependency's tool -- for `conda:mysql` that is `c_rehash`, an
+/// OpenSSL helper. Prefer a name that shares the requested package's prefix;
+/// when none does, the caller keeps a placeholder rather than recommending
+/// something unrelated.
+fn withheld_example(prefix: &std::path::Path, package: &str) -> Option<String> {
+    let manifest = crate::inventory::DynamicToolManifest::load(prefix).ok()?;
+    manifest
+        .bins
         .iter()
-        .filter_map(|dir| dir.strip_prefix(prefix).ok())
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        .collect();
+        .filter(|bin| !bin.owned)
+        .map(|bin| bin.name.as_str())
+        .find(|name| name.starts_with(package))
+        .map(str::to_string)
+}
+
+/// The scope prefix a recovery hint must carry: `-g` only when the version was
+/// selected in the user config.
+///
+/// A project-level `config set` cannot recover a global install once the shell
+/// leaves that project, so the hint has to name the layer that selected the
+/// tool. `where -g` is npm-only and cannot answer this for conda; the merged
+/// entry's provenance can. See docs/bugs/008.
+fn recovery_scope_prefix(config: &crate::config::Config, tool: &str) -> &'static str {
+    if matches!(
+        config.tool_origin(tool),
+        Some(crate::config::ToolConfigOrigin::GlobalConfig(_))
+    ) {
+        "-g "
+    } else {
+        ""
+    }
+}
+
+/// The recovery command an empty-ownership warning names, scoped to the layer
+/// that selected the tool.
+fn expose_command_hint(config: &crate::config::Config, tool: &str, example: &str) -> String {
+    format!(
+        "osdk config set {}shims.{tool}.expose \"{example}\"",
+        recovery_scope_prefix(config, tool)
+    )
+}
+
+/// Which of a package's recorded paths are commands, judged by path alone.
+///
+/// This is the persisted-record view used by [`owned_bin_names`]: it answers
+/// from `.osdk-conda-paths.json` without stat-ing the prefix, because the
+/// record is the package's own manifest of what it installed.
+///
+/// The install-time *trigger* uses [`existing_command_names`] instead. A path
+/// merely sitting in a bin directory is not a command if the file there is not
+/// executable (`mysql` ships `bin/README`, mode 0644), and deciding the trigger
+/// by path alone would wrongly conclude the package has commands and suppress
+/// its components. See docs/bugs/006.
+fn bin_names_from_paths(prefix: &std::path::Path, owned: &[String]) -> Vec<String> {
+    let bin_dirs = relative_bin_dirs(prefix);
 
     let mut names: Vec<String> = owned
         .iter()
@@ -637,11 +713,102 @@ fn owned_bin_names(prefix: &std::path::Path) -> Option<Vec<String>> {
         .collect();
     names.sort();
     names.dedup();
-    // Deliberately Some even when empty. The record was read, so ownership is
-    // established; that it yields no commands is the answer, not the absence of
-    // one. Collapsing this to None sent metapackages down the
-    // `expose everything'' path -- see docs/bugs/006.
-    Some(names)
+    names
+}
+
+/// The prefix-relative command directories, using the same list PATH is built
+/// from rather than a second opinion.
+fn relative_bin_dirs(prefix: &std::path::Path) -> Vec<String> {
+    conda_bin_dirs(prefix)
+        .iter()
+        .filter_map(|dir| dir.strip_prefix(prefix).ok())
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+/// Commands among `owned` that are executable files in the prefix right now.
+///
+/// The install-time trigger must use the same test as the directory scan in
+/// [`finalize_conda_install`](crate::backend::bin_names_in_dirs): a path that
+/// merely sits in a bin directory is not a command if the file is not
+/// executable there. A metapackage can ship a non-executable file in `bin`
+/// (`mysql`'s `bin/README`, mode 0644) and no command at all; judging by path
+/// alone would suppress its components' commands. See docs/bugs/006.
+fn existing_command_names(prefix: &Path, owned: &[String]) -> Vec<String> {
+    let bin_dirs = relative_bin_dirs(prefix);
+    let mut names: Vec<String> = owned
+        .iter()
+        .filter_map(|path| {
+            let (directory, file) = match path.rsplit_once('/') {
+                Some((directory, file)) => (directory, file),
+                None => ("", path.as_str()),
+            };
+            if !bin_dirs.iter().any(|bin| bin == directory) {
+                return None;
+            }
+            let full = prefix.join(path);
+            if !crate::backend::is_published_command_file(&full) {
+                return None;
+            }
+            crate::backend::exe_stem(Path::new(file))
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Decide what an install publishes, given the requested package's own files
+/// and the files of its same-family direct dependencies.
+///
+/// A metapackage such as `mysql` owns files but no commands: it pins
+/// `mysql-server` and `mysql-client`, which do carry `mysqld`, `mysql` and
+/// `mysqladmin`. When -- and only when -- the requested package itself has no
+/// commands, those components' commands become the published set. A package
+/// that has commands of its own (`postgresql`, `ruff`) is not widened.
+///
+/// The same-family component set is computed from the solved main package's
+/// direct `depends` in [`family_package_names`]; this function only merges the
+/// paths already captured for those components, so a transitive dependency that
+/// happens to share the prefix can never slip in. See docs/bugs/006.
+///
+/// "Has commands of its own" is judged against the files actually extracted,
+/// not the shape of the path list: a `bin/README` that is not executable is not
+/// a command, and a metapackage that ships one must still publish its
+/// components. See [`existing_command_names`].
+fn merge_family_commands(
+    prefix: &Path,
+    main_paths: Vec<String>,
+    family_paths: Vec<String>,
+) -> Ownership {
+    if !existing_command_names(prefix, &main_paths).is_empty() {
+        return Ownership::Known(main_paths);
+    }
+    let mut merged = main_paths;
+    merged.extend(family_paths);
+    // The persisted record must not depend on extraction order.
+    merged.sort();
+    merged.dedup();
+    Ownership::Known(merged)
+}
+
+/// The requested package's direct dependencies that are its own components.
+///
+/// A component is a direct dependency whose normalized name starts with
+/// `<package>-`: `mysql` -> `mysql-server`, `mysql-client`. Only the solved main
+/// package's `depends` are read -- not the rest of the closure, not the `with`
+/// option, and not the files that happened to land in the prefix. `m2-base`
+/// depends on `m2-coreutils`, which does not match `m2-base-`, so it stays
+/// withheld. See docs/bugs/006.
+#[cfg(feature = "install")]
+fn family_package_names(package: &str, depends: &[String]) -> std::collections::BTreeSet<String> {
+    let prefix = format!("{package}-");
+    depends
+        .iter()
+        .filter_map(|spec| rattler_conda_types::PackageName::from_matchspec_str(spec).ok())
+        .map(|name| name.as_normalized().to_string())
+        .filter(|name| name.starts_with(&prefix))
+        .collect()
 }
 
 /// The archive file name for a package URL.
@@ -896,11 +1063,20 @@ impl CondaBackend {
         let sources = crate::source::select::ranked_source_list(ctx, self).await?;
         let scratch = prefix.join(".osdk-download");
         std::fs::create_dir_all(&scratch).map_err(|error| Error::io(&scratch, error))?;
+        // Which direct dependencies are components of the requested package.
+        // Computed from the solved main record before extraction so the answer
+        // does not depend on the order the closure happens to unpack in.
+        let family = records
+            .iter()
+            .find(|record| record.package_record.name.as_normalized() == self.package)
+            .map(|record| family_package_names(&self.package, &record.package_record.depends))
+            .unwrap_or_default();
         // Ownership of the requested package's own files, captured mid-loop.
         // Starts Unknown: if the loop never matches the requested package,
         // ownership genuinely was not established and must not be reported as
         // `this package owns nothing''.
-        let mut owned = Ownership::Unknown;
+        let mut main_paths: Option<Vec<String>> = None;
+        let mut family_paths: Vec<String> = Vec::new();
 
         for record in records {
             let file_name = archive_file_name(&record.url).ok_or_else(|| {
@@ -924,11 +1100,29 @@ impl CondaBackend {
             download_verified_conda_artifact(ctx, &urls, &archive, file_name, &hex::encode(digest))
                 .await?;
 
+            // Which capture, if any, this package contributes. Every package
+            // unpacks into the same prefix, so each one's `info/paths.json`
+            // overwrites the last; the record is therefore read from this
+            // package's own verified archive, not from the shared prefix.
+            //
+            // Seeing the package is what makes ownership known, even when it
+            // installs nothing itself -- that is exactly the metapackage case.
+            // A component that owns no commands contributes nothing, which is
+            // the honest answer.
+            let name = record.package_record.name.as_normalized();
+            let is_main = name == self.package;
+            let is_component = family.contains(name);
+
             let target = prefix.to_path_buf();
             let archive_for_task = archive.clone();
             // Extraction is CPU-bound and synchronous; keep it off the runtime.
-            tokio::task::spawn_blocking(move || {
-                rattler_package_streaming::fs::extract(&archive_for_task, &target)
+            // The paths record is read from the same archive in the same step,
+            // so a package that omits it cannot inherit the previous package's
+            // list and publish a dependency's commands as its own.
+            let captured = tokio::task::spawn_blocking(move || {
+                let paths = (is_main || is_component)
+                    .then(|| read_archive_package_paths(&archive_for_task));
+                rattler_package_streaming::fs::extract(&archive_for_task, &target).map(|_| paths)
             })
             .await
             .map_err(|error| Error::other(format!("conda extraction task failed: {error}")))?
@@ -938,16 +1132,12 @@ impl CondaBackend {
                 ))
             })?;
 
-            // Every package unpacks into the same prefix, so each one's
-            // `info/paths.json` overwrites the last. Record who owns what now,
-            // while the answer is still knowable: it is the only way to tell
-            // the requested package's commands from those its dependencies
-            // happened to drop into the same `bin` directory.
-            //
-            // Seeing the package is what makes ownership known, even when it
-            // installs nothing itself -- that is exactly the metapackage case.
-            if record.package_record.name.as_normalized() == self.package {
-                owned = Ownership::Known(read_package_paths(prefix));
+            if is_main {
+                main_paths = captured;
+            } else if is_component {
+                if let Some(paths) = captured {
+                    family_paths.extend(paths);
+                }
             }
 
             // The archives are large (a single win-64 clang is 132 MB) and the
@@ -956,6 +1146,13 @@ impl CondaBackend {
         }
 
         std::fs::remove_dir_all(&scratch).map_err(|error| Error::io(&scratch, error))?;
+        // A requested package that ships no commands of its own (mysql owns 41
+        // non-bin files) publishes the commands its same-family components
+        // own. A package that already has commands is left exactly as it was.
+        let owned = match main_paths {
+            Some(paths) => merge_family_commands(prefix, paths, family_paths),
+            None => Ownership::Unknown,
+        };
         write_owned_paths(prefix, &owned)?;
         Ok(())
     }
@@ -1368,22 +1565,24 @@ impl Backend for CondaBackend {
     /// and lets unrelated installs collide over names neither package is really
     /// about.
     ///
-    /// Conda records what each package installs in `info/paths.json`, captured
-    /// during extraction before the next package overwrites it, so the default
-    /// is to publish only the requested package's own commands. When that
-    /// record is missing the whole prefix is exposed instead: showing too much
-    /// beats publishing nothing at all.
+    /// During extraction, each package's `info/paths.json` is read from its
+    /// own verified archive. A matched package with missing or unparseable
+    /// `info/paths.json` has known empty ownership; it never inherits another
+    /// package's record. The default
+    /// is to publish the requested package's own commands. If it has none,
+    /// commands owned by its direct `<package>-` dependencies are included.
+    /// The merged paths are persisted in `.osdk-conda-paths.json`.
     ///
-    /// A record that exists but is *empty* is not that case. It says the
-    /// requested package ships no commands of its own, which is the normal
-    /// shape of a metapackage, and the honest answer is to publish nothing and
-    /// say so. Treating it as "unknown" is what made `conda:m2-base` publish
-    /// 251 msys commands -- `find`, `sort`, `ls`, `link` -- over the Windows
-    /// commands of the same name. See docs/bugs/006.
+    /// Only an unavailable persisted ownership record retains the legacy
+    /// whole-prefix fallback. An existing empty record publishes nothing and
+    /// emits a recovery hint. Treating known empty ownership as "unknown" is
+    /// what made `conda:m2-base` publish 251 msys commands -- `find`, `sort`,
+    /// `ls`, `link` -- over the Windows commands of the same name. See
+    /// docs/bugs/006.
     ///
     /// The closure's commands stay in the install manifest and are withheld at
-    /// the shim layer rather than dropped here, so `[shims] include` can still
-    /// reach them. `osdk where --bins <tool>` prints both lists.
+    /// the shim layer rather than dropped here, so per-tool `shims.<tool>.expose`
+    /// can still reach them. `osdk where --bins <tool>` prints both lists.
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         let prefix = conda_prefix_root(ctx, self.id(), tv);
         if let Some(owned) = owned_bin_names(&prefix) {
@@ -1391,14 +1590,23 @@ impl Backend for CondaBackend {
                 // Not an error: the install is fine and its commands are in the
                 // manifest. But a tool that publishes nothing looks broken, so
                 // name the reason and the way out instead of failing silently.
+                //
+                // The `-g` has to match the layer that selected this version.
+                // A global install recovered by a project-level `config set`
+                // works only inside that project; leaving it brings back the
+                // empty published set. See docs/bugs/008.
+                let hint = expose_command_hint(
+                    &ctx.config,
+                    self.id(),
+                    &withheld_example(&prefix, &self.package).unwrap_or_else(|| "<command>".into()),
+                );
                 tracing::warn!(
                     tool = %self.id(),
                     package = %self.package,
                     "this conda package installs no commands of its own, so nothing was \
                      published; it is a metapackage whose tools belong to the packages it \
-                     pulls in. Expose one explicitly with `osdk config set \
-                     shims.<tool>.expose \"<command>\"` -- per-tool and additive, unlike \
-                     the global `shims.include`, which is an allowlist over every tool \
+                     pulls in. Expose one explicitly with `{hint}` -- per-tool and additive, \
+                     unlike the global `shims.include`, which is an allowlist over every tool \
                      and would withhold everything it does not name (docs/bugs/008)"
                 );
             }
@@ -1499,6 +1707,272 @@ mod tests {
             }
         });
         (urls, server)
+    }
+
+    /// Serve one body per request, in the order the caller will request them.
+    ///
+    /// Unlike [`serve_bodies`], the URL path is chosen by the caller: the
+    /// archive file name decides the package format (`rattler` dispatches on the
+    /// extension), so a `candidate-0` path would be rejected as unsupported.
+    fn serve_named_bodies(bodies: Vec<(String, Vec<u8>)>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let server = std::thread::spawn(move || {
+            for (_name, body) in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (base, server)
+    }
+
+    /// One package in a minimal but real conda closure.
+    #[cfg(feature = "install")]
+    struct FixturePackage {
+        name: &'static str,
+        version: &'static str,
+        depends: Vec<String>,
+        /// `(relative path, contents, unix mode)`.
+        files: Vec<(String, Vec<u8>, u32)>,
+        /// The current package is still matched when it omits `info/paths.json`;
+        /// a main package or selected direct component therefore contributes
+        /// `Known(empty)`, not `Unknown`.
+        include_paths_json: bool,
+    }
+
+    /// A platform-correct command path: Windows resolves commands by extension,
+    /// Unix by the executable bit.
+    #[cfg(feature = "install")]
+    fn command_path(stem: &str) -> String {
+        if cfg!(windows) {
+            format!("bin/{stem}.exe")
+        } else {
+            format!("bin/{stem}")
+        }
+    }
+
+    /// Build a `.tar.bz2` conda package with its own `info/paths.json`.
+    ///
+    /// This is what makes the test drive the real extraction path: each package
+    /// overwrites the prefix's `info/paths.json` when it unpacks, so ownership
+    /// has to be captured in the loop or it is lost.
+    #[cfg(feature = "install")]
+    fn build_conda_archive(package: &FixturePackage) -> Vec<u8> {
+        use rattler_conda_types::compression_level::CompressionLevel;
+
+        let staging = tempfile::tempdir().unwrap();
+        let base = staging.path();
+        let mut paths = Vec::new();
+        let mut listed = Vec::new();
+        for (relative, contents, mode) in &package.files {
+            let path = base.join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, contents).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(*mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+            paths.push(path);
+            listed.push(serde_json::json!({ "_path": relative.replace('\\', "/") }));
+        }
+        let info = base.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("index.json"),
+            serde_json::json!({
+                "name": package.name,
+                "version": package.version,
+                "build": "h0",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        paths.push(info.join("index.json"));
+        if package.include_paths_json {
+            std::fs::write(
+                info.join("paths.json"),
+                serde_json::json!({ "paths": listed }).to_string(),
+            )
+            .unwrap();
+            paths.push(info.join("paths.json"));
+        }
+
+        let mut bytes = Vec::new();
+        rattler_package_streaming::write::write_tar_bz2_package(
+            &mut bytes,
+            base,
+            &paths,
+            CompressionLevel::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        bytes
+    }
+
+    /// Drive `materialize` over a real archive set and return the locator the
+    /// closure resolves to.
+    #[cfg(feature = "install")]
+    async fn materialize_fixture(
+        root: &Path,
+        requested: &str,
+        requested_version: &str,
+        packages: &[&FixturePackage],
+    ) -> (Vec<rattler_conda_types::RepoDataRecord>, InstallLocator) {
+        use rattler_conda_types::{
+            package::DistArchiveIdentifier, PackageName, PackageRecord, RepoDataRecord, Version,
+        };
+        use sha2::Digest as _;
+        use std::str::FromStr as _;
+
+        let mut bodies = Vec::new();
+        let mut digests = Vec::new();
+        for package in packages {
+            let bytes = build_conda_archive(package);
+            let digest = sha2::Sha256::digest(&bytes);
+            let mut sha = [0u8; 32];
+            sha.copy_from_slice(&digest);
+            digests.push(sha);
+            bodies.push((
+                format!("{}-{}-h0.tar.bz2", package.name, package.version),
+                bytes,
+            ));
+        }
+        let (base_url, server) = serve_named_bodies(bodies);
+        let records: Vec<RepoDataRecord> = packages
+            .iter()
+            .zip(digests)
+            .map(|(package, sha)| {
+                let mut record = PackageRecord::new(
+                    PackageName::from_str(package.name).unwrap(),
+                    Version::from_str(package.version).unwrap(),
+                    "h0".to_string(),
+                );
+                record.depends = package.depends.clone();
+                record.sha256 = Some(sha.into());
+                let file_name = format!("{}-{}-h0.tar.bz2", package.name, package.version);
+                RepoDataRecord {
+                    package_record: record,
+                    identifier: DistArchiveIdentifier::from_str(&file_name).unwrap(),
+                    url: url::Url::parse(&format!("{base_url}/{file_name}")).unwrap(),
+                    channel: None,
+                }
+            })
+            .collect();
+
+        let mut ctx = test_ctx(root);
+        // No probe and no network ranking: the only URLs are the local ones.
+        ctx.config.settings.offline = true;
+        let backend = CondaBackend::from_id(requested).unwrap();
+        let tv = ToolVersion::new(requested, requested_version);
+        let locator = conda_install_locator(&ctx, requested, &tv, &records).unwrap();
+        let prefix = locator.install_root().to_path_buf();
+        std::fs::create_dir_all(&prefix).unwrap();
+        backend.materialize(&ctx, &records, &prefix).await.unwrap();
+        server.join().unwrap();
+        (records, locator)
+    }
+
+    /// A stand-in for the installed `osdk-shim` launcher.
+    ///
+    /// `generate_shim` only needs a file to point at (a Unix symlink target, a
+    /// Windows copy), and `remove_managed_shim` recognises it by link target or
+    /// PE header. The `MZ` prefix makes the Windows launcher removable too.
+    #[cfg(feature = "install")]
+    fn install_fake_shim(dirs: &Dirs) -> std::path::PathBuf {
+        let bin = dirs.data.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = bin.join(if cfg!(windows) {
+            "osdk-shim.exe"
+        } else {
+            "osdk-shim"
+        });
+        std::fs::write(&path, b"MZfake-shim").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    /// Drive the shim layer over a finalized fixture exactly as `reshim` and the
+    /// shim do: generate a shim for every command the shared predicate enables,
+    /// then read the routing map the shim consults for its target.
+    ///
+    /// Returns the names a shim was generated for and the resolved owners.
+    #[cfg(feature = "install")]
+    fn shim_layer(
+        ctx: &Ctx,
+        manifest: &DynamicToolManifest,
+        tool: &str,
+        settings: &crate::config::ShimSettings,
+    ) -> (
+        Vec<String>,
+        BTreeMap<String, Vec<crate::inventory::BinOwnerCandidate>>,
+    ) {
+        let shim_bin = install_fake_shim(&ctx.dirs);
+        let mut generated = Vec::new();
+        for bin in &manifest.bins {
+            if crate::shim::shim_is_enabled_for(settings, tool, &bin.name, bin.owned) {
+                crate::shim::generate_shim(&ctx.dirs, &bin.name, &shim_bin).unwrap();
+                generated.push(bin.name.clone());
+            }
+        }
+        let report = crate::shim::scan_dynamic_installs(ctx).unwrap();
+        let owners = crate::shim::dynamic_bin_ownership_with_settings(&report, settings);
+        (generated, owners)
+    }
+
+    /// The executable the real shim would run for `name`, resolved through the
+    /// same validated-install path (`validated_dynamic_install`).
+    #[cfg(all(feature = "install", unix))]
+    fn routed_target(ctx: &Ctx, tool: &str, version: &str, name: &str) -> std::path::PathBuf {
+        let request = crate::version::ToolRequest {
+            backend: tool.to_string(),
+            spec: crate::version::VersionSpec::parse(version),
+            options: BTreeMap::new(),
+        };
+        let report = crate::shim::scan_dynamic_installs(ctx).unwrap();
+        let install =
+            crate::shim::validated_dynamic_install(ctx, &report, &request, version).unwrap();
+        install
+            .executable(name)
+            .unwrap_or_else(|| panic!("`{name}` is not routed by the shim"))
+    }
+
+    /// Run a routed target and return its exit code and stdout.
+    #[cfg(all(feature = "install", unix))]
+    fn run_routed(path: &std::path::Path) -> (Option<i32>, String) {
+        let output = std::process::Command::new(path)
+            .arg("--version")
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
     }
 
     #[test]
@@ -1986,6 +2460,63 @@ mod tests {
         assert!(!owned_by_request(prefix, "find"));
     }
 
+    /// A manifest written before `owned` existed must load with every bin owned.
+    ///
+    /// The field is `#[serde(default = "owned_by_default")]` precisely so an
+    /// upgrade from an earlier osdk does not turn a whole install into a
+    /// closure-only prefix. Defaulting to `false` would withhold every command
+    /// of that install until the user forced a reinstall, which is the failure
+    /// this legacy-environment path has to avoid. See docs/bugs/006.
+    #[test]
+    fn a_legacy_manifest_without_the_owned_field_treats_every_bin_as_owned() {
+        let temporary = tempfile::tempdir().unwrap();
+        let identity = InstallIdentity::new(
+            "conda:mysql",
+            "8.0.33",
+            "linux-64",
+            InstallScope::Isolated,
+            &BTreeMap::new(),
+            Vec::new(),
+            BTreeMap::from([(
+                "artifact-file".to_string(),
+                "conda-closure-16.json".to_string(),
+            )]),
+        )
+        .unwrap();
+        let mut manifest = DynamicToolManifest::from_identity(identity).unwrap();
+        for name in ["mysql", "mysqladmin", "mysqld"] {
+            manifest.bins.push(DynamicToolBin {
+                name: name.to_string(),
+                path: format!("bin/{name}"),
+                owned: false,
+            });
+        }
+        manifest.write_atomic(temporary.path()).unwrap();
+
+        // Strip `owned` from every bin: the exact shape an earlier osdk wrote,
+        // where the field did not exist and `skip_serializing_if` never ran.
+        let path = DynamicToolManifest::manifest_path(temporary.path());
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for bin in json["bins"].as_array_mut().unwrap() {
+            assert!(
+                bin.as_object_mut().unwrap().remove("owned").is_some(),
+                "the fixture must actually drop the field"
+            );
+        }
+        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let loaded = DynamicToolManifest::load(temporary.path()).unwrap();
+        assert_eq!(loaded.bins.len(), 3);
+        for bin in &loaded.bins {
+            assert!(
+                bin.owned,
+                "`{}` must stay owned so an old install keeps its commands",
+                bin.name
+            );
+        }
+    }
+
     /// `paths.json` lists every file a package installs, most of which are
     /// headers and libraries. Only what sits directly in a bin directory is a
     /// command; a file nested deeper merely lives there.
@@ -2275,6 +2806,1253 @@ mod tests {
         write_owned_paths(prefix, &Ownership::Known(vec!["bin/make".to_string()])).unwrap();
 
         assert_eq!(owned_bin_names(prefix), Some(vec!["make".to_string()]));
+    }
+
+    fn test_bin_dir(prefix: &Path) -> PathBuf {
+        let bin = if cfg!(windows) {
+            prefix.join("Library").join("bin")
+        } else {
+            prefix.join("bin")
+        };
+        std::fs::create_dir_all(&bin).unwrap();
+        bin
+    }
+
+    fn test_executable(bin: &Path, name: &str) -> String {
+        let file = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        std::fs::write(bin.join(&file), b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bin.join(&file), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        file
+    }
+
+    /// A file that merely sits in `bin` is not a command. A metapackage may
+    /// ship `bin/README` (0644) and still own no executable, so its direct
+    /// same-prefix components' commands must be published.
+    ///
+    /// The trigger used to be `bin_names_from_paths(main_paths).is_empty()`,
+    /// which counted `bin/README` as the command `README`, concluded the
+    /// package had commands of its own, and withheld the component's real
+    /// command. Moving the document to `share/doc/` "fixed" it, which is the
+    /// tell that the check was about file placement rather than executability.
+    /// See docs/bugs/006.
+    #[test]
+    fn a_non_executable_file_in_bin_does_not_suppress_component_commands() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        // The metapackage's own file: in a bin directory, but not executable.
+        let readme = "README".to_string();
+        std::fs::write(bin.join(&readme), b"").unwrap();
+        // The component's real command.
+        let metacmd = test_executable(&bin, "metacmd");
+
+        let main_paths = vec![format!("{}/{readme}", test_bin_prefix())];
+        let family_paths = vec![format!("{}/{metacmd}", test_bin_prefix())];
+
+        let merged = merge_family_commands(prefix, main_paths.clone(), family_paths);
+        write_owned_paths(prefix, &merged).unwrap();
+
+        // The merged record carries both paths; the executable is what matters.
+        // On Windows the extension filter drops `README` from the bare names,
+        // so only assert the component is present.
+        assert!(
+            owned_bin_names(prefix)
+                .expect("ownership was recorded")
+                .contains(&"metacmd".to_string()),
+            "the component command must be in the ownership record"
+        );
+        assert_eq!(
+            existing_command_names(prefix, &main_paths),
+            Vec::<String>::new(),
+            "a non-executable file in bin is not a command of its own"
+        );
+        assert_eq!(
+            existing_command_names(prefix, &[format!("{}/{metacmd}", test_bin_prefix())]),
+            vec!["metacmd".to_string()]
+        );
+    }
+
+    /// The counterpart: a package that really does ship an executable keeps
+    /// exactly its own set and is not widened.
+    #[test]
+    fn an_executable_in_bin_keeps_the_package_unwident() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        let own = test_executable(&bin, "owncmd");
+        let component = test_executable(&bin, "metacmd");
+
+        let main_paths = vec![format!("{}/{own}", test_bin_prefix())];
+        let family_paths = vec![format!("{}/{component}", test_bin_prefix())];
+
+        let merged = merge_family_commands(prefix, main_paths, family_paths);
+        assert_eq!(
+            merged,
+            Ownership::Known(vec![format!("{}/{own}", test_bin_prefix())]),
+            "a package with a real command of its own must not be widened"
+        );
+    }
+
+    fn test_bin_prefix() -> &'static str {
+        if cfg!(windows) {
+            "Library/bin"
+        } else {
+            "bin"
+        }
+    }
+
+    /// `mysql` owns 41 non-bin files and no commands; the commands users expect
+    /// (`mysqld`, `mysql`, `mysqladmin`) belong to its direct components
+    /// `mysql-server` and `mysql-client`. The trigger is the empty command set,
+    /// not an empty `paths.json` array. See docs/bugs/006.
+    #[test]
+    fn family_components_supply_commands_when_the_package_has_none() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        let mysqld = test_executable(&bin, "mysqld");
+        let mysql = test_executable(&bin, "mysql");
+
+        let main_paths = vec![
+            "info/index.json".to_string(),
+            "share/doc/mysql/README".to_string(),
+        ];
+        let family_paths = vec![
+            format!("{}/{mysqld}", test_bin_prefix()),
+            format!("{}/{mysql}", test_bin_prefix()),
+        ];
+
+        write_owned_paths(
+            prefix,
+            &merge_family_commands(prefix, main_paths, family_paths),
+        )
+        .unwrap();
+
+        assert_eq!(
+            owned_bin_names(prefix),
+            Some(vec!["mysql".to_string(), "mysqld".to_string()])
+        );
+    }
+
+    /// A package that already ships commands of its own (`postgresql`, `ruff`)
+    /// keeps exactly that set; its components' commands are not added.
+    #[test]
+    fn family_commands_do_not_widen_a_package_that_has_its_own() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        let postgres = test_executable(&bin, "postgres");
+        let psql = test_executable(&bin, "psql");
+
+        let main_paths = vec![format!("{}/{postgres}", test_bin_prefix())];
+        let family_paths = vec![format!("{}/{psql}", test_bin_prefix())];
+
+        write_owned_paths(
+            prefix,
+            &merge_family_commands(prefix, main_paths, family_paths),
+        )
+        .unwrap();
+
+        assert_eq!(owned_bin_names(prefix), Some(vec!["postgres".to_string()]));
+    }
+
+    /// A metapackage with no components is still a determinate empty answer,
+    /// not the whole-prefix fallback.
+    #[test]
+    fn a_package_without_commands_and_without_components_stays_empty() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        test_executable(&bin, "find");
+
+        write_owned_paths(
+            prefix,
+            &merge_family_commands(prefix, vec!["info/index.json".to_string()], Vec::new()),
+        )
+        .unwrap();
+
+        assert_eq!(owned_bin_names(prefix), Some(Vec::new()));
+    }
+
+    /// The persisted record must be identical regardless of the order the
+    /// closure unpacked in.
+    #[test]
+    fn family_capture_does_not_depend_on_extraction_order() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let bin = test_bin_dir(prefix);
+        let first = test_executable(&bin, "first");
+        let second = test_executable(&bin, "second");
+        let main = vec!["info/index.json".to_string()];
+        let a = format!("{}/{first}", test_bin_prefix());
+        let b = format!("{}/{second}", test_bin_prefix());
+
+        let forward = merge_family_commands(prefix, main.clone(), vec![a.clone(), b.clone()]);
+        let reverse = merge_family_commands(prefix, main, vec![b, a]);
+        assert_eq!(forward, reverse);
+    }
+
+    /// Only the solved main package's direct `depends` decide which components
+    /// are published. A transitive package that happens to share the prefix is
+    /// not in that list, and a dependency outside `<package>-` (`m2-base` ->
+    /// `m2-coreutils`) never qualifies.
+    #[cfg(feature = "install")]
+    #[test]
+    fn family_package_names_keeps_only_direct_components() {
+        let depends = vec![
+            "mysql-server >=8.0.33,<8.1.0a0".to_string(),
+            "mysql-client >=8.0.33,<8.1.0a0".to_string(),
+            "openssl >=3.0.0".to_string(),
+            "libgcc-ng >=12".to_string(),
+        ];
+        let family = family_package_names("mysql", &depends);
+        assert_eq!(
+            family,
+            ["mysql-client", "mysql-server"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        assert!(!family.contains("mysql-server-extra"));
+
+        let family = family_package_names("m2-base", &["m2-coreutils >=1".to_string()]);
+        assert!(
+            family.is_empty(),
+            "a dependency outside `<package>-` never qualifies"
+        );
+    }
+
+    /// The negative matrix for `materialize`: a direct same-prefix component is
+    /// published, a transitive same-prefix package and a non-prefix dependency
+    /// (including one shipping a program named like the requested package) are
+    /// not. These are real archives unpacked through the production loop, not
+    /// hand-assembled path arrays, so the test covers the capture that actually
+    /// decides ownership.
+    #[cfg(feature = "install")]
+    fn family_fixture() -> (
+        FixturePackage,
+        FixturePackage,
+        FixturePackage,
+        FixturePackage,
+    ) {
+        let main = FixturePackage {
+            name: "reviewmeta",
+            version: "1.0.0",
+            // `reviewmeta-core` is a direct component; `otherdep` is not.
+            depends: vec![
+                "reviewmeta-core >=1.0.0".to_string(),
+                "otherdep >=1.0.0".to_string(),
+            ],
+            // A non-bin document and a non-executable file that merely sits in
+            // `bin`: neither is a command, so the component must still publish.
+            files: vec![
+                (
+                    "share/doc/reviewmeta/README".to_string(),
+                    b"doc".to_vec(),
+                    0o644,
+                ),
+                ("bin/README".to_string(), b"doc".to_vec(), 0o644),
+            ],
+            include_paths_json: true,
+        };
+        let core = FixturePackage {
+            name: "reviewmeta-core",
+            version: "1.0.0",
+            // `reviewmeta-extra` is only reachable transitively through here.
+            depends: vec!["reviewmeta-extra >=1.0.0".to_string()],
+            files: vec![
+                (
+                    command_path("metacmd"),
+                    b"#!/bin/sh\necho reviewmeta-metacmd\n".to_vec(),
+                    0o755,
+                ),
+                ("bin/core-note".to_string(), b"note".to_vec(), 0o644),
+            ],
+            include_paths_json: true,
+        };
+        let extra = FixturePackage {
+            name: "reviewmeta-extra",
+            version: "1.0.0",
+            depends: Vec::new(),
+            files: vec![(command_path("extra"), b"#!/bin/sh\n".to_vec(), 0o755)],
+            include_paths_json: true,
+        };
+        let otherdep = FixturePackage {
+            name: "otherdep",
+            version: "1.0.0",
+            depends: Vec::new(),
+            files: vec![
+                (command_path("othertool"), b"#!/bin/sh\n".to_vec(), 0o755),
+                // Same name as the requested package, but shipped by a package
+                // that is not one of its components: it must stay withheld.
+                (command_path("reviewmeta"), b"#!/bin/sh\n".to_vec(), 0o755),
+            ],
+            include_paths_json: true,
+        };
+        (main, core, extra, otherdep)
+    }
+
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_publishes_only_the_direct_components_commands() {
+        let (main, core, extra, otherdep) = family_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let (records, locator) = materialize_fixture(
+            temporary.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&main, &core, &extra, &otherdep],
+        )
+        .await;
+        assert_eq!(records.len(), 4);
+        let prefix = locator.install_root();
+
+        let mut expected = vec![
+            "bin/README".to_string(),
+            "share/doc/reviewmeta/README".to_string(),
+            command_path("metacmd"),
+            "bin/core-note".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(
+            owned_paths(prefix),
+            Some(expected),
+            "only the main package and its direct same-prefix component own paths"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        let manifest = DynamicToolManifest::load(prefix).unwrap();
+        let bins: Vec<(String, String, bool)> = manifest
+            .bins
+            .iter()
+            .map(|bin| (bin.name.clone(), bin.path.clone(), bin.owned))
+            .collect();
+        assert_eq!(
+            bins,
+            vec![
+                ("extra".to_string(), command_path("extra"), false),
+                ("metacmd".to_string(), command_path("metacmd"), true),
+                ("othertool".to_string(), command_path("othertool"), false),
+                ("reviewmeta".to_string(), command_path("reviewmeta"), false),
+            ],
+            "the manifest lists the whole prefix, owns only the component command, and points each at its own file"
+        );
+
+        // Generation and the reconciliation pass share this predicate.
+        let settings = crate::config::ShimSettings::default();
+        assert!(crate::shim::shim_is_enabled_for(
+            &settings,
+            "conda:reviewmeta",
+            "metacmd",
+            true
+        ));
+        for withheld in ["extra", "othertool", "reviewmeta"] {
+            assert!(
+                !crate::shim::shim_is_enabled_for(&settings, "conda:reviewmeta", withheld, false),
+                "`{withheld}` is a closure command and must be withheld by default"
+            );
+        }
+
+        // `expose` lifts one withheld command; `exclude` still trims an owned
+        // one. Both are the settings the user is told to use in the recovery
+        // hint, so they are exercised on the manifest's real `owned` flags.
+        let exposed = crate::config::ShimSettings {
+            expose: vec!["extra".to_string()],
+            ..Default::default()
+        };
+        assert!(crate::shim::shim_is_enabled_for(
+            &exposed,
+            "conda:reviewmeta",
+            "extra",
+            false
+        ));
+        let trimmed = crate::config::ShimSettings {
+            exclude: vec!["metacmd".to_string()],
+            ..Default::default()
+        };
+        assert!(!crate::shim::shim_is_enabled_for(
+            &trimmed,
+            "conda:reviewmeta",
+            "metacmd",
+            true
+        ));
+
+        // Drive the real shim layer over the finalized prefix: generation,
+        // routing and reclamation. A `bin/README` (0644) on the main package
+        // must not stop the component command from being published and routed.
+        let ctx = test_ctx(temporary.path());
+        let (generated, owners) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &settings);
+        assert_eq!(
+            generated,
+            vec!["metacmd".to_string()],
+            "only the component command gets a default shim"
+        );
+        let expected_target = prefix.join(command_path("metacmd"));
+        assert_eq!(
+            owners
+                .get("metacmd")
+                .and_then(|candidates| candidates.first())
+                .map(|candidate| candidate.absolute_path()),
+            Some(expected_target.clone()),
+            "the shim routes `metacmd` to the component's own file"
+        );
+        for withheld in ["extra", "othertool", "reviewmeta"] {
+            assert!(
+                !owners.contains_key(withheld),
+                "`{withheld}` is not routed by the default shim layer"
+            );
+            assert!(
+                !ctx.dirs.shims().join(withheld).exists(),
+                "`{withheld}` must not get a default shim"
+            );
+        }
+        assert!(ctx.dirs.shims().join("metacmd").exists());
+        #[cfg(unix)]
+        {
+            let routed = routed_target(&ctx, "conda:reviewmeta", "1.0.0", "metacmd");
+            assert_eq!(routed, expected_target);
+            let (code, stdout) = run_routed(&routed);
+            assert_eq!(code, Some(0), "the routed component command must run");
+            assert!(
+                stdout.contains("reviewmeta-metacmd"),
+                "the shim runs the component's own program: {stdout}"
+            );
+        }
+        // Reclamation uses the same generated shape, so `reshim` can drop it.
+        assert!(
+            crate::shim::remove_managed_shim(&ctx.dirs, "metacmd").unwrap(),
+            "the generated shim is recognised for removal"
+        );
+        assert!(!ctx.dirs.shims().join("metacmd").exists());
+
+        // `expose` recovers one withheld closure command through the same
+        // generation and routing path, without widening the other withheld
+        // names. `exclude` then reclaims the owned command.
+        let (exposed_generated, exposed_owners) =
+            shim_layer(&ctx, &manifest, "conda:reviewmeta", &exposed);
+        assert!(
+            exposed_generated.contains(&"extra".to_string()),
+            "`expose` adds the withheld command: {exposed_generated:?}"
+        );
+        assert_eq!(
+            exposed_owners
+                .get("extra")
+                .and_then(|candidates| candidates.first())
+                .map(|candidate| candidate.absolute_path()),
+            Some(prefix.join(command_path("extra"))),
+            "the exposed command routes to the prefix"
+        );
+        for withheld in ["othertool", "reviewmeta"] {
+            assert!(!exposed_owners.contains_key(withheld));
+            assert!(!ctx.dirs.shims().join(withheld).exists());
+        }
+        assert!(crate::shim::remove_managed_shim(&ctx.dirs, "extra").unwrap());
+        assert!(crate::shim::remove_managed_shim(&ctx.dirs, "metacmd").unwrap());
+        let (trimmed_generated, _) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &trimmed);
+        assert!(
+            trimmed_generated.is_empty(),
+            "`exclude` reclaims the only owned command: {trimmed_generated:?}"
+        );
+        assert!(!ctx.dirs.shims().join("metacmd").exists());
+    }
+
+    /// The capture runs immediately after each package unpacks, so reversing
+    /// the closure must not change the recorded ownership.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_ownership_does_not_depend_on_extraction_order() {
+        let (main, core, extra, otherdep) = family_fixture();
+        let forward = tempfile::tempdir().unwrap();
+        let (_, forward_locator) = materialize_fixture(
+            forward.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&main, &core, &extra, &otherdep],
+        )
+        .await;
+        let reverse = tempfile::tempdir().unwrap();
+        let (_, reverse_locator) = materialize_fixture(
+            reverse.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&otherdep, &extra, &core, &main],
+        )
+        .await;
+
+        assert!(owned_paths(forward_locator.install_root()).is_some());
+        assert_eq!(
+            owned_paths(forward_locator.install_root()),
+            owned_paths(reverse_locator.install_root())
+        );
+
+        // The order must not change what the shim layer publishes or routes
+        // either, not just the recorded path list.
+        finalize_conda_install(&forward_locator).unwrap();
+        finalize_conda_install(&reverse_locator).unwrap();
+        let forward_manifest = DynamicToolManifest::load(forward_locator.install_root()).unwrap();
+        let reverse_manifest = DynamicToolManifest::load(reverse_locator.install_root()).unwrap();
+        let bins_of = |manifest: &DynamicToolManifest| -> Vec<(String, String, bool)> {
+            manifest
+                .bins
+                .iter()
+                .map(|bin| (bin.name.clone(), bin.path.clone(), bin.owned))
+                .collect()
+        };
+        let forward_bins = bins_of(&forward_manifest);
+        assert_eq!(forward_bins, bins_of(&reverse_manifest));
+        assert_eq!(
+            forward_bins,
+            vec![
+                ("extra".to_string(), command_path("extra"), false),
+                ("metacmd".to_string(), command_path("metacmd"), true),
+                ("othertool".to_string(), command_path("othertool"), false),
+                ("reviewmeta".to_string(), command_path("reviewmeta"), false),
+            ],
+            "the manifest records the same routed targets and ownership in either order"
+        );
+
+        let settings = crate::config::ShimSettings::default();
+        let forward_ctx = test_ctx(forward.path());
+        let reverse_ctx = test_ctx(reverse.path());
+        let (forward_generated, forward_owners) = shim_layer(
+            &forward_ctx,
+            &forward_manifest,
+            "conda:reviewmeta",
+            &settings,
+        );
+        let (reverse_generated, reverse_owners) = shim_layer(
+            &reverse_ctx,
+            &reverse_manifest,
+            "conda:reviewmeta",
+            &settings,
+        );
+        assert_eq!(forward_generated, reverse_generated);
+        assert_eq!(forward_generated, vec!["metacmd".to_string()]);
+        let target = |owners: &BTreeMap<String, Vec<crate::inventory::BinOwnerCandidate>>| {
+            owners
+                .get("metacmd")
+                .and_then(|candidates| candidates.first())
+                .map(|candidate| {
+                    candidate
+                        .absolute_path()
+                        .strip_prefix(&candidate.install_root)
+                        .unwrap()
+                        .to_path_buf()
+                })
+        };
+        assert_eq!(target(&forward_owners), target(&reverse_owners));
+        assert_eq!(
+            target(&forward_owners),
+            Some(std::path::PathBuf::from(command_path("metacmd")))
+        );
+
+        // Both orders generate the same shim, route it to the same program and
+        // reclaim it the same way. The routed run proves the target is the
+        // component's own executable, not a closure name that merely exists.
+        for ctx in [&forward_ctx, &reverse_ctx] {
+            assert!(ctx.dirs.shims().join("metacmd").exists());
+        }
+        #[cfg(unix)]
+        {
+            for ctx in [&forward_ctx, &reverse_ctx] {
+                let routed = routed_target(ctx, "conda:reviewmeta", "1.0.0", "metacmd");
+                let (code, stdout) = run_routed(&routed);
+                assert_eq!(code, Some(0), "the routed component command must run");
+                assert!(
+                    stdout.contains("reviewmeta-metacmd"),
+                    "the shim runs the component's own program: {stdout}"
+                );
+            }
+        }
+        for ctx in [&forward_ctx, &reverse_ctx] {
+            assert!(
+                crate::shim::remove_managed_shim(&ctx.dirs, "metacmd").unwrap(),
+                "the generated shim is recognised for removal"
+            );
+            assert!(!ctx.dirs.shims().join("metacmd").exists());
+        }
+    }
+
+    /// A package that ships a command of its own is not widened: the
+    /// component's command stays in the manifest but is not owned.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_does_not_widen_a_package_that_has_its_own_command() {
+        let main = FixturePackage {
+            name: "postgresql",
+            version: "16.16",
+            depends: vec!["postgresql-core >=16.16".to_string()],
+            files: vec![(
+                command_path("postgres"),
+                b"#!/bin/sh\necho postgres-main\n".to_vec(),
+                0o755,
+            )],
+            include_paths_json: true,
+        };
+        let component = FixturePackage {
+            name: "postgresql-core",
+            version: "16.16",
+            depends: Vec::new(),
+            files: vec![(command_path("pgcomponent"), b"#!/bin/sh\n".to_vec(), 0o755)],
+            include_paths_json: true,
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let (_, locator) = materialize_fixture(
+            temporary.path(),
+            "conda:postgresql",
+            "16.16",
+            &[&main, &component],
+        )
+        .await;
+        let prefix = locator.install_root();
+        assert_eq!(
+            owned_paths(prefix),
+            Some(vec![command_path("postgres")]),
+            "a package with a command of its own keeps exactly its own paths"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        let manifest = DynamicToolManifest::load(prefix).unwrap();
+        let bins: Vec<(String, bool)> = manifest
+            .bins
+            .iter()
+            .map(|bin| (bin.name.clone(), bin.owned))
+            .collect();
+        assert_eq!(
+            bins,
+            vec![
+                ("pgcomponent".to_string(), false),
+                ("postgres".to_string(), true),
+            ]
+        );
+
+        // The control case: a main package that really does have an executable
+        // command keeps exactly that command. The component's command is
+        // listed but never routed.
+        let ctx = test_ctx(temporary.path());
+        let settings = crate::config::ShimSettings::default();
+        let (generated, owners) = shim_layer(&ctx, &manifest, "conda:postgresql", &settings);
+        assert_eq!(generated, vec!["postgres".to_string()]);
+        let expected_target = prefix.join(command_path("postgres"));
+        assert_eq!(
+            owners
+                .get("postgres")
+                .and_then(|candidates| candidates.first())
+                .map(|candidate| candidate.absolute_path()),
+            Some(expected_target.clone())
+        );
+        assert!(!owners.contains_key("pgcomponent"));
+        assert!(!ctx.dirs.shims().join("pgcomponent").exists());
+        #[cfg(unix)]
+        {
+            let routed = routed_target(&ctx, "conda:postgresql", "16.16", "postgres");
+            assert_eq!(routed, expected_target);
+            let (code, stdout) = run_routed(&routed);
+            assert_eq!(code, Some(0));
+            assert!(stdout.contains("postgres-main"), "{stdout}");
+        }
+    }
+
+    /// Never seeing the requested package is `Unknown`: no record is written,
+    /// and the reader keeps its whole-prefix fallback.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_without_the_main_record_stays_unknown() {
+        let (_, _, extra, otherdep) = family_fixture();
+        let temporary = tempfile::tempdir().unwrap();
+        let (_, locator) = materialize_fixture(
+            temporary.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&otherdep, &extra],
+        )
+        .await;
+        assert_eq!(
+            owned_paths(locator.install_root()),
+            None,
+            "a closure that never unpacks the requested package cannot report ownership"
+        );
+
+        // Unknown keeps the old whole-prefix fallback: with no record at all,
+        // every command in the prefix is treated as the package's own, so the
+        // shim layer publishes them all.
+        finalize_conda_install(&locator).unwrap();
+        let manifest = DynamicToolManifest::load(locator.install_root()).unwrap();
+        for name in ["extra", "othertool", "reviewmeta"] {
+            let bin = manifest
+                .bins
+                .iter()
+                .find(|bin| bin.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is in the prefix"));
+            assert!(bin.owned, "Unknown treats `{name}` as owned");
+        }
+        let ctx = test_ctx(temporary.path());
+        let settings = crate::config::ShimSettings::default();
+        let (generated, owners) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &settings);
+        for name in ["extra", "othertool", "reviewmeta"] {
+            assert!(
+                generated.contains(&name.to_string()),
+                "Unknown generates a shim for `{name}`"
+            );
+            assert!(
+                owners.contains_key(name),
+                "Unknown routes `{name}` to the prefix"
+            );
+        }
+    }
+
+    /// Seeing the package but finding no usable `info/paths.json` is
+    /// `Known(empty)`, not `Unknown`: the package was matched, so the answer is
+    /// "it owns nothing", which must not fall back to the whole prefix. A
+    /// non-family dependency's command in the same prefix stays withheld.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_without_the_package_paths_records_known_empty() {
+        let (_, _, _, otherdep) = family_fixture();
+        let main = FixturePackage {
+            name: "reviewmeta",
+            version: "1.0.0",
+            depends: vec!["otherdep >=1.0.0".to_string()],
+            files: vec![(
+                "share/doc/reviewmeta/README".to_string(),
+                b"doc".to_vec(),
+                0o644,
+            )],
+            include_paths_json: false,
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let (_, locator) = materialize_fixture(
+            temporary.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&main, &otherdep],
+        )
+        .await;
+        assert_eq!(
+            owned_paths(locator.install_root()),
+            Some(Vec::new()),
+            "a matched package without paths.json is a determinate empty answer"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        let manifest = DynamicToolManifest::load(locator.install_root()).unwrap();
+        for name in ["othertool", "reviewmeta"] {
+            let bin = manifest
+                .bins
+                .iter()
+                .find(|bin| bin.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is in the prefix"));
+            assert!(
+                !bin.owned,
+                "Known(empty) withholds `{name}`, unlike the Unknown fallback"
+            );
+        }
+        let ctx = test_ctx(temporary.path());
+        let settings = crate::config::ShimSettings::default();
+        let (generated, owners) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &settings);
+        assert!(
+            generated.is_empty(),
+            "Known(empty) publishes no shim: {generated:?}"
+        );
+        assert!(owners.is_empty(), "Known(empty) routes nothing: {owners:?}");
+    }
+
+    /// The same record-less main package, but with the non-family dependency
+    /// unpacked first. The capture has to read the main package's own archive:
+    /// reading the shared prefix would pick up `otherdep`'s record and publish
+    /// its commands as the main package's own.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_without_the_main_record_does_not_inherit_the_previous_package() {
+        let (_, _, _, otherdep) = family_fixture();
+        let main = FixturePackage {
+            name: "reviewmeta",
+            version: "1.0.0",
+            depends: vec!["otherdep >=1.0.0".to_string()],
+            files: vec![(
+                "share/doc/reviewmeta/README".to_string(),
+                b"doc".to_vec(),
+                0o644,
+            )],
+            include_paths_json: false,
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        // `otherdep` unpacks first, so its `info/paths.json` is what a
+        // prefix-reading capture would find when the main package lands.
+        let (_, locator) = materialize_fixture(
+            temporary.path(),
+            "conda:reviewmeta",
+            "1.0.0",
+            &[&otherdep, &main],
+        )
+        .await;
+        let prefix = locator.install_root();
+        assert_eq!(
+            owned_paths(prefix),
+            Some(Vec::new()),
+            "a record-less main package owns nothing, not the previous package's files"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        let manifest = DynamicToolManifest::load(prefix).unwrap();
+        for name in ["othertool", "reviewmeta"] {
+            let bin = manifest
+                .bins
+                .iter()
+                .find(|bin| bin.name == name)
+                .unwrap_or_else(|| panic!("`{name}` is in the prefix"));
+            assert!(
+                !bin.owned,
+                "`{name}` belongs to otherdep and must stay withheld"
+            );
+        }
+        let ctx = test_ctx(temporary.path());
+        let settings = crate::config::ShimSettings::default();
+        let (generated, owners) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &settings);
+        assert!(
+            generated.is_empty(),
+            "Known(empty) publishes no shim: {generated:?}"
+        );
+        assert!(owners.is_empty(), "Known(empty) routes nothing: {owners:?}");
+    }
+
+    /// A direct component that omits `info/paths.json` contributes nothing,
+    /// even when an unrelated dependency was unpacked first. Reading the shared
+    /// prefix here would hand the component that dependency's record, and the
+    /// metapackage would publish commands it does not own.
+    #[cfg(feature = "install")]
+    #[tokio::test]
+    async fn materialize_without_a_component_record_does_not_inherit_the_previous_package() {
+        let (main, _, _, _) = family_fixture();
+        let component = FixturePackage {
+            name: "reviewmeta-core",
+            version: "1.0.0",
+            depends: Vec::new(),
+            files: vec![(command_path("metacmd"), b"#!/bin/sh\n".to_vec(), 0o755)],
+            include_paths_json: false,
+        };
+        let otherdep = FixturePackage {
+            name: "zzother",
+            version: "1.0.0",
+            depends: Vec::new(),
+            files: vec![
+                (command_path("othertool"), b"#!/bin/sh\n".to_vec(), 0o755),
+                (command_path("reviewmeta"), b"#!/bin/sh\n".to_vec(), 0o755),
+            ],
+            include_paths_json: true,
+        };
+        for packages in [
+            [&otherdep, &component, &main],
+            [&component, &otherdep, &main],
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            let (_, locator) =
+                materialize_fixture(temporary.path(), "conda:reviewmeta", "1.0.0", &packages).await;
+            let prefix = locator.install_root();
+            assert_eq!(
+                owned_paths(prefix),
+                Some(vec![
+                    "bin/README".to_string(),
+                    "share/doc/reviewmeta/README".to_string(),
+                ]),
+                "only the main package's own paths are owned"
+            );
+
+            finalize_conda_install(&locator).unwrap();
+            let manifest = DynamicToolManifest::load(prefix).unwrap();
+            for name in ["metacmd", "othertool", "reviewmeta"] {
+                let bin = manifest
+                    .bins
+                    .iter()
+                    .find(|bin| bin.name == name)
+                    .unwrap_or_else(|| panic!("`{name}` is in the prefix"));
+                assert!(
+                    !bin.owned,
+                    "`{name}` must stay withheld: the record-less component owns nothing"
+                );
+            }
+            let ctx = test_ctx(temporary.path());
+            let settings = crate::config::ShimSettings::default();
+            let (generated, owners) = shim_layer(&ctx, &manifest, "conda:reviewmeta", &settings);
+            assert!(
+                generated.is_empty(),
+                "no default shim is generated: {generated:?}"
+            );
+            assert!(owners.is_empty(), "nothing is routed: {owners:?}");
+        }
+    }
+
+    /// The archive reader understands both conda layouts. Real conda-forge
+    /// packages are `.conda`, whose `info/paths.json` lives in a separate
+    /// `info-*.tar.zst` member; the fixture archives elsewhere in this module
+    /// are `.tar.bz2`, so this covers the other member layout directly.
+    #[cfg(feature = "install")]
+    #[test]
+    fn the_paths_record_is_read_from_a_dot_conda_archive_too() {
+        use rattler_conda_types::compression_level::CompressionLevel;
+
+        let staging = tempfile::tempdir().unwrap();
+        let base = staging.path();
+        let info = base.join("info");
+        std::fs::create_dir_all(&info).unwrap();
+        std::fs::write(
+            info.join("index.json"),
+            r#"{"name":"reviewconda","version":"1.0.0","build":"h0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            info.join("paths.json"),
+            r#"{"paths_version":1,"paths":[{"_path":"bin/reviewcmd","path_type":"hardlink"}]}"#,
+        )
+        .unwrap();
+        let paths = vec![info.join("index.json"), info.join("paths.json")];
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        rattler_package_streaming::write::write_conda_package(
+            &mut bytes,
+            base,
+            &paths,
+            CompressionLevel::Default,
+            None,
+            "reviewconda-1.0.0-h0",
+            None,
+            None,
+        )
+        .unwrap();
+        let archive = base.join("reviewconda-1.0.0-h0.conda");
+        std::fs::write(&archive, bytes.into_inner()).unwrap();
+
+        assert_eq!(
+            read_archive_package_paths(&archive),
+            vec!["bin/reviewcmd".to_string()]
+        );
+    }
+
+    /// The legacy reinstall path end to end: an old install recorded only the
+    /// main package's paths, so every command in the shared prefix is withheld;
+    /// after a reinstall writes the merged record, the direct components'
+    /// commands become owned and the shim predicate enables them.
+    ///
+    /// This drives `finalize_conda_install`, which is what turns the record into
+    /// the manifest the shim layer reads. Comparing path arrays alone would not
+    /// show that the two records produce different published sets.
+    #[cfg(feature = "install")]
+    #[test]
+    fn a_legacy_main_only_record_withholds_components_until_a_reinstall_merges_them() {
+        use rattler_conda_types::{PackageName, PackageRecord, RepoDataRecord, Version};
+        use std::str::FromStr as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temporary.path());
+        let mut package = PackageRecord::new(
+            PackageName::from_str("mysql").unwrap(),
+            Version::from_str("8.0.33").unwrap(),
+            "h0".to_string(),
+        );
+        package.depends = vec![
+            "mysql-server >=8.0.33".to_string(),
+            "mysql-client >=8.0.33".to_string(),
+        ];
+        package.sha256 = Some([3u8; 32].into());
+        let record = RepoDataRecord {
+            package_record: package,
+            identifier: rattler_conda_types::package::DistArchiveIdentifier::from_str(
+                "mysql-8.0.33-h0.conda",
+            )
+            .unwrap(),
+            url: url::Url::parse(
+                "https://conda.anaconda.org/conda-forge/linux-64/mysql-8.0.33-h0.conda",
+            )
+            .unwrap(),
+            channel: None,
+        };
+        let tv = ToolVersion::new("conda:mysql", "8.0.33");
+        let locator = conda_install_locator(&ctx, "conda:mysql", &tv, &[record]).unwrap();
+        let root = locator.install_root().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+
+        // The commands the components installed into the shared prefix.
+        for name in ["mysql", "mysqladmin", "mysqld"] {
+            let relative = command_path(name);
+            let path = root.join(&relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // An install from before the component rule captured only the requested
+        // package's own files. For `mysql` those are non-bin paths, so the
+        // record is non-empty while naming no command -- the legacy state.
+        write_owned_paths(
+            &root,
+            &Ownership::Known(vec![
+                "share/doc/mysql/README".to_string(),
+                "share/man/man1/mysql.1".to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            owned_bin_names(&root),
+            Some(Vec::new()),
+            "the legacy record names no command"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        assert!(root.join(".osdk-complete").is_file());
+        let before = DynamicToolManifest::load(&root).unwrap();
+        assert_eq!(before.bins.len(), 3);
+        for bin in &before.bins {
+            assert!(
+                !bin.owned,
+                "the legacy manifest withholds `{}` because the record never named it",
+                bin.name
+            );
+        }
+        // The legacy prefix through the real shim layer: nothing is generated
+        // or routed even though the commands exist on disk.
+        let settings = crate::config::ShimSettings::default();
+        let (legacy_generated, legacy_owners) = shim_layer(&ctx, &before, "conda:mysql", &settings);
+        assert!(
+            legacy_generated.is_empty(),
+            "the legacy manifest publishes nothing: {legacy_generated:?}"
+        );
+        assert!(
+            legacy_owners.is_empty(),
+            "the legacy manifest routes nothing: {legacy_owners:?}"
+        );
+
+        // A forced reinstall captures the direct components too and merges their
+        // commands into the same record.
+        write_owned_paths(
+            &root,
+            &Ownership::Known(vec![
+                "share/doc/mysql/README".to_string(),
+                "share/man/man1/mysql.1".to_string(),
+                command_path("mysql"),
+                command_path("mysqladmin"),
+                command_path("mysqld"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            owned_bin_names(&root),
+            Some(vec![
+                "mysql".to_string(),
+                "mysqladmin".to_string(),
+                "mysqld".to_string()
+            ]),
+            "the merged record names the component commands"
+        );
+
+        finalize_conda_install(&locator).unwrap();
+        assert!(root.join(".osdk-complete").is_file());
+        let after = DynamicToolManifest::load(&root).unwrap();
+        let owned: BTreeMap<&str, bool> = after
+            .bins
+            .iter()
+            .map(|bin| (bin.name.as_str(), bin.owned))
+            .collect();
+        let settings = crate::config::ShimSettings::default();
+        for name in ["mysql", "mysqladmin", "mysqld"] {
+            assert_eq!(owned.get(name), Some(&true), "`{name}` must become owned");
+            assert!(
+                crate::shim::shim_is_enabled_for(&settings, "conda:mysql", name, true),
+                "`{name}` must be enabled once it is owned"
+            );
+        }
+        // The same prefix through the shim layer now generates and routes all
+        // three, and `exclude` reclaims one.
+        let (generated, owners) = shim_layer(&ctx, &after, "conda:mysql", &settings);
+        assert_eq!(
+            generated,
+            vec![
+                "mysql".to_string(),
+                "mysqladmin".to_string(),
+                "mysqld".to_string()
+            ]
+        );
+        for name in ["mysql", "mysqladmin", "mysqld"] {
+            assert_eq!(
+                owners
+                    .get(name)
+                    .and_then(|candidates| candidates.first())
+                    .map(|candidate| candidate.absolute_path()),
+                Some(root.join(command_path(name))),
+                "`{name}` routes to the reinstalled prefix"
+            );
+        }
+        let excluded = crate::config::ShimSettings {
+            exclude: vec!["mysqladmin".to_string()],
+            ..Default::default()
+        };
+        assert!(crate::shim::remove_managed_shim(&ctx.dirs, "mysqladmin").unwrap());
+        let (excluded_generated, _) = shim_layer(&ctx, &after, "conda:mysql", &excluded);
+        assert_eq!(
+            excluded_generated,
+            vec!["mysql".to_string(), "mysqld".to_string()]
+        );
+        assert!(!ctx.dirs.shims().join("mysqladmin").exists());
+    }
+
+    /// The ownership-empty warning names a command the user asked for, not an
+    /// unrelated closure tool. `conda:mysql`'s withheld set starts with
+    /// `c_rehash`, an OpenSSL helper; the `mysql*` commands are the useful
+    /// example. See docs/bugs/006.
+    #[test]
+    fn the_empty_ownership_warning_names_a_related_command() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = temporary.path();
+        let identity = InstallIdentity::new(
+            "conda:mysql",
+            "8.0.33",
+            "linux-64",
+            InstallScope::Isolated,
+            &BTreeMap::new(),
+            Vec::new(),
+            BTreeMap::from([("artifact-file".to_string(), "mysql.conda".to_string())]),
+        )
+        .unwrap();
+        let mut manifest = DynamicToolManifest::from_identity(identity).unwrap();
+        for name in ["c_rehash", "mysql", "mysqladmin", "mysqld"] {
+            manifest.bins.push(DynamicToolBin {
+                name: name.to_string(),
+                path: format!("bin/{name}"),
+                owned: false,
+            });
+        }
+        manifest.write_atomic(prefix).unwrap();
+
+        assert_eq!(withheld_example(prefix, "mysql"), Some("mysql".to_string()));
+        // No related name: the caller keeps its placeholder rather than
+        // offering `c_rehash`.
+        assert_eq!(withheld_example(prefix, "clang"), None);
+    }
+
+    /// The empty-ownership warning must point at the layer that selected the
+    /// tool: a global selection needs `-g`, or the hint writes into a project
+    /// config and stops working outside that project. `where -g` is npm-only,
+    /// so the warning reads the merged entry's provenance. See docs/bugs/008.
+    #[test]
+    fn the_empty_ownership_hint_follows_the_selecting_scope() {
+        let temporary = tempfile::tempdir().unwrap();
+        let user = temporary.path().join("config.toml");
+        std::fs::write(&user, "[tools]\n\"conda:m2-base\" = \"2022.6.1\"\n").unwrap();
+        let global = crate::config::Config::load(&user, temporary.path()).unwrap();
+        assert_eq!(
+            expose_command_hint(&global, "conda:m2-base", "make"),
+            "osdk config set -g shims.conda:m2-base.expose \"make\""
+        );
+
+        let project = temporary.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("osdk.toml"),
+            "[tools]\n\"conda:m2-base\" = \"2022.6.1\"\n",
+        )
+        .unwrap();
+        let scoped = crate::config::Config::load(&user, &project).unwrap();
+        assert_eq!(
+            expose_command_hint(&scoped, "conda:m2-base", "make"),
+            "osdk config set shims.conda:m2-base.expose \"make\""
+        );
+    }
+
+    /// Recorded paths are normalized when captured, so a record written on one
+    /// platform is readable on the other.
+    #[cfg(feature = "install")]
+    #[test]
+    fn recorded_paths_are_normalized_to_forward_slashes() {
+        let content = br#"{"paths":[{"_path":"Library\\bin\\mysql.exe"},{"_path":"bin/mysql"}]}"#;
+        assert_eq!(
+            parse_package_paths(content),
+            vec!["Library/bin/mysql.exe".to_string(), "bin/mysql".to_string()]
+        );
+    }
+
+    /// The published-command safety boundary is unchanged for family commands:
+    /// a symlink that resolves outside the prefix is refused, and the failed
+    /// install root is removed.
+    #[cfg(feature = "install")]
+    #[test]
+    fn a_published_command_that_escapes_the_prefix_is_refused() {
+        use rattler_conda_types::{PackageName, PackageRecord, RepoDataRecord, Version};
+        use std::str::FromStr as _;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temporary.path());
+        let mut package = PackageRecord::new(
+            PackageName::from_str("mysql").unwrap(),
+            Version::from_str("8.0.33").unwrap(),
+            "h0".to_string(),
+        );
+        package.depends = vec!["mysql-server >=8.0.33".to_string()];
+        package.sha256 = Some([1u8; 32].into());
+        let record = RepoDataRecord {
+            package_record: package,
+            identifier: rattler_conda_types::package::DistArchiveIdentifier::from_str(
+                "mysql-8.0.33-h0.conda",
+            )
+            .unwrap(),
+            url: url::Url::parse(
+                "https://conda.anaconda.org/conda-forge/linux-64/mysql-8.0.33-h0.conda",
+            )
+            .unwrap(),
+            channel: None,
+        };
+        let tv = ToolVersion::new("conda:mysql", "8.0.33");
+        let locator = conda_install_locator(&ctx, "conda:mysql", &tv, &[record]).unwrap();
+        let root = locator.install_root().to_path_buf();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let outside = temporary.path().join("outside-mysqld");
+        std::fs::write(&outside, b"payload").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bin = if cfg!(windows) {
+            root.join("Library").join("bin")
+        } else {
+            root.join("bin")
+        };
+        std::fs::create_dir_all(&bin).unwrap();
+        let file = if cfg!(windows) {
+            "mysqld.exe"
+        } else {
+            "mysqld"
+        };
+        let link = bin.join(file);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&outside, &link).is_err() {
+            // Unprivileged Windows cannot create symlinks; the escape check
+            // itself is platform-independent.
+            return;
+        }
+
+        write_owned_paths(
+            &root,
+            &Ownership::Known(vec![format!("{}/{file}", test_bin_prefix())]),
+        )
+        .unwrap();
+
+        let error = finalize_conda_install(&locator).unwrap_err();
+        assert!(error.to_string().contains("resolves outside"), "{error}");
+        assert!(!root.exists(), "a failed finalize must remove the root");
     }
 
     /// A channel is a remote party. The archive name becomes a path under the

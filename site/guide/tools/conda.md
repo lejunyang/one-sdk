@@ -148,15 +148,59 @@ shim。用它取回一个命令，等于同时声明「其余工具都不要」�
 [控制哪些命令进 PATH](../basics/path-control)。
 :::
 
-元包尤其需要 `expose`。`conda:m2-base` 这类包自身只装几个文件、不拥有 prefix 里的
-任何命令，所以默认一个 shim 都不生成：
+元包分两种。`conda:mysql` 自身不拥有任何命令，但它直接依赖的 `mysql-server` 和
+`mysql-client` 以 `mysql-` 开头，所以 `mysqld`、`mysql`、`mysqladmin` 默认发布，装完
+即可直接调用。规则只看当前 solved 主包的直接 `depends`：不递归闭包、不按包名特判、
+不扫描 prefix 文件名，`with` 额外包也不算资格来源。`conda:m2-base` 依赖的
+`m2-coreutils` 不以 `m2-base-` 开头，不会因此发布。
+
+没有同前缀子包的元包（如 `conda:m2-base`）自身只装几个文件、不拥有 prefix 里的任何
+命令，所以默认一个 shim 都不生成，需要按需 `expose`：
 
 ```bash
 osdk config set shims.conda:m2-base.expose "make,sh,bash,tr,awk"
 osdk reshim
 ```
 
-这样 `make` 可以直接调用，而没列出的 `ls`、`test` 不会盖住 Windows 同名命令。
+这样 `make` 可以直接调用，而没列出的 `ls`、`test` 不会盖住 Windows 同名命令。若这个
+工具是用 `osdk use -g` 全局安装的，取回时给 `config set` 加 `-g`，否则写进项目配置
+对全局安装不生效：
+
+```bash
+osdk config set -g shims.conda:m2-base.expose "make,sh,bash,tr,awk"
+osdk reshim
+```
+
+请求包自己已经有命令时（`postgresql`、`ruff`）不会被扩展，行为与以前一致。
+
+旧版本装的 `conda:mysql` 没有保存子包归属与主包直接依赖，无法原地补写。需要最小重装
+一次，原有的 `expose` / `exclude` 配置会保留。
+
+重装命令继承的是**当前生效**的 `[tools]` 条目：`@8.0.33` 只固定版本，不固定 `channels`
+和 `with`。项目配置里的同名条目会覆盖全局条目，所以离开原作用域或换过一组安装选项时，
+简写 `osdk install --force conda:mysql@8.0.33` 会装成另一个身份，原全局 prefix 的归属仍
+是旧的。重装前先从原选择的 `[tools]` 条目（`osdk config path` 给出用户配置路径）或该
+prefix 的 `.osdk-install.json` 里 `identity.material_options` 读出原来的 `channels` /
+`with`，存在项目覆盖或一次性选项时显式带进请求：
+
+```bash
+osdk install --force "conda:mysql[channels='conda-forge',with='ruff']@8.0.33"
+osdk reshim
+```
+
+省略某个字段只在**当前作用域的继承值同样缺失**时才成立。原安装没有 `with`、当前项目却
+写了 `with = "jq"` 时，显式请求仍会继承 `jq`，装成的还是另一个身份。这种情况先离开带该
+工具项目覆盖的目录（回到原选择的作用域，或任何不含该项目条目的目录）再重装。不要用
+`with=''` 清空：空 `with` 会被配置校验当作笔误拒绝。
+
+只有在默认频道、没有 `with`、当前作用域也没有覆盖该工具时，才可以直接写
+`osdk install --force conda:mysql@8.0.33`。在原选择的作用域里执行重装，并在同一作用域
+确认入口已发布并可直接运行：
+
+```bash
+osdk where --bins conda:mysql
+mysqld --version
+```
 
 三个列表都支持 `*` 和 `?` 通配，`exclude` 最后生效，所以可以先放宽再收窄。这套规则
 对所有 backend 通用，不是 conda 专有的。
@@ -172,9 +216,12 @@ osdk config unset shims.conda:clang.expose              # 恢复默认
 `shims` 设置不需要信任：它只决定哪些命令生成 shim，不执行任何代码。需要信任的键见
 [哪些键需要信任](../config/trust#哪些键需要信任)。
 
-::: tip 没有 paths.json 时会怎样
-少数包不提供这份清单。这时 osdk 会导出整个 prefix 的命令，而不是一个都不导出——
-多几个命令是可以再收窄的，一个都没有则会让安装直接失效。
+::: tip 归属记录缺失与为空不是一回事
+回读一个已安装 prefix 时，缺少 osdk 自己写的 `.osdk-conda-paths.json` 才算归属未知：
+这时按旧策略导出整个 prefix 的命令，而不是一个都不导出——多几个命令可以再收窄。
+安装时已匹配主包、但包内 `info/paths.json` 缺失或无法解析，是另一种情况：归属已知为
+空（`Known(empty)`），包本身没有命令，元包按上面的直接子包规则处理，没有匹配子包就
+保持空集，不会退回整个 prefix。记录存在但为空同样表示归属已知、没有命令。
 :::
 
 ## 生命周期命令

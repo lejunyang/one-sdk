@@ -282,7 +282,7 @@ pub fn bin_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
-                if !looks_like_library(&path) && is_executable(&path) {
+                if is_published_command_file(&path) {
                     if let Some(stem) = exe_stem(&path) {
                         names.insert(stem);
                     }
@@ -291,6 +291,17 @@ pub fn bin_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
         }
     }
     names.into_iter().collect()
+}
+
+/// Whether a concrete file found under a bin directory is a published command.
+///
+/// One predicate for every caller that has a real path: the directory scan, a
+/// backend's ownership capture and anything else deciding what to publish must
+/// not disagree about what counts as a command. Judging a *name* without a file
+/// (a package manifest of paths) is a different question; see
+/// [`has_executable_extension`].
+pub(crate) fn is_published_command_file(path: &std::path::Path) -> bool {
+    !looks_like_library(path) && is_executable(path)
 }
 
 #[cfg(unix)]

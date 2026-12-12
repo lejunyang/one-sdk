@@ -266,6 +266,51 @@ fn print_overridden(lines: &[String]) {
     }
 }
 
+/// Which withheld command `where --bins` should name in its recovery hint.
+///
+/// A conda prefix holds the whole solved closure, so the first withheld name is
+/// usually an unrelated dependency's tool: `conda:mysql` would offer `c_rehash`,
+/// an OpenSSL helper the user never asked for. Prefer a name that shares the
+/// requested package's prefix -- for `mysql` those are the `mysql*` commands its
+/// components own -- and fall back to a placeholder instead of naming something
+/// unrelated. Other backends keep the first withheld name; their installs hold
+/// one tool, not a closure.
+fn withheld_example<'a>(tool: &str, names: &'a [&str]) -> &'a str {
+    let Some(package) = tool.strip_prefix("conda:") else {
+        return names.first().copied().unwrap_or("<command>");
+    };
+    names
+        .iter()
+        .copied()
+        .find(|name| name.starts_with(package))
+        .unwrap_or("<command>")
+}
+
+/// Whether the effective declaration for `tool` came from the user config.
+///
+/// A recovery hint has to write to the same layer that selected the version: a
+/// globally installed tool recovered with a project-level `config set` looks
+/// fixed only while inside that project. The `where -g` flag cannot answer
+/// this -- it is npm-only -- so read the provenance of the merged entry.
+fn selected_from_user_config(config: &osdk_core::config::Config, tool: &str) -> bool {
+    matches!(
+        config.tool_origin(tool),
+        Some(osdk_core::config::ToolConfigOrigin::GlobalConfig(_))
+    )
+}
+
+/// The recovery hint for a withheld command, scoped to the selecting layer.
+fn expose_hint(config: &osdk_core::config::Config, tool: &str, example: &str) -> String {
+    format!(
+        "  expose one with `osdk config set {}shims.{tool}.expose \"{example}\"`",
+        if selected_from_user_config(config, tool) {
+            "-g "
+        } else {
+            ""
+        }
+    )
+}
+
 pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()> {
     let explicit_spec = requested_spec_literal(&tool).is_some();
     if !explicit_spec && !global && osdk_core::execution::enabled(&app.ctx) {
@@ -450,10 +495,19 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
             // `include` is an allowlist over every tool, so the old advice
             // recovered one command by withholding all the others -- 646 shims
             // down to zero (docs/bugs/008).
+            //
+            // The scope of the command has to match the scope of the
+            // declaration that selected this version. A globally installed tool
+            // recovered by a project-level `config set` looks fixed until you
+            // leave the project, where the global selection still has no entry
+            // (docs/bugs/008).
             println!(
-                "  expose one with `osdk config set shims.{}.expose \"{}\"`",
-                backend.id(),
-                names[0]
+                "{}",
+                expose_hint(
+                    &app.ctx.config,
+                    backend.id(),
+                    withheld_example(backend.id(), &names)
+                )
             );
         }
     }
@@ -526,4 +580,83 @@ pub fn current_sources(app: &App, tool: &str, json: bool, probe: bool) -> Result
         anyhow::bail!("tool source diagnostics failed; see the report");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expose_hint, withheld_example};
+
+    fn config_with(
+        user: &str,
+        project: Option<&str>,
+    ) -> (tempfile::TempDir, osdk_core::config::Config) {
+        let temporary = tempfile::tempdir().unwrap();
+        let user_config = temporary.path().join("config.toml");
+        std::fs::write(&user_config, user).unwrap();
+        let start = if let Some(project) = project {
+            let root = temporary.path().join("project");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("osdk.toml"), project).unwrap();
+            root
+        } else {
+            temporary.path().to_path_buf()
+        };
+        let config = osdk_core::config::Config::load(&user_config, &start).unwrap();
+        (temporary, config)
+    }
+
+    /// A globally selected tool must be recovered in the user config, or the
+    /// project-level `config set` silently stops working outside the project.
+    /// `where -g` cannot tell us this (it is npm-only), so the hint reads the
+    /// provenance of the merged entry.
+    #[test]
+    fn a_globally_selected_tool_gets_a_global_recovery_hint() {
+        let (_temporary, config) = config_with("[tools]\n\"conda:m2-base\" = \"2022.6.1\"\n", None);
+        let hint = expose_hint(&config, "conda:m2-base", "make");
+        assert!(
+            hint.contains("osdk config set -g shims.conda:m2-base.expose \"make\""),
+            "{hint}"
+        );
+    }
+
+    /// A project declaration keeps the project-scoped spelling.
+    #[test]
+    fn a_project_selected_tool_keeps_the_project_recovery_hint() {
+        let tools = "[tools]\n\"conda:m2-base\" = \"2022.6.1\"\n";
+        let (_temporary, config) = config_with(tools, Some(tools));
+        let hint = expose_hint(&config, "conda:m2-base", "make");
+        assert!(
+            hint.contains("osdk config set shims.conda:m2-base.expose \"make\""),
+            "{hint}"
+        );
+        assert!(
+            !hint.contains(" -g "),
+            "a project selection must not get -g: {hint}"
+        );
+    }
+
+    /// The hint names a command the user can connect to what they asked for,
+    /// not the first unrelated closure entry. The old `conda:mysql` output
+    /// offered `c_rehash`, which belongs to OpenSSL. See docs/bugs/006.
+    #[test]
+    fn a_conda_hint_prefers_a_command_from_the_requested_package() {
+        let names = ["c_rehash", "mysql", "mysqladmin", "mysqld"];
+        assert_eq!(withheld_example("conda:mysql", &names), "mysql");
+    }
+
+    /// With nothing related withheld, the hint keeps a placeholder rather than
+    /// recommending a dependency's command as if it were the package's own.
+    #[test]
+    fn a_conda_hint_does_not_name_an_unrelated_dependency() {
+        let names = ["c_rehash", "xmllint", "zstd"];
+        assert_eq!(withheld_example("conda:clang", &names), "<command>");
+    }
+
+    /// Other backends install one tool, so their withheld list is not a mixed
+    /// closure; the first name stays a useful example.
+    #[test]
+    fn a_non_conda_hint_keeps_the_first_withheld_command() {
+        let names = ["alpha", "beta"];
+        assert_eq!(withheld_example("npm:some-tool", &names), "alpha");
+    }
 }

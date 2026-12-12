@@ -27,6 +27,10 @@ osdk exec -- ./gradlew build
 信任范围，`--no-deps` 时不需要任何信任。只需要导出环境而不运行命令时用
 [`env`](../env/guide.md)。
 
+把工具请求写在程序位置（`osdk exec conda:mysql@8.0 -- mysqld`）会把它当作程序执行
+并因找不到文件而失败。错误保留实际程序和底层原因，并提示正确写法
+`osdk exec -t conda:mysql@8.0 -- mysqld`；合法程序、显式路径和普通参数不会被改解释。
+
 osdk 透传命令自己的退出码，不额外打印错误行。Unix 上命令启动后沿用 `osdk exec` 的
 PID，向该 PID 发送 `SIGTERM` 或 `SIGINT` 会直接通知命令。命令被信号终止时，
 调用方可读取终止信号，shell 通常用 `128 + 信号编号` 表示。Windows 上 osdk 等待

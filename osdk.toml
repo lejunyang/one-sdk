@@ -268,6 +268,47 @@ help = "Real Python with venv and pip (required)"
 [tasks.pypi-native-install.options.uv]
 help = "Real uv executable (required; tested with 0.13.1)"
 
+[tasks.conda-metapackage-commands]
+description = "Real conda component commands: mysql/postgresql, offline fixture chain, legacy reinstall (Linux)"
+# A requested package with no commands of its own (mysql owns 41 non-bin files)
+# must publish its direct same-family components' commands; a package that
+# already has commands (postgresql) must not be widened. This drives the real
+# conda-forge solve, shim generation and `exec -t`; the unit tests cannot show
+# that the solved main package's `depends` and the extracted `paths.json` files
+# line up on real metadata.
+#
+# `both` also runs `--group fixture`, which serves a fourteen-package channel over
+# loopback (no network) and drives the real `osdk` and the real `osdk-shim`: the
+# main package's only `bin` entry is a 0644 README, so its direct component's
+# command must publish; the same family installed with the component as an
+# explicit root extracts it first and must reach the same result; a control
+# whose main ships a real 0755 command keeps the component withheld; a package
+# with no `info/paths.json` is Known(empty) and publishes nothing. The generated
+# shim is executed directly and its output must equal the owning prefix's own
+# binary. This is the consumption chain the in-process unit tests (which use a
+# fake launcher and run the prefix binary directly) cannot prove.
+#
+# `--group legacy` is a separate invocation: it installs with the pinned pre-fix
+# 0.0.15 release, swaps in the current binaries, and proves a minimal forced
+# reinstall updates the same prefix while keeping the user's expose/exclude.
+# `--group legacy-scope` installs with non-empty channels/with and a project
+# override, and proves the shorthand reinstall lands in another prefix while
+# carrying the original options explicitly reuses the original one. The script
+# downloads and checksums that release, so the legacy group needs no second
+# build.
+depends = ["build"]
+# argv substitution keeps executable paths with spaces as single arguments.
+run = [{ argv = ["python3", "scripts/test-conda-metapackage-commands.py", "{{osdk}}", "--shim", "{{shim}}", "{{args}}"] }]
+when = { os = "linux" }
+
+[tasks.conda-metapackage-commands.options.osdk]
+help = "Current-source CLI binary under test (honors a custom build directory when overridden)"
+default = "target/debug/osdk"
+
+[tasks.conda-metapackage-commands.options.shim]
+help = "osdk-shim built from the same source (a sibling of osdk by default)"
+default = "target/debug/osdk-shim"
+
 [tasks.android-sdk-root-ownership]
 description = "Uninstalling one shared Android SDK root version keeps the entry another version owns (Linux loopback)"
 depends = ["build"]

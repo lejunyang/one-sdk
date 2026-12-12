@@ -532,7 +532,41 @@ fn exec_in_project_environment(app: &App, command: &[String]) -> Result<std::pro
         };
     }
     child.args(args).envs(&env);
-    exec_foreground(&mut child, &program)
+    exec_foreground(&mut child, &program).map_err(|error| match missing_tool_flag_hint(command) {
+        Some(hint) => error.context(hint),
+        None => error,
+    })
+}
+
+/// Explain a failure caused by writing the tool request where the program goes.
+///
+/// `osdk exec conda:mysql@8.0 -- mysqld` without `--tool` treats the request as
+/// the program. The failure itself is real -- no such executable exists -- so
+/// the error is kept and a correction is added. Only this failure path is
+/// touched: a program that does exist, an explicit path, and every argument are
+/// still run exactly as given.
+fn missing_tool_flag_hint(command: &[String]) -> Option<String> {
+    let (program, args) = command.split_first()?;
+    let request = ToolRequest::parse(program).ok()?;
+    if !request.backend.contains(':') {
+        return None;
+    }
+    // `osdk exec conda:mysql@8.0 -- mysqld` parses the `--` as a literal
+    // argument once the request occupies the program position, so the
+    // correction must not repeat it: the rewritten command already has its own
+    // separator before the program.
+    let args = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let mut corrected = format!("osdk exec -t {program} --");
+    for arg in args {
+        corrected.push(' ');
+        corrected.push_str(arg);
+    }
+    Some(format!(
+        "`{program}` is a tool request, not a program; pass it with --tool: `{corrected}`"
+    ))
 }
 
 pub(crate) fn resolve_managed_launcher_alias(
@@ -2689,7 +2723,56 @@ pub(crate) fn inject_rust_dependency_at(
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_requests, lock_drift, outdated_current, platform_exclusion};
+    use super::{
+        changed_requests, lock_drift, missing_tool_flag_hint, outdated_current, platform_exclusion,
+    };
+
+    /// A tool request in program position is a real failure (no such
+    /// executable), and the correction names `--tool` without changing what
+    /// would run. See docs/bugs/006.
+    #[test]
+    fn a_tool_request_in_program_position_is_explained_with_the_flag() {
+        let hint = missing_tool_flag_hint(&["conda:mysql@8.0".to_string(), "mysqld".to_string()])
+            .expect("a dynamic request is recognisable");
+        assert!(
+            hint.contains("osdk exec -t conda:mysql@8.0 -- mysqld"),
+            "{hint}"
+        );
+    }
+
+    /// The real invocation `osdk exec conda:mysql@8.0 -- mysqld` reaches this
+    /// helper with the `--` already collected as a literal argument. The
+    /// correction has its own separator, so it must not print two.
+    #[test]
+    fn the_correction_does_not_repeat_the_separator() {
+        let hint = missing_tool_flag_hint(&[
+            "conda:mysql@8.0".to_string(),
+            "--".to_string(),
+            "mysqld".to_string(),
+            "--version".to_string(),
+        ])
+        .expect("a dynamic request is recognisable");
+        assert!(
+            hint.contains("osdk exec -t conda:mysql@8.0 -- mysqld --version"),
+            "{hint}"
+        );
+        assert!(!hint.contains("-- --"), "{hint}");
+    }
+
+    /// Only the dynamic request case gets the hint: a real program, an explicit
+    /// path and a request that is merely an argument are left alone.
+    #[test]
+    fn ordinary_programs_and_arguments_are_not_reinterpreted() {
+        assert_eq!(missing_tool_flag_hint(&["mysqld".to_string()]), None);
+        assert_eq!(
+            missing_tool_flag_hint(&["node".to_string(), "conda:mysql@8.0".to_string()]),
+            None
+        );
+        assert_eq!(
+            missing_tool_flag_hint(&["./conda:mysql@8.0".to_string()]),
+            None
+        );
+    }
 
     #[test]
     fn outdated_compares_against_the_install_the_request_accepts() {

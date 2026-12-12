@@ -154,9 +154,28 @@ lets a few installs start fighting over names.
 Conda records every file a package installs in its `info/paths.json`, which
 makes ownership answerable. There is a timing trap, though: every package
 unpacks into the same prefix, so **each package's `info/` overwrites the last**.
-The manifest has to be read inside the extraction loop, the moment the requested
-package lands, and persisted to `.osdk-conda-paths.json`; asking afterwards is
-too late.
+The record is therefore read from **the package's own verified archive**, not
+from the shared prefix after extraction: an archive without `info/paths.json`
+means ownership is known and empty (`Known(empty)`) rather than inheriting the
+previous package's record. Main and component capture share this boundary, and
+the merged list is persisted to `.osdk-conda-paths.json`, so extraction order
+cannot change the result.
+
+Regression cases swap extraction order for both a record-less main package and
+a record-less direct component. Real CLI installation, shim regeneration, bin
+listing and shim execution keep unrelated dependencies withheld; a component
+that ships its record still publishes its own commands.
+
+Metapackages take one more step. When the main package's own command set is
+empty, the owned paths of its one-level direct dependencies whose names start
+with `<package>-` are merged into the record (`mysql` -> `mysql-server` /
+`mysql-client`). Only the solved main package's `depends` count: the closure is
+not searched recursively, prefix filenames are not scanned, and extra `with`
+packages are not a qualification. `m2-base` -> `m2-coreutils` does not match and
+stays empty. A package that already has commands (`postgresql`, `ruff`) is not
+widened. An old prefix saved neither the main package's direct dependencies nor
+component ownership, so it cannot be backfilled in place and needs one
+reinstall.
 
 A path counts as a command when it sits *directly* in one of the bin
 directories. The directory comparison is exact rather than a prefix match: on
@@ -226,9 +245,16 @@ only through shims, whose directory already leads PATH. A shim launching the
 tool still hands the full prefix to that process, which needs it to find its
 libraries. Installs without a closure are unchanged.
 
-When `paths.json` is missing or empty, the fallback is to export the whole
-prefix. The asymmetry is deliberate: extra commands can be narrowed later,
-whereas exporting none makes the install useless.
+Ownership has two different kinds of missing data. When reading back an installed
+prefix, only a missing `.osdk-conda-paths.json` (osdk's own persisted record)
+counts as unknown (`Ownership::Unknown`) and falls back to exporting the whole
+prefix; the asymmetry is deliberate: extra commands can be narrowed later,
+whereas exporting none makes the install useless. At install time, once the main
+package is matched, a missing or unparseable in-package `info/paths.json` is the
+other case: it stays `Known(empty)`, meaning ownership is known and the package
+itself has no commands. A metapackage follows the same-prefix component rule
+above and stays empty when no component matches; it does not fall back to the
+whole prefix.
 
 To recover a dependency's command, use `shims.expose` rather than
 `shims.include`. The difference is scope, not spelling: a non-empty `include` is

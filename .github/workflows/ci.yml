@@ -259,6 +259,82 @@ jobs:
           name: pypi-native-install
           path: ${{ runner.temp }}/pypi-native-install.json
 
+  conda-metapackage-commands:
+    name: real conda metapackage component commands
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - name: build task runner
+        run: cargo build --locked -p osdk-cli
+      # The task is the single source of truth for the check: it builds the
+      # current binaries, solves the real conda-forge packages, and drives the
+      # shim chain. Do not copy its commands here. The default `both` run also
+      # includes the offline `fixture` group, which serves a local channel and
+      # executes the generated shims directly, so the uploaded artifacts carry
+      # the non-executable-bin, reverse-order, control and Known(empty) evidence.
+      - name: run registered real conda task
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-metapackage-home
+          OSDK_CONFIG_DIR: ${{ runner.temp }}/conda-metapackage-config
+          OSDK_DATA_DIR: ${{ runner.temp }}/conda-metapackage-data
+          OSDK_CACHE_DIR: ${{ runner.temp }}/conda-metapackage-cache
+          OSDK_STORE_DIR: ${{ runner.temp }}/conda-metapackage-store
+          OSDK_INSTALL_DIR: ${{ runner.temp }}/conda-metapackage-installs
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --artifacts "$RUNNER_TEMP/conda-metapackage-artifacts"
+      # The legacy group installs with the pinned pre-fix release (the script
+      # downloads and checksums it), swaps in the current binaries, and proves
+      # a forced reinstall updates the same prefix while keeping expose/exclude.
+      - name: run registered legacy reinstall group
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-legacy-home
+          OSDK_CONFIG_DIR: ${{ runner.temp }}/conda-legacy-config
+          OSDK_DATA_DIR: ${{ runner.temp }}/conda-legacy-data
+          OSDK_CACHE_DIR: ${{ runner.temp }}/conda-legacy-cache
+          OSDK_STORE_DIR: ${{ runner.temp }}/conda-legacy-store
+          OSDK_INSTALL_DIR: ${{ runner.temp }}/conda-legacy-installs
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --group legacy \
+            --artifacts "$RUNNER_TEMP/conda-legacy-artifacts"
+      # The scope group installs globally with non-empty channels/with, puts a
+      # different `with` in a project, and proves the documented shorthand
+      # reinstall lands in another prefix. Carrying the original options
+      # explicitly must reuse the original prefix and keep the project's own
+      # prefix untouched.
+      - name: run registered legacy scope group
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-legacy-scope-home
+          OSDK_CONFIG_DIR: ${{ runner.temp }}/conda-legacy-scope-config
+          OSDK_DATA_DIR: ${{ runner.temp }}/conda-legacy-scope-data
+          OSDK_CACHE_DIR: ${{ runner.temp }}/conda-legacy-scope-cache
+          OSDK_STORE_DIR: ${{ runner.temp }}/conda-legacy-scope-store
+          OSDK_INSTALL_DIR: ${{ runner.temp }}/conda-legacy-scope-installs
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --group legacy-scope \
+            --artifacts "$RUNNER_TEMP/conda-legacy-scope-artifacts"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conda-metapackage-commands
+          path: |
+            ${{ runner.temp }}/conda-metapackage-artifacts
+            ${{ runner.temp }}/conda-legacy-artifacts
+            ${{ runner.temp }}/conda-legacy-scope-artifacts
+
   # Explicit Windows cross-checks from Linux. Clippy guards every cfg path,
   # while Wine executes the Windows GNU test binaries against Win32 APIs even
   # before the native Windows/MSVC runner finishes.
