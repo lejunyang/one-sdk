@@ -304,6 +304,15 @@ bin owner 判定是另一项独立
 
 ## 全局安装脚本诊断
 
+`GlobalDiagnosticContext::from_owner` 为托管与 System 入口统一初始化有效全局模式，优先级为 CLI、环境、用户、全局、builtin 配置，显式 `--no-global` 保留覆盖。来源采集和安装后诊断使用同一规则。`native` 只额外解析原生目录，托管入口仍使用共享 prefix。
+
+包清单读取由 `backend::npm_package` 的 `InstalledNpmPackage` / `scan_node_modules` 统一负责：
+共享记录包含安装键、manifest 名称与版本、link/alias 标记、安装脚本声明和已校验的 bin。
+npm 迁移直接读取其 prefix 的 `node_modules`；pnpm 诊断的有界遍历只发现 `node_modules`，
+随后使用同一读取器。`manifest_bin_entries` 允许没有 bin 的包，受控安装的
+`package_bin_entries` 在它之上要求至少一个命令。迁移把单包解析错误升级为整体错误；
+诊断把单包错误记入 `unknowns` 并继续检查其他包。精确版本和迁移原生包保护仍由迁移入口负责。
+
 `osdk-core` 的 `global_scripts` 模块提供唯一的只读诊断。shim 在全局安装、更新或卸载退出后
 调用它，`osdk doctor` 对存量包复用同一入口。它不新增 `Backend` trait 方法，也不引入安装
 路径专属依赖；诊断代码本身会进入 shim，Linux release 实测 shim 由 5,145,080 增至
@@ -319,25 +328,53 @@ bin owner 判定是另一项独立
 npm 12 的策略按 CLI/环境、用户、全局、builtin 求值，全局安装跳过项目层；`ignore-scripts`
 优先于 allowlist。allow 条目接受包名、`name@*`、精确版本，以及用 `||` 连接、每段都是精确
 版本的写法；范围与 dist-tag 被忽略。列表只按逗号切分，与 npm 的解析一致。匹配对象是
-`.package-lock.json` 记录的解析来源（registry tarball URL、`file:`/`directory:` 路径或链接
+npm 原生锁、已核实的 osdk 来源记录或链接记录的解析来源（registry tarball URL、`file:`/`directory:` 路径或链接
 目标），不是包自报的 manifest 名：本地 tarball/目录要用记录的路径放行，别名按真实包名匹配，
-解析来源缺失时结论降为未知，不拿自报名字冒充许可身份。pnpm 9 默认执行
+解析来源缺失时结论降为未知，不拿自报名字冒充许可身份。放行提示同样使用记录的来源，
+本地包给出 file 路径，别名给出真实包名；registry 重装目标取自解析 URL 的版本。
+未知来源保留查证位置，并提示核实许可身份后在原安装命令上添加参数，不推导 registry 目标。pnpm 9 默认执行
 构建，10/11 默认拒绝未批准的构建，并读取 `allow-build` 与 `only-built-dependencies`。
-读不出的配置文件把结论降级为未知并列出路径，不拿默认值冒充。求值时先读用户 npmrc，跟随它
-用 `globalconfig` 和 `prefix` 指向的文件，`${VAR}` 按完整子进程环境展开；占位符无法解析时
-该文件按不可读处理，结论保持未知。
+读不出的配置文件把结论降级为未知并列出路径。先读取 builtin 的默认配置路径，再按 CLI/环境、
+用户配置的优先级选择 userconfig、globalconfig 和 prefix；全局安装跳过项目配置。
+`${VAR}` 按完整子进程环境展开，支持 `${VAR?}` 缺省为空与反斜杠转义。无法确定的必需变量
+按未知处理并列出所在配置文件，避免误用默认允许。
 
-osdk 自有全局安装的策略来自 receipt 的 `build_policy`，不从用户 npmrc 重新推导：它的隔离
+原生 npm 全局安装不保存 hidden lock。shim 在安装开始前读取明确指定的本地 tarball；安装完成后只读 npm cache 的对应 packument 和归档，核对 cache 的 SHA 校验与 registry integrity、归档 manifest 和实际安装 manifest。记录写在实际 prefix 的 `.osdk-script-sources.json`，只保存解析来源、管理器身份和文件绑定，不保存 argv、环境、脚本正文或认证信息。`doctor` 复用仍与当前安装文件绑定的已核实来源；文件变化后重新核实。
+
+每次全局变更先使相关安装键的记录失效，并在内存中保留已有的来源与文件绑定。结束后优先记录新核实的来源；命令失败或没有取得新来源时，只有当前文件绑定与执行前完全一致才恢复旧记录。因此无变化的 update/rebuild 和失败重装保留原诊断，变化的安装仍按来源未知处理。非零退出不建立新来源。记录绑定 prefix、管理器路径和版本、安装键、完整 manifest，以及目录和 bin 的文件身份、时间与观察摘要。短锁只保护状态读写，不跨越 npm 子进程；重叠命令只允许拥有当前事务的操作更新记录。
+
+采集支持明确的本地 tarball、精确 registry/alias 请求和带安装键的 remote tarball。目录链接继续读取实际链接目标。没有可核实 metadata、归档或请求身份时，返回未知并沿原安装命令查证，不生成 npm 锁文件，也不执行包代码。
+
+`GlobalRequestedPolicy` 是受控构建策略的唯一模型。配置解析、原生安装参数和安装后诊断
+使用同一类型；`receipt_identity` 写入 `deny`、`allow-all` 或 `packages:...`，
+`from_receipt` 供 doctor 回读，旧版或未来回执中的未识别值保留为 Unknown。
+
+osdk 自有全局安装的策略在安装时来自已校验的选项，在存量检查时来自 receipt 的
+`build_policy`，不从用户 npmrc 重新推导：它的隔离
 环境用空 user/global npmrc 加显式参数运行。修复建议因此是 `osdk use -g ... -o
 allow_builds=...`，而不是原生 `npm config set`。link、alias 和本地 tarball 不会被编造成
 registry 重装规格。
 
+受控 `use/upgrade -g npm:` 在 `run_native_installer` 的真实执行边界捕获管理器身份、
+argv、完整隔离环境与 npm/pnpm 布局，复用 `inspect_osdk_global_packages`。策略来自
+已经校验的安装选项，因此尚未生成 receipt 的失败也能诊断。管理器失败或后续产物校验
+失败时，在 `StagedInstall` 清理前输出提示，不写暂存身份的去重记录。正常安装等发布
+完成后把诊断布局换成最终根，保留真实执行参数，再记录最终安装身份的观察。成功提示中的产物路径因此指向发布后的安装根。已有安装
+复用不触发额外扫描；诊断不参与安装结果、发布回滚或清理判定。
+
+System 与托管 shim 共用全局变更判定、扫描范围、检查和去重编排，各入口保留自己的未知项提示。
+托管 shim 在子进程启动前只构造一次上下文，来源采集与退出后的诊断使用同一份 manager、调用和环境。
+
 shim 在 `run_and_sync_global` 中保留子进程真实退出码，只对全局、非 dry-run 的
-install/update/remove 触发检查；显式目标收窄扫描范围，`update`/`remove` 回退到完整布局。
+install/update/remove 触发检查。install/update 的显式目标收窄扫描范围，无明确目标时检查
+完整布局；remove 即使指定包名也先读取完整布局，再清理该根下已经消失的键，保留仍存在
+且观察未变化的其他包记录。
 去重状态写在 `<data>/global/.script-diagnostics.toml`，键由 manager、全局根与安装身份组成，
 只保存观察指纹（不含 argv、环境、token 或配置正文）。同一观察不重复提示，策略或产物变化
 会重新提示，卸载后清理对应键；`npm --version` 这类非安装命令不做包扫描。诊断输出全部走
 stderr，任何失败都只是提示。
+状态和原因在显示边界按当前语言翻译，包括 receipt 中无法识别的 `build_policy`；
+原始策略值、包名和路径保持原样，切换语言不改变持久化的观察指纹。
 
 `doctor` 用当前可执行文件与当前环境重建上下文，并与 shim 共用同一条 package-manager 路由：
 显式选中独立 npm/pnpm 或 `System` 执行来源时检查该副本，否则检查所选 Node 随附的 npm；
@@ -425,3 +462,10 @@ Node `bin_names` 只接受 `node`/`corepack`，不再从目录位置推导第三
 
 `reshim` 的 npm 默认值维护先于 execution target 与 owner 快照解析，单独枚举已有
 Node/npm 安装；当前目录选择 system 目标不会跳过这些托管安装，也不会修改外部目标。
+
+System 全局诊断复用托管入口的调用初始化，再解析独立的原生目录：选中的 manager、恢复的 child_env 和有效原生 prefix/global-dir 一起传入共享只读检查。原生目录解析复用脚本策略的配置层级；未知目录给查询位置，不回退到 osdk 共享目录。版本查询不执行新增包诊断，安装后提示保持原命令退出码。
+
+```bash
+osdk run npm-shim-global-mode -- --shim target/debug/osdk-shim \
+  --node /path/to/node --npm-root /path/to/npm-12 --work-dir /path/to/new-state
+```

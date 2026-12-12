@@ -155,3 +155,7 @@ the point of pinning it.
 Managed npm prefix updates maintain the config file’s integrity record, avoiding
 false drift for legitimate refreshes. Existing npmrc edits and other damaged
 files remain detectable; missing old baselines are not rebuilt.
+
+System npm/pnpm diagnosis uses its native global directory and restored environment, separately from packages in the osdk shared directory. npm prefix follows CLI, environment and effective npmrc settings; pnpm uses PNPM_HOME or an explicit global-dir. If the directory cannot be determined, diagnosis gives a prefix/global-dir query instead.
+
+npm 12 global installs have no native lockfile. `doctor` reuses sources verified by the npm shim during installation. Missing records or changed installed files produce an unknown-source result with inspection locations.

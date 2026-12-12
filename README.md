@@ -511,16 +511,15 @@ runtime compatibility requirements. System managers and native output overrides
 retain native locations; see [global installation boundaries](site/en/guide/tools/package-managers.md#automatic-global-install-management)
 and [environment variables](site/en/guide/config/tool-environment.md).
 
-After a global install, osdk also checks read-only whether the package's declared
-`preinstall`/`install`/`postinstall` scripts were allowed by the effective
-policy. From npm 12 on scripts are blocked by default, so `npm i -g` can exit 0
-while files the scripts should have created are missing; the hint names the
-package, the script kinds, where the effective policy comes from, and the remedy
-available for that version (for example
-`npm install -g --allow-scripts=PKG PKG@VERSION`).
-osdk does not edit npmrc, does not allow or run scripts automatically, and does
-not change the command's exit code; `osdk doctor` reports already installed
-global packages with the same check. See
+The npm shim respects `global=true` in the user npmrc. Use `--no-global` to override it for a local install.
+
+After a global npm/pnpm install or update, osdk reports blocked
+`preinstall`/`install`/`postinstall` scripts and missing or suspicious bin files.
+The hints name the package and offer a remedy for the selected manager version.
+`osdk doctor` checks already installed global packages. Controlled
+`osdk use/upgrade -g npm:PKG` provides the same hints with osdk options such as
+`-o allow_builds=true`. osdk does not edit npmrc, automatically allow or run
+scripts, or change the wrapped command's exit code. See
 [when global install scripts are blocked](site/en/guide/tools/npm.md#when-global-install-scripts-are-blocked).
 
 `where --global` and `uninstall --global` explicitly target the

@@ -15,6 +15,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 use osdk_core::backend::npm_package::{NpmPackageBackend, LOCKED_NPM_NODE_VERSION_OPTION};
 use osdk_core::backend::{Backend, InstallCtx};
+use osdk_core::global_scripts::GlobalRequestedPolicy;
 use osdk_core::npm_tools::{
     self, NpmInstaller, ToolScope, INSTALLER_OPTION, LOCKED_NPM_INSTALLER_OPTION,
     LOCKED_NPM_NATIVE_LOCK_FORMAT_OPTION, LOCKED_NPM_NATIVE_LOCK_KIND_OPTION,
@@ -365,23 +366,6 @@ pub(crate) struct ManagedRuntime {
     node_version: ToolVersion,
     node_bin: PathBuf,
     manager: Option<(ToolRequest, ToolVersion, PathBuf)>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NpmBuildPolicy {
-    Deny,
-    AllowAll,
-    Packages(Vec<String>),
-}
-
-impl NpmBuildPolicy {
-    fn identity(&self) -> String {
-        match self {
-            Self::Deny => "deny".into(),
-            Self::AllowAll => "allow-all".into(),
-            Self::Packages(packages) => format!("packages:{}", packages.join(",")),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1428,6 +1412,28 @@ mod tests {
             .collect();
         manifest.write_atomic(root).unwrap();
         std::fs::write(root.join(".osdk-complete"), b"").unwrap();
+    }
+
+    #[test]
+    fn build_policy_options_use_the_core_receipt_model() {
+        for raw in [None, Some("false"), Some(" OFF ")] {
+            let policy = parse_npm_build_policy(raw).unwrap();
+            assert_eq!(policy, GlobalRequestedPolicy::Deny);
+            assert_eq!(policy.receipt_identity(), "deny");
+        }
+        let policy = parse_npm_build_policy(Some("true")).unwrap();
+        assert_eq!(policy, GlobalRequestedPolicy::AllowAll);
+        assert_eq!(policy.receipt_identity(), "allow-all");
+        let policy = parse_npm_build_policy(Some(" B, @scope/A, b ")).unwrap();
+        assert_eq!(
+            policy,
+            GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()])
+        );
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt(&policy.receipt_identity()),
+            policy
+        );
+        assert!(parse_npm_build_policy(Some(" , ")).is_err());
     }
 
     #[test]

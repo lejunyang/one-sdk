@@ -116,10 +116,10 @@ fn named_package<'a>(
 ) -> Result<&'a GlobalPackage> {
     let package = packages
         .iter()
-        .find(|package| package.name == name)
+        .find(|package| package.install_key == name)
         .ok_or_else(|| anyhow!("no package `{name}` under {}", prefix.display()))?;
     let manifest = package.root.join("package.json").symlink_metadata()?;
-    if !package.registry_package || !manifest.is_file() || dirlink::is_link(&manifest) {
+    if !package.registry_package() || !manifest.is_file() || dirlink::is_link(&manifest) {
         return Err(anyhow!(
             "cannot keep or remove linked or aliased package at {}",
             package.root.display()
@@ -381,12 +381,15 @@ mod tests {
         let target = "程序 folder/cli.js";
         fs::write(root.join(target), "console.log('fixture')").unwrap();
         let mut package = GlobalPackage {
-            name: "@scope/example".into(),
+            install_key: "@scope/example".into(),
+            manifest_name: "@scope/example".into(),
             version: "2.0.0".into(),
             root,
             bins: [("example".into(), target.into())].into(),
             native: false,
-            registry_package: true,
+            linked: false,
+            alias: false,
+            scripts: Vec::new(),
         };
         let cmd = prefix.join("example.cmd");
         let batch = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n";
@@ -406,7 +409,7 @@ mod tests {
         );
         package
             .bins
-            .insert("example".into(), target.replace('/', "\\"));
+            .insert("example".into(), target.replace('/', "\\").into());
         assert!(verified_launchers(prefix, prefix, &package, &canonical, true).is_ok());
         fs::write(prefix.join("node_modules/not-ours.js"), "other program").unwrap();
         write_cmd("node_modules\\not-ours.js");

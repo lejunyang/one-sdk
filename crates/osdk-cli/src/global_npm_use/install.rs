@@ -1,6 +1,11 @@
 //! `install` free functions split from global_npm_use.rs.
 
 use super::*;
+use osdk_core::global_scripts::{
+    inspect_osdk_global_packages, record_diagnostics, render_diagnostic, GlobalDiagnosticContext,
+    GlobalInvocation, GlobalInvocationKind, GlobalManagerIdentity, GlobalManagerKind,
+    GlobalPackageLayout, GlobalPackageScope, OsdkInstallPolicy,
+};
 
 /// Install, globally select, lock, and expose one dynamic npm tool.
 pub async fn install(
@@ -44,6 +49,7 @@ async fn install_with_selection(
     let mut runtime = None;
     let mut version = None;
     let mut staged_install = None;
+    let mut diagnostic_context = None;
 
     // An exact request identifies its canonical root without consulting a
     // registry. Recover that root first, then reuse it when its recorded Node
@@ -166,7 +172,7 @@ async fn install_with_selection(
                 plan.installer,
                 app.ctx.platform,
             );
-            run_global_install(
+            let context = run_global_install(
                 app,
                 &backend,
                 &resolved,
@@ -176,47 +182,60 @@ async fn install_with_selection(
                 selected_registry.as_deref(),
             )
             .await?;
-            normalize_global_bins(&backend, &resolved, plan.installer, &staged_layout)?;
-            validate_global_package_identity(&backend, &resolved, plan.installer, &staged_layout)?;
-            let staged_native_lock = native_lock_path(&staged_layout, plan.installer);
-            let native = staged_native_lock
-                .as_deref()
-                .filter(|path| path.is_file())
-                .map(|path| read_native_lock(path, plan.installer))
-                .transpose()?;
-            inject_native_metadata(
-                &mut resolved,
-                plan.installer,
-                &prepared_runtime.node_version.version,
-                native.as_ref(),
-            );
-            backend
-                .finalize_global_install_at(
-                    &app.ctx,
+            let validation: Result<()> = (|| {
+                normalize_global_bins(&backend, &resolved, plan.installer, &staged_layout)?;
+                validate_global_package_identity(
+                    &backend,
                     &resolved,
-                    &staged_layout.root,
-                    &staged_layout.bin,
+                    plan.installer,
+                    &staged_layout,
+                )?;
+                let staged_native_lock = native_lock_path(&staged_layout, plan.installer);
+                let native = staged_native_lock
+                    .as_deref()
+                    .filter(|path| path.is_file())
+                    .map(|path| read_native_lock(path, plan.installer))
+                    .transpose()?;
+                inject_native_metadata(
+                    &mut resolved,
+                    plan.installer,
                     &prepared_runtime.node_version.version,
-                    plan.installer.as_str(),
-                    native
-                        .as_ref()
-                        .map(|native| (native.format.as_str(), native.sha256.as_str())),
-                )
-                .map_err(anyhow::Error::new)?;
-            if !completed_install_matches_at(
-                app.ctx.platform,
-                &backend,
-                &resolved,
-                plan.installer,
-                &prepared_runtime.node_version.version,
-                &staged_layout,
-                staged_native_lock.as_deref(),
-            )? {
-                return Err(anyhow!(
-                    "staged global npm install failed completed-state validation at {}",
-                    staged_layout.root.display()
-                ));
+                    native.as_ref(),
+                );
+                backend
+                    .finalize_global_install_at(
+                        &app.ctx,
+                        &resolved,
+                        &staged_layout.root,
+                        &staged_layout.bin,
+                        &prepared_runtime.node_version.version,
+                        plan.installer.as_str(),
+                        native
+                            .as_ref()
+                            .map(|native| (native.format.as_str(), native.sha256.as_str())),
+                    )
+                    .map_err(anyhow::Error::new)?;
+                if !completed_install_matches_at(
+                    app.ctx.platform,
+                    &backend,
+                    &resolved,
+                    plan.installer,
+                    &prepared_runtime.node_version.version,
+                    &staged_layout,
+                    staged_native_lock.as_deref(),
+                )? {
+                    return Err(anyhow!(
+                        "staged global npm install failed completed-state validation at {}",
+                        staged_layout.root.display()
+                    ));
+                }
+                Ok(())
+            })();
+            if validation.is_err() {
+                diagnose_controlled_install(app, &resolved, &context, false);
             }
+            validation?;
+            diagnostic_context = Some(context);
             staged_install = Some(staged);
         } else {
             let native = installed_native_lock
@@ -330,6 +349,12 @@ async fn install_with_selection(
         }
         Ok(())
     })?;
+    if let Some(mut context) = diagnostic_context {
+        // The manager ran in staging, but every observed package path must
+        // refer to the published root. Keep its real argv and child env intact.
+        context.layout = diagnostic_layout(plan.installer, &final_layout);
+        diagnose_controlled_install(app, &version, &context, true);
+    }
     if update_selection {
         println!(
             "{}",
@@ -609,7 +634,7 @@ pub(crate) async fn run_global_install(
     runtime: &ManagedRuntime,
     layout: &GlobalInstallLayout,
     selected_registry: Option<&str>,
-) -> Result<()> {
+) -> Result<GlobalDiagnosticContext> {
     match installer {
         NpmInstaller::Npm | NpmInstaller::Pnpm => {
             run_native_installer(
@@ -733,7 +758,7 @@ pub(crate) async fn run_native_installer(
     runtime: &ManagedRuntime,
     layout: &GlobalInstallLayout,
     selected_registry: Option<&str>,
-) -> Result<()> {
+) -> Result<GlobalDiagnosticContext> {
     let (_, manager_version, executable) = runtime
         .manager
         .as_ref()
@@ -767,7 +792,31 @@ pub(crate) async fn run_native_installer(
             env.insert(key.into(), url.into());
         }
     }
+    let context = GlobalDiagnosticContext {
+        manager: GlobalManagerIdentity {
+            kind: match installer {
+                NpmInstaller::Npm => GlobalManagerKind::Npm,
+                NpmInstaller::Pnpm => GlobalManagerKind::Pnpm,
+                NpmInstaller::Auto => unreachable!(),
+            },
+            version: Some(manager_version.version.clone()),
+            executable: executable.clone(),
+        },
+        invocation: GlobalInvocation {
+            kind: GlobalInvocationKind::Install,
+            global: true,
+            packages: vec![package_spec],
+            dry_run: false,
+            config_args: args.clone(),
+        },
+        cwd: layout.root.clone(),
+        child_env: env.clone(),
+        layout: diagnostic_layout(installer, layout),
+    };
     run_managed_command(executable, &args, &env, &layout.root).map_err(|error| {
+        // Read any remaining artifacts before StagedInstall drops and cleans
+        // them. Diagnosis is advisory and preserves the original error.
+        diagnose_controlled_install(app, version, &context, false);
         // The user's own registry, used without the credentials the isolation drops.
         match selected_registry {
             Some(url)
@@ -783,7 +832,56 @@ pub(crate) async fn run_native_installer(
             }
             _ => error,
         }
-    })
+    })?;
+    Ok(context)
+}
+
+fn diagnostic_layout(installer: NpmInstaller, layout: &GlobalInstallLayout) -> GlobalPackageLayout {
+    match installer {
+        NpmInstaller::Npm => GlobalPackageLayout::NpmPrefix {
+            prefix: layout.root.clone(),
+        },
+        NpmInstaller::Pnpm => GlobalPackageLayout::PnpmHome {
+            home: layout.root.join("pnpm-global"),
+        },
+        NpmInstaller::Auto => unreachable!(),
+    }
+}
+
+fn diagnose_controlled_install(
+    app: &App,
+    version: &ToolVersion,
+    context: &GlobalDiagnosticContext,
+    published: bool,
+) {
+    // native_args validated the exact same policy before executing the child.
+    let requested = npm_build_policy(version).expect("validated native install policy");
+    let policy = OsdkInstallPolicy {
+        tool: version.backend.clone(),
+        requested,
+    };
+    let scope = GlobalPackageScope::from_invocation(&context.invocation);
+    let report = inspect_osdk_global_packages(context, &policy, &scope);
+    let diagnostics = if published {
+        record_diagnostics(&app.ctx.dirs, context, &report, false)
+    } else {
+        // A failed attempt has no persistent installation identity.
+        report.packages.clone()
+    };
+    for diagnostic in diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.has_problem())
+    {
+        for line in render_diagnostic(diagnostic) {
+            eprintln!("osdk: {line}");
+        }
+    }
+    for unknown in &report.unknowns {
+        eprintln!(
+            "osdk: {}",
+            osdk_core::t!("doctor.global_scripts_unknown", detail = unknown)
+        );
+    }
 }
 
 /// npm and pnpm both report an authentication refusal with the HTTP status in their output.
@@ -902,8 +1000,8 @@ pub(crate) fn native_args(
                 "--fund=false".into(),
             ];
             match build_policy {
-                NpmBuildPolicy::Deny => args.push("--ignore-scripts".into()),
-                NpmBuildPolicy::AllowAll => {
+                GlobalRequestedPolicy::Deny => args.push("--ignore-scripts".into()),
+                GlobalRequestedPolicy::AllowAll => {
                     // npm 12 blocks install scripts unless the package is
                     // allow-listed. `allow_builds = true` means "run the whole
                     // graph", which npm 12 only honours with this explicit
@@ -920,10 +1018,13 @@ pub(crate) fn native_args(
                         args.push("--dangerously-allow-all-scripts".into());
                     }
                 }
-                NpmBuildPolicy::Packages(_) => {
+                GlobalRequestedPolicy::Packages(_) => {
                     return Err(anyhow!(
                         "installer `npm` cannot enforce a package allowlist; use allow_builds=false or true"
-                    ))
+                    ));
+                }
+                GlobalRequestedPolicy::Unknown(_) => {
+                    unreachable!("validated native install policy")
                 }
             }
             if offline {
@@ -944,12 +1045,17 @@ pub(crate) fn native_args(
                 dirs.store.join("pnpm-store").display().to_string(),
             ];
             match build_policy {
-                NpmBuildPolicy::Deny => args.push("--ignore-scripts".into()),
-                NpmBuildPolicy::AllowAll => args.push("--dangerously-allow-all-builds".into()),
-                NpmBuildPolicy::Packages(packages) => {
+                GlobalRequestedPolicy::Deny => args.push("--ignore-scripts".into()),
+                GlobalRequestedPolicy::AllowAll => {
+                    args.push("--dangerously-allow-all-builds".into())
+                }
+                GlobalRequestedPolicy::Packages(packages) => {
                     for package in packages {
                         args.push(format!("--allow-build={package}"));
                     }
+                }
+                GlobalRequestedPolicy::Unknown(_) => {
+                    unreachable!("validated native install policy")
                 }
             }
             if offline {
@@ -1147,17 +1253,17 @@ pub(crate) fn run_managed_command(
     }
 }
 
-pub(crate) fn parse_npm_build_policy(raw: Option<&str>) -> Result<NpmBuildPolicy> {
+pub(crate) fn parse_npm_build_policy(raw: Option<&str>) -> Result<GlobalRequestedPolicy> {
     let Some(raw) = raw else {
-        return Ok(NpmBuildPolicy::Deny);
+        return Ok(GlobalRequestedPolicy::Deny);
     };
     let raw = raw.trim();
     let lower = raw.to_ascii_lowercase();
     if lower.is_empty() || matches!(lower.as_str(), "false" | "0" | "no" | "off") {
-        return Ok(NpmBuildPolicy::Deny);
+        return Ok(GlobalRequestedPolicy::Deny);
     }
     if matches!(lower.as_str(), "true" | "1" | "yes" | "on") {
-        return Ok(NpmBuildPolicy::AllowAll);
+        return Ok(GlobalRequestedPolicy::AllowAll);
     }
     let mut packages = raw
         .split(',')
@@ -1170,10 +1276,10 @@ pub(crate) fn parse_npm_build_policy(raw: Option<&str>) -> Result<NpmBuildPolicy
     if packages.is_empty() {
         return Err(anyhow!("allow_builds contains no package names"));
     }
-    Ok(NpmBuildPolicy::Packages(packages))
+    Ok(GlobalRequestedPolicy::Packages(packages))
 }
 
-pub(crate) fn npm_build_policy(version: &ToolVersion) -> Result<NpmBuildPolicy> {
+pub(crate) fn npm_build_policy(version: &ToolVersion) -> Result<GlobalRequestedPolicy> {
     parse_npm_build_policy(version.options.get("allow_builds").map(String::as_str))
 }
 
@@ -1192,7 +1298,7 @@ fn npm_manager_major(manager_version: &ToolVersion) -> Option<u64> {
 }
 
 pub(crate) fn npm_build_policy_identity(version: &ToolVersion) -> Result<String> {
-    Ok(npm_build_policy(version)?.identity())
+    Ok(npm_build_policy(version)?.receipt_identity())
 }
 
 pub(crate) fn native_lock_path(
@@ -1757,11 +1863,12 @@ pub(crate) fn persist_global_config(
 pub(crate) fn option_value(key: &str, value: &str) -> Result<osdk_core::config::ToolConfigValue> {
     if key == "allow_builds" {
         return Ok(match parse_npm_build_policy(Some(value))? {
-            NpmBuildPolicy::Deny => osdk_core::config::ToolConfigValue::Bool(false),
-            NpmBuildPolicy::AllowAll => osdk_core::config::ToolConfigValue::Bool(true),
-            NpmBuildPolicy::Packages(packages) => {
+            GlobalRequestedPolicy::Deny => osdk_core::config::ToolConfigValue::Bool(false),
+            GlobalRequestedPolicy::AllowAll => osdk_core::config::ToolConfigValue::Bool(true),
+            GlobalRequestedPolicy::Packages(packages) => {
                 osdk_core::config::ToolConfigValue::Array(packages)
             }
+            GlobalRequestedPolicy::Unknown(_) => unreachable!("parsed install policy"),
         });
     }
     Ok(osdk_core::config::ToolConfigValue::String(value.into()))

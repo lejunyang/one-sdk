@@ -68,7 +68,9 @@ independent manager, its shims always route to that backend; without an
 independent selection, osdk uses an existing Corepack launcher from the active
 Node installation. If there is no selected manager or bundled launcher,
 a manager installed with `npm install -g` in osdk's shared npm prefix can
-run with the selected Node. With no Node or manager selection, pnpm, Yarn
+run with the selected Node. Shared pnpm, Yarn and Bun use the configured
+registry policy when fetching packages. Yarn keeps its native configuration
+if its major version is unknown. With no Node or manager selection, pnpm, Yarn
 and Bun shims can use the [original PATH](../config/tool-selection#unselected-shims).
 
 ## Package-manager version discovery
@@ -389,3 +391,5 @@ A possible uv workspace delegates the group intact, including membership/exclusi
 index injection; uv may still validate member metadata. Candidate files are not per-field winners. Requirements/constraint inputs with native options or unreadable context, positional `uv pip sync`/`compile` inputs, and explicit config/directory (`-C` included)/offline/dotenv invocation options, including options before subcommands, are delegated to uv;
 false-like UV_NO_CONFIG/UV_OFFLINE/UV_NO_INDEX values do not disable injection merely by existing.
 Native files are not rewritten and failed execution is never retried with a different installer.
+
+The npm shim binds verified global sources to the current installed files for `doctor`. When a record becomes stale, verify the permission against the original installation source. See the npm guide’s global install-script diagnosis.

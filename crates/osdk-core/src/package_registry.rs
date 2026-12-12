@@ -288,7 +288,8 @@ fn first_command<'a>(
         })
 }
 
-fn first_positional_index(
+/// Find the next operand using the manager's value options and `--` boundary.
+pub(crate) fn first_positional_index(
     manager: PackageManager,
     executable: &str,
     command: Option<&str>,
@@ -296,13 +297,19 @@ fn first_positional_index(
     start: usize,
 ) -> Option<usize> {
     let mut skip_value = false;
+    let mut positional_only = args[..start].iter().any(|argument| argument == "--");
     for (index, argument) in args.iter().enumerate().skip(start) {
         if skip_value {
             skip_value = false;
             continue;
         }
         let argument = argument.as_str();
-        if option_takes_separate_value(manager, executable, command, argument) {
+        if positional_only {
+            return Some(index);
+        }
+        if argument == "--" {
+            positional_only = true;
+        } else if option_takes_separate_value(manager, executable, command, argument) {
             skip_value = true;
         } else if !argument.starts_with('-') {
             return Some(index);

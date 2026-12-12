@@ -238,6 +238,19 @@ fn real_main() -> i32 {
                 if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
                     selection.target
                 {
+                    // A system Node can supply the runtime for an npm-installed
+                    // companion even when it does not publish that launcher.
+                    if let Some(command) = *npm_runtime_global {
+                        if !target.command_names().contains(&tool_name.as_str()) {
+                            return exec_global_command(
+                                &ctx,
+                                &registry,
+                                &tools,
+                                command,
+                                &forward_args,
+                            );
+                        }
+                    }
                     return exec_system_target(
                         &ctx,
                         &registry,
@@ -256,11 +269,10 @@ fn real_main() -> i32 {
     }
     // Resolve the active version spec for this backend.
     let dynamic_request = osdk_core::shim::dynamic_request_from_config(&ctx, backend.id());
-    let active = match resolve_active_config(
-        backend.id(),
+    let active = match osdk_core::shim::resolve_active_installed_config(
+        &ctx,
+        backend.as_ref(),
         &idiomatic_probe_cwd,
-        &ctx.config,
-        backend.idiomatic_files(),
     ) {
         Ok(active) => active,
         Err(error) => {
@@ -270,15 +282,7 @@ fn real_main() -> i32 {
     };
     let selection = active
         .as_ref()
-        .map(|active| {
-            let spec = active.choose_installed(|candidate| {
-                let candidate = active
-                    .expand_alias(&ctx.config, candidate)
-                    .unwrap_or_else(|_| candidate.to_string());
-                resolve_installed(&ctx, backend.as_ref(), &candidate, active.is_range).is_some()
-            });
-            (spec, active.is_range)
-        })
+        .map(|active| (active.spec.clone(), active.is_range))
         .or_else(|| {
             dynamic_request
                 .as_ref()
@@ -543,22 +547,14 @@ fn real_main() -> i32 {
         || tool_name == "uv"
         || tool_name == "go"
     {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let result = runtime.map_err(|e| e.to_string()).and_then(|runtime| {
-            runtime
-                .block_on(osdk_core::package_sources::apply(
-                    &ctx,
-                    &cwd,
-                    &tool_name,
-                    Some(&version),
-                    &forward_args,
-                    &mut exec_env,
-                ))
-                .map_err(|e| e.to_string())
-        });
-        if let Err(error) = result {
+        if let Err(error) = apply_package_sources(
+            &ctx,
+            &cwd,
+            &tool_name,
+            Some(&version),
+            &forward_args,
+            &mut exec_env,
+        ) {
             eprintln!("osdk-shim: {error}");
             return 1;
         }
@@ -625,6 +621,23 @@ fn explain_bundled_npm_selection(name: &str) {
     }
 }
 
+fn apply_package_sources(
+    ctx: &Ctx,
+    cwd: &Path,
+    name: &str,
+    version: Option<&str>,
+    args: &[String],
+    env: &mut std::collections::BTreeMap<String, String>,
+) -> osdk_core::error::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(osdk_core::package_sources::apply(
+        ctx, cwd, name, version, args, env,
+    ))?;
+    Ok(())
+}
+
 fn exec_system_target(
     ctx: &osdk_core::backend::Ctx,
     registry: &osdk_core::backend::registry::Registry,
@@ -634,20 +647,18 @@ fn exec_system_target(
     args: &[String],
 ) -> i32 {
     let prepare = || -> osdk_core::error::Result<_> {
-        let mut env = std::collections::BTreeMap::new();
-        let manager_bin = target.bin_dir().to_path_buf();
-        let bins = if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn")
-            || matches!(name, "npm" | "npx")
+        if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn") || matches!(name, "npm" | "npx")
         {
-            let (node_bins, node_env) =
-                osdk_core::execution::runtime_environment(ctx, registry, cwd, "node")?;
-            env.extend(node_env);
-            let mut bins = node_bins.clone();
-            bins.push(manager_bin);
-            osdk_core::execution::node_child_path(ctx, bins, &node_bins)?
-        } else {
-            vec![manager_bin]
-        };
+            return execution::system_package_manager_env(
+                ctx,
+                registry,
+                cwd,
+                &target,
+                execution::ManagerPurpose::Execute,
+            );
+        }
+        let bins = [target.bin_dir().to_path_buf()];
+        let mut env = std::collections::BTreeMap::new();
         env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         Ok(env)
     };
@@ -670,22 +681,9 @@ fn exec_system_target(
             return 1;
         }
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let applied = runtime.map_err(|e| e.to_string()).and_then(|runtime| {
-        runtime
-            .block_on(osdk_core::package_sources::apply(
-                ctx,
-                cwd,
-                name,
-                target.version.as_deref(),
-                args,
-                &mut env,
-            ))
-            .map_err(|e| e.to_string())
-    });
-    if let Err(error) = applied {
+    if let Err(error) =
+        apply_package_sources(ctx, cwd, name, target.version.as_deref(), args, &mut env)
+    {
         eprintln!("osdk-shim: {error}");
         return 1;
     }
@@ -694,6 +692,58 @@ fn exec_system_target(
         .map(str::to_string)
         .chain(args.iter().cloned())
         .collect();
+    if matches!(name, "npm" | "pnpm") {
+        let native_env = target.environment(&env);
+        let child_env: std::collections::BTreeMap<String, String> = native_env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let invocation =
+            osdk_core::global_scripts::GlobalInvocation::from_manager_args(name, &args, &child_env)
+                .expect("supported global manager");
+        if matches!(
+            invocation.kind,
+            osdk_core::global_scripts::GlobalInvocationKind::Other
+        ) {
+            return exec_environment(&executable, &args, &native_env, true);
+        }
+        let context = osdk_core::global_scripts::GlobalDiagnosticContext::native(
+            name,
+            &executable,
+            &args,
+            child_env.clone(),
+            cwd,
+        );
+        let sources = context
+            .as_ref()
+            .ok()
+            .and_then(osdk_core::global_scripts::sources::SourceCapture::begin);
+        let code = run_child_status_with_env(&executable, &args, &native_env);
+        if let Some(sources) = sources {
+            sources.finish(code);
+        }
+        match context {
+            Ok(context) => {
+                if let Some(report) = diagnose_global_scripts(&ctx.dirs, &context) {
+                    for diagnostic in &report.packages {
+                        for line in osdk_core::global_scripts::render_diagnostic(diagnostic) {
+                            eprintln!("osdk: {line}");
+                        }
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "osdk: {}",
+                osdk_core::t!("doctor.global_scripts_unknown", detail = error)
+            ),
+        }
+        return code;
+    }
     let mut command = Command::new(&executable);
     command
         .args(args)
@@ -1300,21 +1350,43 @@ fn exec_global_command(
         }
         Ok((env, external))
     };
-    match prepare() {
-        Ok((env, Some(target))) => exec_environment(
-            &command.launcher,
-            forward_args,
-            &target.environment(&env),
-            true,
-        ),
-        Ok((env, None)) => exec(&command.launcher, forward_args, &env),
+    let (mut env, external) = match prepare() {
+        Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("osdk-shim: {error}");
             if let Some(host) = host {
                 eprintln!("This global package is retained, but needs a selected, installed {host} runtime. Inspect `osdk current {host} --sources`; select one for this project with `osdk use {host}@<version>` or outside projects with `osdk use --global {host}@<version>`. No runtime was installed automatically.");
             }
-            1
+            return 1;
         }
+    };
+    if matches!(command.preferred_backend, Some("pnpm" | "yarn" | "bun")) {
+        // A shared Yarn launcher has its own version, independent of Node.
+        // Unknown versions keep the user's native settings.
+        let version = (command.preferred_backend == Some("yarn"))
+            .then(|| osdk_core::global_scripts::shared_yarn_version(&command.launcher))
+            .flatten();
+        if let Err(error) = apply_package_sources(
+            ctx,
+            &cwd,
+            &command.name,
+            version.as_deref(),
+            forward_args,
+            &mut env,
+        ) {
+            eprintln!("osdk-shim: {error}");
+            return 1;
+        }
+    }
+    if let Some(target) = external {
+        exec_environment(
+            &command.launcher,
+            forward_args,
+            &target.environment(&env),
+            true,
+        )
+    } else {
+        exec(&command.launcher, forward_args, &env)
     }
 }
 
@@ -1448,14 +1520,32 @@ fn run_and_sync_global(
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
 ) -> i32 {
+    let child_env = global_child_environment(env);
+    let context = global_script_context(&ctx.dirs, cwd, owner, exe, args, &child_env);
+    let sources = context
+        .as_ref()
+        .and_then(osdk_core::global_scripts::sources::SourceCapture::begin);
     #[cfg(unix)]
     let code = run_child_status(exe, args, env);
     #[cfg(not(unix))]
     // The Windows exec already spawns and waits (there is no process replacement).
     let code = exec(exe, args, env);
+    if let Some(sources) = sources {
+        sources.finish(code);
+    }
     reconcile_after_run(ctx, registry, dynamic_report, cwd, owner);
-    for line in diagnose_global_scripts(&ctx.dirs, cwd, owner, exe, args, env) {
-        eprintln!("osdk: {line}");
+    if let Some(report) = context
+        .as_ref()
+        .and_then(|context| diagnose_global_scripts(&ctx.dirs, context))
+    {
+        for diagnostic in &report.packages {
+            for line in osdk_core::global_scripts::render_diagnostic(diagnostic) {
+                eprintln!("osdk: {line}");
+            }
+        }
+        for unknown in &report.unknowns {
+            eprintln!("osdk: global package diagnosis skipped {unknown}");
+        }
     }
     code
 }
@@ -1467,14 +1557,9 @@ fn run_and_sync_global(
 /// This never changes the child's exit code, never edits a config file, and
 /// never runs package code. Version queries (`npm --version`) and other
 /// non-installing commands are classified as `Other` and do no package scan.
-fn diagnose_global_scripts(
-    dirs: &Dirs,
-    cwd: &std::path::Path,
-    owner: &str,
-    exe: &std::path::Path,
-    args: &[String],
+fn global_child_environment(
     overrides: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
+) -> std::collections::BTreeMap<String, String> {
     // The child inherits the shim's environment and then applies the exact
     // overrides osdk passed to the manager. Diagnostics must see the same view.
     let mut child_env: std::collections::BTreeMap<String, String> = std::env::vars_os()
@@ -1490,23 +1575,18 @@ fn diagnose_global_scripts(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
-    diagnose_global_scripts_with_env(dirs, cwd, owner, exe, args, &child_env)
+    child_env
 }
 
-/// The testable half of [`diagnose_global_scripts`]: it takes the complete child
-/// environment instead of reading the process environment.
-fn diagnose_global_scripts_with_env(
+fn global_script_context(
     dirs: &Dirs,
     cwd: &std::path::Path,
     owner: &str,
     exe: &std::path::Path,
     args: &[String],
     child_env: &std::collections::BTreeMap<String, String>,
-) -> Vec<String> {
-    use osdk_core::global_scripts::{
-        inspect_global_packages, record_diagnostics, render_diagnostic, GlobalDiagnosticContext,
-        GlobalInvocationKind, GlobalPackageLayout, GlobalPackageScope,
-    };
+) -> Option<osdk_core::global_scripts::GlobalDiagnosticContext> {
+    use osdk_core::global_scripts::{GlobalDiagnosticContext, GlobalPackageLayout};
 
     let layout = match owner {
         "npm" => GlobalPackageLayout::NpmPrefix {
@@ -1515,12 +1595,19 @@ fn diagnose_global_scripts_with_env(
         "pnpm" => GlobalPackageLayout::PnpmHome {
             home: dirs.pnpm_global_home(),
         },
-        _ => return Vec::new(),
+        _ => return None,
     };
-    let Some(context) =
-        GlobalDiagnosticContext::from_owner(owner, exe, args, child_env.clone(), cwd, layout)
-    else {
-        return Vec::new();
+    GlobalDiagnosticContext::from_owner(owner, exe, args, child_env.clone(), cwd, layout)
+}
+
+/// Diagnose a global mutation using the context captured before execution.
+/// Each entrypoint renders the changed packages and chooses its unknown hints.
+fn diagnose_global_scripts(
+    dirs: &Dirs,
+    context: &osdk_core::global_scripts::GlobalDiagnosticContext,
+) -> Option<osdk_core::global_scripts::GlobalDiagnosticReport> {
+    use osdk_core::global_scripts::{
+        inspect_global_packages, record_diagnostics, GlobalInvocationKind, GlobalPackageScope,
     };
     let invocation = &context.invocation;
     let removes = matches!(invocation.kind, GlobalInvocationKind::Remove);
@@ -1533,19 +1620,18 @@ fn diagnose_global_scripts_with_env(
                 | GlobalInvocationKind::Remove
         )
     {
-        return Vec::new();
+        return None;
     }
-    let scope = GlobalPackageScope::from_invocation(invocation);
-    let full_scan = scope.names.is_none() || removes;
-    let report = inspect_global_packages(&context, &scope);
-    let mut lines = Vec::new();
-    for diagnostic in record_diagnostics(dirs, &context, &report, full_scan) {
-        lines.extend(render_diagnostic(&diagnostic));
-    }
-    for unknown in &report.unknowns {
-        lines.push(format!("global package diagnosis skipped {unknown}"));
-    }
-    lines
+    // Removal clears disappeared keys across the root, so its report must
+    // include every remaining package to preserve their deduplication state.
+    let scope = if removes {
+        GlobalPackageScope::all()
+    } else {
+        GlobalPackageScope::from_invocation(invocation)
+    };
+    let mut report = inspect_global_packages(context, &scope);
+    report.packages = record_diagnostics(dirs, context, &report, scope.names.is_none());
+    Some(report)
 }
 
 /// Reconcile one owner's global bin shims after its process exited. A vanished
@@ -1581,6 +1667,47 @@ fn reconcile_after_run(
             }
         }
         Err(error) => eprintln!("osdk-shim: failed to sync global bins: {error}"),
+    }
+}
+
+/// System targets inherit their restored native environment, not osdk's forced roots.
+fn run_child_status_with_env(
+    exe: &PathBuf,
+    args: &[String],
+    env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        return exec_environment(exe, args, env, true);
+    }
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new(exe);
+        command.args(args);
+        command
+    };
+    #[cfg(not(windows))]
+    command.env_clear().envs(env).env_remove("OSDK_SHIM_ACTIVE");
+    #[cfg(not(windows))]
+    match command.status() {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .code()
+                    .or_else(|| status.signal().map(|signal| 128 + signal))
+                    .unwrap_or(1)
+            }
+            #[cfg(not(unix))]
+            {
+                status.code().unwrap_or(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("osdk-shim: system execution failed: {error}");
+            126
+        }
     }
 }
 
@@ -1861,6 +1988,34 @@ mod global_diagnostics_tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn diagnose_global_scripts_with_env(
+        dirs: &Dirs,
+        cwd: &std::path::Path,
+        owner: &str,
+        exe: &std::path::Path,
+        args: &[String],
+        child_env: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let Some(context) = global_script_context(dirs, cwd, owner, exe, args, child_env) else {
+            return Vec::new();
+        };
+        let Some(report) = diagnose_global_scripts(dirs, &context) else {
+            return Vec::new();
+        };
+        let mut lines: Vec<_> = report
+            .packages
+            .iter()
+            .flat_map(osdk_core::global_scripts::render_diagnostic)
+            .collect();
+        lines.extend(
+            report
+                .unknowns
+                .iter()
+                .map(|unknown| format!("global package diagnosis skipped {unknown}")),
+        );
+        lines
+    }
+
     fn test_dirs(temp: &std::path::Path) -> Dirs {
         Dirs::resolve_from(|key| match key {
             "OSDK_DATA_DIR" => Some(temp.join("data").display().to_string()),
@@ -1957,6 +2112,54 @@ mod global_diagnostics_tests {
     }
 
     #[test]
+    fn shared_diagnosis_keeps_the_captured_manager_and_native_root() {
+        use osdk_core::global_scripts::GlobalDiagnosticContext;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let native_prefix = temp.path().join("native");
+        for (prefix, name) in [
+            (dirs.npm_global_prefix(), "managed-pkg"),
+            (native_prefix.clone(), "native-pkg"),
+        ] {
+            let root = write_global_package(
+                &prefix,
+                name,
+                "1.0.0",
+                &[("postinstall", "node install.js")],
+                Some("cli.js"),
+            );
+            std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+            write_npm_global_lockfile(&prefix, name, "1.0.0");
+        }
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &native_prefix);
+        let invocation = args(&["install", "-g"]);
+        let native =
+            GlobalDiagnosticContext::native("npm", &exe, &invocation, env.clone(), temp.path())
+                .unwrap();
+        let managed =
+            global_script_context(&dirs, temp.path(), "npm", &exe, &invocation, &env).unwrap();
+        // A child can change manager metadata. Diagnosis must keep the identity
+        // captured before execution, just as source capture does.
+        std::fs::remove_file(exe.parent().unwrap().parent().unwrap().join("package.json")).unwrap();
+        for (context, expected) in [(&native, "native-pkg"), (&managed, "managed-pkg")] {
+            let report = diagnose_global_scripts(&dirs, context).unwrap();
+            assert_eq!(context.manager.version.as_deref(), Some("12.1.0"));
+            assert_eq!(report.packages.len(), 1, "{report:?}");
+            assert_eq!(report.packages[0].package.display_name, expected);
+            assert!(matches!(
+                report.packages[0].policy,
+                osdk_core::global_scripts::GlobalScriptPolicy::Blocked { .. }
+            ));
+            assert!(diagnose_global_scripts(&dirs, context)
+                .unwrap()
+                .packages
+                .is_empty());
+        }
+    }
+
+    #[test]
     fn generated_global_shim_notice_describes_generation_in_both_languages() {
         use osdk_core::i18n::{interpolate, trl, Lang};
 
@@ -1985,6 +2188,7 @@ mod global_diagnostics_tests {
             Some("cli.js"),
         );
         std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
         let exe = fake_npm(temp.path(), "12.1.0");
 
         let lines = diagnose_global_scripts_with_env(
@@ -2105,6 +2309,60 @@ mod global_diagnostics_tests {
         let second =
             diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
         assert!(second.is_empty(), "repeated identical install: {second:?}");
+    }
+
+    #[test]
+    fn named_uninstall_preserves_other_packages_diagnostic_state() {
+        use osdk_core::global_scripts::load_diagnostic_state;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let roots: Vec<_> = ["pkg-a", "pkg-b"]
+            .into_iter()
+            .map(|name| {
+                let root = write_global_package(
+                    &prefix,
+                    name,
+                    "1.0.0",
+                    &[("postinstall", "node install.js")],
+                    Some("cli.js"),
+                );
+                std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+                root
+            })
+            .collect();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let diagnose = |items: &[&str]| {
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &args(items), &env)
+        };
+
+        let first = diagnose(&["install", "-g", "pkg-a", "pkg-b"]);
+        for name in ["pkg-a", "pkg-b"] {
+            assert!(first.iter().any(|line| line.contains(name)), "{first:?}");
+        }
+        let before = load_diagnostic_state(&dirs).packages;
+        assert_eq!(before.len(), 2);
+        let b_key = format!("npm|{}|pkg-b", prefix.display());
+        let b_observation = before.get(&b_key).unwrap();
+        assert!(diagnose(&["rebuild", "-g", "pkg-b"]).is_empty());
+
+        std::fs::remove_dir_all(&roots[0]).unwrap();
+        let removed = diagnose(&["uninstall", "-g", "pkg-a"]);
+        assert!(
+            removed.is_empty(),
+            "unchanged B during uninstall: {removed:?}"
+        );
+        let after = load_diagnostic_state(&dirs).packages;
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after.get(&b_key), Some(b_observation));
+        let rebuilt = diagnose(&["rebuild", "-g", "pkg-b"]);
+        assert!(
+            rebuilt.is_empty(),
+            "unchanged B after uninstall: {rebuilt:?}"
+        );
+        assert_eq!(load_diagnostic_state(&dirs).packages, after);
     }
 
     #[test]

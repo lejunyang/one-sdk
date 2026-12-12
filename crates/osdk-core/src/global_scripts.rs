@@ -16,17 +16,24 @@
 //! doctor`; both pass the manager and configuration context that was actually
 //! used, so project-level rules are never applied to a global install.
 
+pub mod native_context;
+pub mod sources;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub use crate::backend::npm_package::InstallScriptKind;
+use crate::backend::npm_package::{
+    manifest_bin_entries, scan_node_modules, InstalledNpmPackage, InstalledNpmPackageError,
+    InstalledNpmPackageResult,
+};
 use crate::dirs::Dirs;
 use crate::inventory::read_stable_regular_file;
 use crate::package_registry::PackageManager;
 
-/// Manifest read limit; global package manifests are small JSON documents.
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Config files are usually tiny; refuse to load an unbounded file.
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -103,8 +110,16 @@ impl GlobalInvocation {
 
 #[derive(Debug, Clone)]
 pub enum GlobalPackageLayout {
-    NpmPrefix { prefix: PathBuf },
-    PnpmHome { home: PathBuf },
+    NpmPrefix {
+        prefix: PathBuf,
+    },
+    PnpmHome {
+        home: PathBuf,
+    },
+    /// An explicit native pnpm global-dir, independent of PNPM_HOME.
+    PnpmGlobalDir {
+        directory: PathBuf,
+    },
 }
 
 impl GlobalPackageLayout {
@@ -112,6 +127,7 @@ impl GlobalPackageLayout {
         match self {
             Self::NpmPrefix { prefix } => prefix,
             Self::PnpmHome { home } => home,
+            Self::PnpmGlobalDir { directory } => directory,
         }
     }
 }
@@ -139,7 +155,7 @@ impl GlobalDiagnosticContext {
         let kind = GlobalManagerKind::from_owner(owner)?;
         let version = manager_version_from_executable(executable, kind);
         let invocation = classify_invocation(kind, args, &child_env);
-        Some(Self {
+        let mut context = Self {
             manager: GlobalManagerIdentity {
                 kind,
                 version,
@@ -149,7 +165,15 @@ impl GlobalDiagnosticContext {
             cwd: cwd.to_path_buf(),
             child_env,
             layout,
-        })
+        };
+        // Both managed and native managers use the same effective global mode.
+        // Keep explicit CLI/environment choices, including --no-global, ahead
+        // of the user/global/builtin configuration layers.
+        if global_from_options(&parse_cli_values(args, kind), &context.child_env).is_none() {
+            context.invocation.global = lookup_bool(&config_layers(&context).layers, "global")
+                .is_some_and(|(global, _)| global);
+        }
+        Some(context)
     }
 }
 
@@ -226,35 +250,6 @@ fn parse_install_key(target: &str) -> Option<String> {
     Some(name)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstallScriptKind {
-    Preinstall,
-    Install,
-    Postinstall,
-    /// A `binding.gyp`/`gypfile` package runs node-gyp through npm's implicit
-    /// install step even without an explicit `install` script.
-    ImplicitNodeGyp,
-}
-
-impl InstallScriptKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Preinstall => "preinstall",
-            Self::Install => "install",
-            Self::Postinstall => "postinstall",
-            Self::ImplicitNodeGyp => "implicit node-gyp",
-        }
-    }
-}
-
-/// Whether a script ran is not recorded by npm/pnpm. Keep this explicit instead
-/// of inferring execution from the presence of an artifact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScriptHistory {
-    Unknown,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalBinState {
     Present,
@@ -288,7 +283,6 @@ pub enum GlobalPolicySource {
     /// empty npmrc files and CLI flags are not reproducible from the user's
     /// native configuration, so this is the only honest source for it.
     OsdkInstall,
-    Unknown,
 }
 
 impl GlobalPolicySource {
@@ -301,7 +295,6 @@ impl GlobalPolicySource {
             Self::BuiltinConfig(path) => format!("{}", path.display()),
             Self::Default => crate::t!("global.scripts.source_default"),
             Self::OsdkInstall => crate::t!("global.scripts.source_osdk"),
-            Self::Unknown => crate::t!("global.scripts.source_unknown"),
         }
     }
 
@@ -314,7 +307,6 @@ impl GlobalPolicySource {
             Self::BuiltinConfig(path) => format!("builtin:{}", path.display()),
             Self::Default => "default".into(),
             Self::OsdkInstall => "osdk".into(),
-            Self::Unknown => "unknown".into(),
         }
     }
 }
@@ -325,7 +317,6 @@ pub enum GlobalBlockReason {
     NotAllowListed,
     BuildsNotApproved,
     UnsupportedManagerVersion,
-    Unknown,
 }
 
 impl GlobalBlockReason {
@@ -335,7 +326,6 @@ impl GlobalBlockReason {
             Self::NotAllowListed => crate::t!("global.scripts.reason_not_listed"),
             Self::BuildsNotApproved => crate::t!("global.scripts.reason_not_approved"),
             Self::UnsupportedManagerVersion => crate::t!("global.scripts.reason_version"),
-            Self::Unknown => crate::t!("global.scripts.reason_unknown"),
         }
     }
 }
@@ -387,6 +377,41 @@ pub enum GlobalRequestedPolicy {
     Unknown(String),
 }
 
+impl GlobalRequestedPolicy {
+    /// Stable identity written by a validated osdk-owned install.
+    pub fn receipt_identity(&self) -> String {
+        match self {
+            Self::Deny => "deny".into(),
+            Self::AllowAll => "allow-all".into(),
+            Self::Packages(packages) => format!("packages:{}", packages.join(",")),
+            Self::Unknown(_) => unreachable!("unknown build policies only come from receipts"),
+        }
+    }
+
+    /// Read a recorded policy; old or future values retain an unknown reason.
+    pub fn from_receipt(raw: &str) -> Self {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("deny") {
+            return Self::Deny;
+        }
+        if raw.eq_ignore_ascii_case("allow-all") {
+            return Self::AllowAll;
+        }
+        if let Some(rest) = raw.strip_prefix("packages:") {
+            let entries: Vec<String> = rest
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !entries.is_empty() {
+                return Self::Packages(entries);
+            }
+        }
+        Self::Unknown(format!("unrecognized build policy `{raw}`"))
+    }
+}
+
 /// Identity of an osdk-owned global install, paired with its recorded policy.
 #[derive(Debug, Clone)]
 pub struct OsdkInstallPolicy {
@@ -436,7 +461,7 @@ pub enum GlobalRemedy {
     ///
     /// `reinstall` is the exact target to pass to the same global install
     /// command when the package's registry identity is known. For a link,
-    /// alias, local tarball, or unknown source it is `None`: the user must add
+    /// alias, local or remote tarball, or unknown source it is `None`: the user must add
     /// the allow flag to the original install command instead, because
     /// substituting a registry spec would install a different package.
     NativePolicy {
@@ -445,13 +470,16 @@ pub enum GlobalRemedy {
         entries: Vec<String>,
         reinstall: Option<String>,
     },
+    /// The npm source is unverified: keep the original install command and
+    /// ask the user to verify its permission identity before adding a rule.
+    NpmAllowUnverifiedSource,
     /// Reinstall the same registry identity.
     NativeReinstall {
         manager: GlobalManagerKind,
         spec: String,
     },
     /// Reinstall through the original non-registry source; osdk cannot invent a
-    /// registry spec for a link, alias, or local tarball.
+    /// registry spec for a link, alias, local tarball, or non-registry remote tarball.
     ReinstallOriginalSource { package: String },
     /// Reinstall an osdk-owned global install through osdk itself. Its isolated
     /// configuration never reads the user's npmrc, so a native `npm config set`
@@ -472,7 +500,6 @@ pub struct GlobalPackageDiagnostic {
     pub package: GlobalPackageIdentity,
     pub scripts: Vec<InstallScriptKind>,
     pub policy: GlobalScriptPolicy,
-    pub history: ScriptHistory,
     pub artifacts: Vec<GlobalBinObservation>,
     pub remedies: Vec<GlobalRemedy>,
     pub observation_key: String,
@@ -502,7 +529,6 @@ fn artifact_anomaly(observation: &GlobalBinObservation) -> bool {
 
 #[derive(Debug, Clone)]
 pub struct GlobalDiagnosticReport {
-    pub manager: GlobalManagerIdentity,
     pub packages: Vec<GlobalPackageDiagnostic>,
     /// Packages whose manifest could not be read. Reported as unknown rather
     /// than silently dropped.
@@ -543,25 +569,24 @@ fn inspect_with(
 ) -> GlobalDiagnosticReport {
     let mut packages = Vec::new();
     let mut unknowns = Vec::new();
-    for root in package_roots(&context.layout) {
-        if !scope.includes(&root.install_key) {
-            continue;
-        }
-        match inspect_package(context, &root, osdk) {
-            Ok(diagnostic) => packages.push(diagnostic),
-            Err(reason) => unknowns.push(format!(
-                "{} at {}: {reason}",
-                root.install_key,
-                root.root.display()
-            )),
+    for entry in installed_packages(&context.layout) {
+        match entry {
+            Ok(package) if scope.includes(&package.install_key) => {
+                packages.push(inspect_package(context, &package, osdk));
+            }
+            Err(error) if error.install_key.is_empty() || scope.includes(&error.install_key) => {
+                unknowns.push(format!(
+                    "{} at {}: {}",
+                    error.install_key,
+                    error.root.display(),
+                    error.error
+                ));
+            }
+            _ => {}
         }
     }
     packages.sort_by(|left, right| left.package.install_key.cmp(&right.package.install_key));
-    GlobalDiagnosticReport {
-        manager: context.manager.clone(),
-        packages,
-        unknowns,
-    }
+    GlobalDiagnosticReport { packages, unknowns }
 }
 
 #[derive(Debug, Clone)]
@@ -570,46 +595,76 @@ struct PackageRoot {
     root: PathBuf,
 }
 
+// Source capture still consumes path-only records. Its enumeration shares the
+// same inventory, including paths whose manifests could not be decoded.
 fn package_roots(layout: &GlobalPackageLayout) -> Vec<PackageRoot> {
-    let mut roots = Vec::new();
+    installed_packages(layout)
+        .into_iter()
+        .filter(|entry| !matches!(entry, Err(error) if error.install_key.is_empty()))
+        .map(|entry| {
+            let (install_key, root) = match entry {
+                Ok(package) => (package.install_key, package.root),
+                Err(error) => (error.install_key, error.root),
+            };
+            PackageRoot { install_key, root }
+        })
+        .collect()
+}
+
+fn installed_packages(layout: &GlobalPackageLayout) -> Vec<InstalledNpmPackageResult> {
+    let mut modules = Vec::new();
     match layout {
         GlobalPackageLayout::NpmPrefix { prefix } => {
-            let modules = prefix.join(if cfg!(windows) {
+            modules.push(prefix.join(if cfg!(windows) {
                 "node_modules"
             } else {
                 "lib/node_modules"
-            });
-            collect_package_roots(&modules, &mut roots);
+            }));
         }
-        GlobalPackageLayout::PnpmHome { home } => {
-            // pnpm's global layout moved between versions: 9 used
-            // `<home>/global/5/node_modules`, 10/11 use `<home>/v<N>/<hash>/node_modules`.
-            // Walk a bounded tree looking for `node_modules` directories instead
-            // of hard-coding one version's spelling.
-            collect_node_modules(home, 0, &mut roots);
+        GlobalPackageLayout::PnpmHome { home }
+        | GlobalPackageLayout::PnpmGlobalDir { directory: home } => {
+            collect_node_modules(home, 0, &mut modules);
         }
     }
-    roots.sort_by(|left, right| {
-        left.install_key
-            .cmp(&right.install_key)
-            .then_with(|| left.root.cmp(&right.root))
-    });
-    if matches!(layout, GlobalPackageLayout::PnpmHome { .. }) {
-        // pnpm 11 exposes each group through both a directory and a hash
-        // symlink. Keep one observation of that physical package, while
-        // retaining different versions and different installation aliases.
+    let mut packages = Vec::new();
+    for modules in modules {
+        match scan_node_modules(&modules) {
+            Ok(entries) => packages.extend(entries),
+            Err(error) => packages.push(Err(Box::new(InstalledNpmPackageError {
+                install_key: String::new(),
+                root: modules,
+                error,
+            }))),
+        }
+    }
+    fn location(package: &InstalledNpmPackageResult) -> (&str, &Path) {
+        match package {
+            Ok(package) => (&package.install_key, &package.root),
+            Err(error) => (&error.install_key, &error.root),
+        }
+    }
+    // pnpm itself is a tool, rather than a diagnosed global package.
+    packages.retain(|package| location(package).0 != "pnpm");
+    packages.sort_by(|left, right| location(left).cmp(&location(right)));
+    if matches!(
+        layout,
+        GlobalPackageLayout::PnpmHome { .. } | GlobalPackageLayout::PnpmGlobalDir { .. }
+    ) {
+        // pnpm exposes each group through a directory and a hash symlink.
+        // Deduplicate failures too, retaining aliases and different versions.
         let mut seen = BTreeSet::new();
-        roots.retain(|root| {
-            let physical = std::fs::canonicalize(&root.root).unwrap_or_else(|_| root.root.clone());
-            seen.insert((root.install_key.clone(), physical))
+        packages.retain(|package| {
+            let (key, root) = location(package);
+            let physical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            seen.insert((key.to_string(), physical))
         });
     } else {
-        roots.dedup_by(|left, right| left.root == right.root);
+        packages.dedup_by(|left, right| location(left).1 == location(right).1);
     }
-    roots
+    packages
 }
 
-fn collect_node_modules(dir: &Path, depth: usize, roots: &mut Vec<PackageRoot>) {
+fn collect_node_modules(dir: &Path, depth: usize, modules: &mut Vec<PathBuf>) {
     if depth > MAX_PNPM_SCAN_DEPTH {
         return;
     }
@@ -624,69 +679,46 @@ fn collect_node_modules(dir: &Path, depth: usize, roots: &mut Vec<PackageRoot>) 
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if name == "node_modules" {
-            collect_package_roots(&path, roots);
+            modules.push(path);
             continue;
         }
-        // The content-addressed store can be enormous; global packages are
-        // linked from it, so there is no need to walk into it.
+        // The linked packages are exposed by node_modules; avoid the store.
         if name == ".pnpm" || name == "store" {
             continue;
         }
-        collect_node_modules(&path, depth + 1, roots);
-    }
-}
-
-fn collect_package_roots(modules: &Path, roots: &mut Vec<PackageRoot>) {
-    let Ok(entries) = std::fs::read_dir(modules) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || matches!(name.as_str(), "npm" | "corepack" | "pnpm") {
-            continue;
-        }
-        let path = entry.path();
-        if name.starts_with('@') && path.is_dir() {
-            let Ok(scoped) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for scoped in scoped.flatten() {
-                let scoped_name = scoped.file_name().to_string_lossy().into_owned();
-                roots.push(PackageRoot {
-                    install_key: format!("{name}/{scoped_name}"),
-                    root: scoped.path(),
-                });
-            }
-        } else if path.is_dir() {
-            roots.push(PackageRoot {
-                install_key: name,
-                root: path,
-            });
-        }
+        collect_node_modules(&path, depth + 1, modules);
     }
 }
 
 fn inspect_package(
     context: &GlobalDiagnosticContext,
-    root: &PackageRoot,
+    package: &InstalledNpmPackage,
     osdk: Option<&OsdkInstallPolicy>,
-) -> Result<GlobalPackageDiagnostic, String> {
-    let manifest_path = root.root.join("package.json");
-    let bytes = read_stable_regular_file(&manifest_path, MAX_MANIFEST_BYTES)
-        .map_err(|error| format!("cannot read package.json: {error}"))?;
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|error| format!("invalid package.json: {error}"))?;
-    let manifest_name = manifest["name"].as_str().unwrap_or("");
-    let display_name = if manifest_name.is_empty() {
+) -> GlobalPackageDiagnostic {
+    let root = PackageRoot {
+        install_key: package.install_key.clone(),
+        root: package.root.clone(),
+    };
+    let display_name = if package.manifest_name.is_empty() {
         root.install_key.clone()
     } else {
-        manifest_name.to_string()
+        package.manifest_name.clone()
     };
-    let version = manifest["version"].as_str().map(str::to_string);
-    let resolved = resolved_source(context, root);
-    let source = detect_source(root, manifest_name, resolved.as_deref());
-    let scripts = declared_scripts(&manifest, &root.root);
-    let artifacts = observe_bins(root, &manifest);
+    let version = if package.version.is_empty() {
+        None
+    } else {
+        Some(package.version.clone())
+    };
+    let resolved = resolved_source(context, &root);
+    let source = detect_source(&root, &package.manifest_name, resolved.as_deref());
+    let scripts = package.scripts.clone();
+    let artifacts = observe_bin_entries(
+        &package.root,
+        package
+            .bins
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path())),
+    );
     let identity = GlobalPackageIdentity {
         install_key: root.install_key.clone(),
         display_name,
@@ -701,98 +733,42 @@ fn inspect_package(
         package: identity,
         scripts,
         policy,
-        history: ScriptHistory::Unknown,
         artifacts,
         remedies,
         observation_key: String::new(),
     };
     diagnostic.observation_key = fingerprint(context, &diagnostic);
-    Ok(diagnostic)
+    diagnostic
 }
 
-fn declared_scripts(manifest: &serde_json::Value, root: &Path) -> Vec<InstallScriptKind> {
-    let mut scripts = Vec::new();
-    let object = manifest["scripts"].as_object();
-    for (key, kind) in [
-        ("preinstall", InstallScriptKind::Preinstall),
-        ("install", InstallScriptKind::Install),
-        ("postinstall", InstallScriptKind::Postinstall),
-    ] {
-        if object
-            .and_then(|scripts| scripts.get(key))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty())
-        {
-            scripts.push(kind);
-        }
-    }
-    let has_install = scripts
-        .iter()
-        .any(|kind| matches!(kind, InstallScriptKind::Install));
-    let gyp = manifest["gypfile"].as_bool() == Some(true)
-        || (manifest["gypfile"].is_null() && root.join("binding.gyp").is_file());
-    if gyp && !has_install {
-        scripts.push(InstallScriptKind::ImplicitNodeGyp);
-    }
-    scripts
-}
-
+// Source binding already has the manifest bytes for hashing. Decode its bins
+// through the shared parser rather than reading the manifest a second time.
 fn observe_bins(root: &PackageRoot, manifest: &serde_json::Value) -> Vec<GlobalBinObservation> {
-    let mut bins = BTreeMap::new();
-    if let Some(bin) = manifest["bin"].as_str() {
-        let command = manifest["name"]
-            .as_str()
-            .and_then(|name| name.rsplit('/').next())
-            .unwrap_or(&root.install_key)
-            .to_string();
-        bins.insert(command, bin.to_string());
-    } else if let Some(entries) = manifest["bin"].as_object() {
-        for (command, target) in entries {
-            if let Some(target) = target.as_str() {
-                bins.insert(command.clone(), target.to_string());
-            }
-        }
-    }
-    bins.into_iter()
-        .filter(|(command, _)| crate::pipeline::validate_safe_filename("npm bin", command).is_ok())
-        .filter_map(|(command, target)| {
-            let relative = normalize_bin_target(&target)?;
-            let path = root.root.join(&relative);
-            let state = observe_bin_state(&path);
-            let observation_key = bin_fingerprint(&command, &path, state);
-            Some(GlobalBinObservation {
-                command,
-                target: path,
-                state,
-                observation_key,
-            })
-        })
-        .collect()
+    let name = manifest["name"].as_str().unwrap_or(&root.install_key);
+    let bins = manifest_bin_entries(manifest, name).unwrap_or_default();
+    observe_bin_entries(
+        &root.root,
+        bins.iter()
+            .map(|(name, path)| (name.as_str(), path.as_path())),
+    )
 }
 
-/// Reject absolute paths, drive/UNC prefixes, and `..` components. The target
-/// is data from a package manifest and may have been written on another
-/// platform, so both separators are checked explicitly before joining.
-fn normalize_bin_target(target: &str) -> Option<PathBuf> {
-    let normalized = target.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.contains(':') {
-        return None;
-    }
-    let mut path = PathBuf::new();
-    for part in normalized.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
+fn observe_bin_entries<'a>(
+    root: &Path,
+    bins: impl Iterator<Item = (&'a str, &'a Path)>,
+) -> Vec<GlobalBinObservation> {
+    bins.map(|(command, relative)| {
+        let path = root.join(relative);
+        let state = observe_bin_state(&path);
+        let observation_key = bin_fingerprint(command, &path, state);
+        GlobalBinObservation {
+            command: command.to_string(),
+            target: path,
+            state,
+            observation_key,
         }
-        if part == ".." {
-            return None;
-        }
-        path.push(part);
-    }
-    if path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(path)
-    }
+    })
+    .collect()
 }
 
 fn observe_bin_state(path: &Path) -> GlobalBinState {
@@ -884,6 +860,9 @@ fn resolved_source(context: &GlobalDiagnosticContext, root: &PackageRoot) -> Opt
             "lib/node_modules"
         });
         if let Some(resolved) = npm_resolved(&modules, &root.install_key) {
+            return Some(resolved);
+        }
+        if let Some(resolved) = sources::recorded_source(context, root) {
             return Some(resolved);
         }
     }
@@ -1434,6 +1413,9 @@ fn npm_allow_scripts_coverage(
     package: &GlobalPackageIdentity,
     cwd: &Path,
 ) -> AllowCoverage {
+    if package.source == GlobalPackageSource::Unknown || package.resolved_identity.is_none() {
+        return AllowCoverage::Unknown;
+    }
     let mut unknown = false;
     for entry in entries {
         match allow_entry_coverage(entry, package, cwd) {
@@ -1752,7 +1734,10 @@ fn config_layers(context: &GlobalDiagnosticContext) -> ConfigSet {
             .iter()
             .find_map(|layer| layer.values.get("global-dir"))
             .map(|value| resolve_config_path(context, value))
-            .unwrap_or_else(|| home.join("global"));
+            .unwrap_or_else(|| match &context.layout {
+                GlobalPackageLayout::PnpmGlobalDir { directory } => directory.clone(),
+                _ => home.join("global"),
+            });
         let path = global_dir.join("v11/pnpm-workspace.yaml");
         match read_pnpm_workspace(&path) {
             Ok(policy) => set.pnpm_workspace = Some((path, policy)),
@@ -1767,7 +1752,7 @@ fn read_pnpm_workspace(path: &Path) -> Result<PnpmWorkspacePolicy, ConfigReadErr
     let bytes = match read_stable_regular_file(path, MAX_CONFIG_BYTES) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ConfigReadError::Missing);
+            return Err(ConfigReadError::Missing)
         }
         Err(_) => return Err(ConfigReadError::Unreadable),
     };
@@ -1798,9 +1783,8 @@ fn read_config_file(
 }
 
 /// Parse an npmrc file, expanding `${VAR}` placeholders from the child
-/// environment the way npm does. An unresolved placeholder makes npm fail to
-/// load the file, so the whole file is reported unreadable instead of silently
-/// keeping the literal text.
+/// environment the way npm does. An unresolved required placeholder leaves
+/// the effective path uncertain, so diagnosis reports the file unreadable.
 fn parse_npmrc(text: &str, env: &BTreeMap<String, String>) -> Option<BTreeMap<String, String>> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     for line in text.lines() {
@@ -1830,24 +1814,47 @@ fn parse_npmrc(text: &str, env: &BTreeMap<String, String>) -> Option<BTreeMap<St
     Some(values)
 }
 
-/// Replace `${VAR}` with the environment value. `None` means a placeholder
-/// could not be resolved, matching npm's config loader.
+/// Expand npm's environment syntax, including optional and escaped variables.
+/// An unresolved required variable is conservative Unknown for diagnosis.
 fn expand_env(value: &str, env: &BTreeMap<String, String>) -> Option<String> {
+    // Keep the regex engine out of the shim. A second '$' terminates a
+    // malformed candidate, so nested starts are still visited in linear time.
     let mut result = String::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        result.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let Some(end) = after.find('}') else {
-            // An unterminated placeholder is literal text, as in npm.
-            result.push_str(&rest[start..]);
-            return Some(result);
+    let mut end = 0;
+    for (start, _) in value.match_indices("${") {
+        let tail = &value[start + 2..];
+        let Some(boundary) = tail.find(['$', '{', '}', '?']) else {
+            break;
         };
-        let replaced = env_value(env, &after[..end])?;
-        result.push_str(&replaced);
-        rest = &after[end + 1..];
+        let (name, rest) = tail.split_at(boundary);
+        let optional = rest.starts_with("?}");
+        if name.is_empty() || !(optional || rest.starts_with('}')) {
+            continue;
+        }
+
+        // Each pair of backslashes contributes one literal slash. An odd
+        // one escapes the entire placeholder, including an optional '?'.
+        let prefix = &value[end..start];
+        let escapes = prefix.len() - prefix.trim_end_matches('\\').len();
+        result.push_str(&prefix[..prefix.len() - escapes.div_ceil(2)]);
+        end = start + 2 + name.len() + if optional { 2 } else { 1 };
+        if escapes % 2 == 1 {
+            result.push_str(&value[start..end]);
+            continue;
+        }
+
+        let replacement = if cfg!(windows) {
+            env_value(env, name)
+        } else {
+            env.get(name).cloned()
+        };
+        match replacement {
+            Some(value) => result.push_str(&value),
+            None if optional => {}
+            None => return None,
+        }
     }
-    result.push_str(rest);
+    result.push_str(&value[end..]);
     Some(result)
 }
 
@@ -1868,6 +1875,13 @@ fn config_files(context: &GlobalDiagnosticContext) -> Vec<(GlobalPolicySource, P
     let mut files = Vec::new();
     let cli = parse_cli_values(&context.invocation.config_args, context.manager.kind);
     let env = |key: &str| env_value(&context.child_env, key);
+    // npm loads builtin defaults before selecting the user/global files.
+    let builtin_config =
+        manager_package_root(&context.manager.executable, context.manager.kind.label())
+            .map(|root| root.join("npmrc"));
+    let builtin_values = builtin_config
+        .as_deref()
+        .and_then(|path| read_config_file(path, &context.child_env).ok());
 
     let home = env("HOME")
         .or_else(|| env("USERPROFILE"))
@@ -1882,6 +1896,12 @@ fn config_files(context: &GlobalDiagnosticContext) -> Vec<(GlobalPolicySource, P
         .get("userconfig")
         .cloned()
         .or_else(|| env("npm_config_userconfig"))
+        .or_else(|| {
+            builtin_values
+                .as_ref()
+                .and_then(|values| values.get("userconfig"))
+                .cloned()
+        })
         .map(|value| resolve_config_path(context, &value))
         .or_else(|| home.map(|home| home.join(".npmrc")));
     // npm lets the user npmrc redirect `prefix` and `globalconfig`. Read it
@@ -1901,6 +1921,12 @@ fn config_files(context: &GlobalDiagnosticContext) -> Vec<(GlobalPolicySource, P
                 .and_then(|values| values.get("prefix"))
                 .map(|value| resolve_config_path(context, value))
         })
+        .or_else(|| {
+            builtin_values
+                .as_ref()
+                .and_then(|values| values.get("prefix"))
+                .map(|value| resolve_config_path(context, value))
+        })
         .unwrap_or_else(|| context.layout.root().to_path_buf());
     let global_config = cli
         .get("globalconfig")
@@ -1912,14 +1938,19 @@ fn config_files(context: &GlobalDiagnosticContext) -> Vec<(GlobalPolicySource, P
                 .and_then(|values| values.get("globalconfig"))
                 .cloned()
         })
+        .or_else(|| {
+            builtin_values
+                .as_ref()
+                .and_then(|values| values.get("globalconfig"))
+                .cloned()
+        })
         .map(|value| resolve_config_path(context, &value))
         .or_else(|| Some(prefix.join("etc").join("npmrc")));
     if let Some(path) = global_config {
         files.push((GlobalPolicySource::GlobalConfig(path.clone()), path));
     }
 
-    if let Some(root) = manager_package_root(&context.manager.executable, context.manager.kind) {
-        let path = root.join("npmrc");
+    if let Some(path) = builtin_config {
         files.push((GlobalPolicySource::BuiltinConfig(path.clone()), path));
     }
 
@@ -1927,6 +1958,13 @@ fn config_files(context: &GlobalDiagnosticContext) -> Vec<(GlobalPolicySource, P
 }
 
 fn resolve_config_path(context: &GlobalDiagnosticContext, value: &str) -> PathBuf {
+    if value.starts_with("~/") || cfg!(windows) && value.starts_with("~\\") {
+        if let Some(home) = env_value(&context.child_env, "HOME")
+            .or_else(|| env_value(&context.child_env, "USERPROFILE"))
+        {
+            return PathBuf::from(home).join(&value[2..]);
+        }
+    }
     let path = PathBuf::from(value);
     if path.is_absolute() {
         path
@@ -1985,6 +2023,9 @@ fn parse_cli_values(args: &[String], kind: GlobalManagerKind) -> BTreeMap<String
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
+        if arg == "--" {
+            break;
+        }
         if let Some(rest) = arg.strip_prefix("--") {
             if let Some((key, value)) = rest.split_once('=') {
                 push_cli_value(&mut values, key, value);
@@ -2020,6 +2061,20 @@ fn push_cli_value(values: &mut BTreeMap<String, String>, key: &str, value: &str)
     }
 }
 
+fn global_from_options(
+    cli: &BTreeMap<String, String>,
+    env: &BTreeMap<String, String>,
+) -> Option<bool> {
+    cli.get("global")
+        .map(|value| parse_bool(value))
+        .or_else(|| {
+            cli.get("location")
+                .map(|value| value.eq_ignore_ascii_case("global"))
+        })
+        .or_else(|| env_value(env, "npm_config_global").map(|value| parse_bool(&value)))
+        .or_else(|| env_value(env, "pnpm_config_global").map(|value| parse_bool(&value)))
+}
+
 fn classify_invocation(
     kind: GlobalManagerKind,
     args: &[String],
@@ -2038,14 +2093,7 @@ fn classify_invocation(
     let env_bool = |key: &str| env_value(env, key).map(|value| parse_bool(&value));
     // CLI beats environment, and an explicit `--global=false`/`--no-global`
     // must not be read as "the key is present, so global".
-    let global = cli_bool("global")
-        .or_else(|| {
-            cli.get("location")
-                .map(|value| value.eq_ignore_ascii_case("global"))
-        })
-        .or_else(|| env_bool("npm_config_global"))
-        .or_else(|| env_bool("pnpm_config_global"))
-        .unwrap_or(false);
+    let global = global_from_options(&cli, env).unwrap_or(false);
     let dry_run = cli_bool("dry-run")
         .or_else(|| env_bool("npm_config_dry_run"))
         .or_else(|| env_bool("pnpm_config_dry_run"))
@@ -2060,25 +2108,26 @@ fn classify_invocation(
 }
 
 fn command_and_targets(args: &[String], kind: GlobalManagerKind) -> (Option<String>, Vec<String>) {
-    let mut command = None;
+    let manager = match kind {
+        GlobalManagerKind::Npm => PackageManager::Npm,
+        GlobalManagerKind::Pnpm => PackageManager::Pnpm,
+    };
+    let command_index =
+        crate::package_registry::first_positional_index(manager, kind.label(), None, args, 0);
+    let command = command_index.map(|index| args[index].clone());
     let mut targets = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg.starts_with('-') {
-            if !arg.contains('=') && option_takes_value(kind, arg) {
-                index += 2;
-                continue;
-            }
-            index += 1;
-            continue;
+    if let Some(command_index) = command_index {
+        let mut start = command_index + 1;
+        while let Some(index) = crate::package_registry::first_positional_index(
+            manager,
+            kind.label(),
+            command.as_deref(),
+            args,
+            start,
+        ) {
+            targets.push(args[index].clone());
+            start = index + 1;
         }
-        if command.is_none() {
-            command = Some(arg.clone());
-        } else {
-            targets.push(arg.clone());
-        }
-        index += 1;
     }
     (command, targets)
 }
@@ -2096,14 +2145,22 @@ pub fn manager_version_from_executable(
     executable: &Path,
     kind: GlobalManagerKind,
 ) -> Option<String> {
-    let root = manager_package_root(executable, kind)?;
+    named_manager_version(executable, kind.label())
+}
+
+/// Identify Yarn from its installed package metadata without running a probe.
+pub fn shared_yarn_version(executable: &Path) -> Option<String> {
+    named_manager_version(executable, "yarn")
+}
+
+fn named_manager_version(executable: &Path, expected: &str) -> Option<String> {
+    let root = manager_package_root(executable, expected)?;
     let bytes = read_stable_regular_file(&root.join("package.json"), MAX_MANIFEST_BYTES).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     value["version"].as_str().map(str::to_string)
 }
 
-fn manager_package_root(executable: &Path, kind: GlobalManagerKind) -> Option<PathBuf> {
-    let expected = kind.label();
+fn manager_package_root(executable: &Path, expected: &str) -> Option<PathBuf> {
     let canonical = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
     let mut current = canonical.parent();
     let mut depth = 0;
@@ -2166,21 +2223,52 @@ fn remedies(
                 });
             } else {
                 // Only a confirmed registry identity may be named as the
-                // reinstall target. For a link, alias, local tarball, or
+                // reinstall target. For a link, alias, local or remote tarball, or
                 // unknown source the user must reuse the original command.
-                let reinstall = match package.source {
-                    GlobalPackageSource::Registry => Some(package.spec()),
-                    _ => None,
+                let entry = if context.manager.kind == GlobalManagerKind::Npm {
+                    npm_allow_entry(package)
+                } else {
+                    Some(package.install_key.clone())
                 };
-                remedies.push(GlobalRemedy::NativePolicy {
-                    manager: context.manager.kind,
-                    location: source.clone(),
-                    entries: vec![package.install_key.clone()],
-                    reinstall,
-                });
+                if let Some(entry) = entry {
+                    let reinstall = match package.source {
+                        GlobalPackageSource::Registry
+                            if context.manager.kind == GlobalManagerKind::Npm =>
+                        {
+                            package
+                                .resolved_identity
+                                .as_deref()
+                                .and_then(registry_identity_from_url)
+                                .and_then(|(name, version)| {
+                                    version.map(|version| format!("{name}@{version}"))
+                                })
+                        }
+                        GlobalPackageSource::Registry => Some(package.spec()),
+                        _ => None,
+                    };
+                    remedies.push(GlobalRemedy::NativePolicy {
+                        manager: context.manager.kind,
+                        location: source.clone(),
+                        entries: vec![entry],
+                        reinstall,
+                    });
+                } else {
+                    remedies.push(GlobalRemedy::NpmAllowUnverifiedSource);
+                    remedies.push(GlobalRemedy::Inspect {
+                        locations: vec![package.root.clone(), context.layout.root().to_path_buf()],
+                        reason:
+                            "the resolved source could not be verified for an allow-scripts entry"
+                                .into(),
+                    });
+                }
             }
         }
         GlobalScriptPolicy::Unknown { locations, .. } => {
+            if context.manager.kind == GlobalManagerKind::Npm
+                && package.source == GlobalPackageSource::Unknown
+            {
+                remedies.push(GlobalRemedy::NpmAllowUnverifiedSource);
+            }
             remedies.push(GlobalRemedy::Inspect {
                 locations: locations.clone(),
                 reason: "the effective script policy could not be determined".into(),
@@ -2206,6 +2294,19 @@ fn remedies(
         }
     }
     remedies
+}
+
+/// Use the same resolved identity as npm's policy matcher in repair hints.
+fn npm_allow_entry(package: &GlobalPackageIdentity) -> Option<String> {
+    let resolved = package.resolved_identity.as_deref()?;
+    match package.source {
+        GlobalPackageSource::Registry | GlobalPackageSource::Alias => {
+            registry_identity_from_url(resolved).map(|(name, _)| name)
+        }
+        GlobalPackageSource::Local | GlobalPackageSource::Remote => Some(resolved.to_string()),
+        GlobalPackageSource::Link => Some(format!("file:{resolved}")),
+        GlobalPackageSource::Unknown => None,
+    }
 }
 
 /// osdk-owned installs are not fixed by editing the user's native config: they
@@ -2509,6 +2610,9 @@ pub fn render_diagnostic(diagnostic: &GlobalPackageDiagnostic) -> Vec<String> {
     }
     for remedy in &diagnostic.remedies {
         match remedy {
+            GlobalRemedy::NpmAllowUnverifiedSource => {
+                lines.push(crate::t!("global.scripts.npm_allow_unverified"));
+            }
             GlobalRemedy::NativePolicy {
                 manager,
                 location,
@@ -2518,7 +2622,7 @@ pub fn render_diagnostic(diagnostic: &GlobalPackageDiagnostic) -> Vec<String> {
                 // The allow entry is a permission rule, not an install target.
                 // Only a confirmed registry identity can be named as the spec
                 // to reinstall; otherwise point at the original command.
-                let entry = entries.join(",");
+                let entry = quote_permission_entry(&entries.join(","));
                 match (manager, reinstall) {
                     (GlobalManagerKind::Npm, Some(spec)) => {
                         lines.push(crate::t!(
@@ -2593,12 +2697,31 @@ pub fn render_diagnostic(diagnostic: &GlobalPackageDiagnostic) -> Vec<String> {
     lines
 }
 
+/// Keep a file permission (including spaces) one argument in POSIX shells and
+/// PowerShell, the native Windows acceptance shell.
+fn quote_permission_entry(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-._/@:,".contains(&byte))
+    {
+        return value.to_string();
+    }
+    #[cfg(windows)]
+    let escaped = value.replace('\'', "''");
+    #[cfg(not(windows))]
+    let escaped = value.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
 /// Translate explanations at the display boundary. The stored English reason
 /// remains unchanged, so changing the UI language does not reset dedup keys.
 fn render_reason(reason: &str) -> String {
     let key = match reason {
         "ignore-scripts overrides every allow entry" => "global.scripts.inspect_ignore",
         "the effective script policy could not be determined" => "global.scripts.inspect_unknown",
+        "the resolved source could not be verified for an allow-scripts entry" => {
+            "global.scripts.inspect_unverified_source"
+        }
         "one or more package-manager config files could not be read" => {
             "global.scripts.inspect_unreadable"
         }
@@ -2606,6 +2729,12 @@ fn render_reason(reason: &str) -> String {
             "global.scripts.inspect_pnpm_workspace"
         }
         _ => {
+            if let Some(raw) = reason
+                .strip_prefix("unrecognized build policy `")
+                .and_then(|value| value.strip_suffix('`'))
+            {
+                return crate::t!("global.scripts.inspect_build_policy", raw = raw);
+            }
             for manager in ["npm", "pnpm"] {
                 if let Some(path) = reason
                     .strip_prefix(&format!("the {manager} version of "))
@@ -2641,6 +2770,62 @@ fn render_reason(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_scanner_keeps_bad_packages_unknown_in_npm_and_pnpm_layouts() {
+        for pnpm in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let prefix = npm_prefix(temp.path());
+            let modules_dir = if pnpm {
+                prefix.join("global/5/node_modules")
+            } else {
+                modules(&prefix)
+            };
+            write_package(
+                &modules_dir.join("@scope/good"),
+                "@scope/good",
+                "1.0.0",
+                &[("postinstall", "node setup.js")],
+                &[],
+            );
+            for (key, bin) in [
+                ("bad-shape", serde_json::json!({"bad":42})),
+                ("bad-path", serde_json::json!({"bad":"..\\outside"})),
+            ] {
+                let root = modules_dir.join(key);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(
+                    root.join("package.json"),
+                    serde_json::json!({"name":key,"version":"1.0.0","bin":bin}).to_string(),
+                )
+                .unwrap();
+            }
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let mut ctx = npm_blocked_context(temp.path(), prefix.clone(), &home);
+            if pnpm {
+                ctx.layout = GlobalPackageLayout::PnpmHome { home: prefix };
+            }
+            let report = inspect_global_packages(&ctx, &GlobalPackageScope::all());
+            assert_eq!(report.packages.len(), 1, "{pnpm}");
+            assert_eq!(report.packages[0].package.install_key, "@scope/good");
+            assert_eq!(report.packages[0].scripts, [InstallScriptKind::Postinstall]);
+            assert!(report.packages[0].artifacts.is_empty());
+            assert_eq!(report.unknowns.len(), 2, "{pnpm}: {:?}", report.unknowns);
+            assert!(report
+                .unknowns
+                .iter()
+                .any(|error| error.contains("bad-shape")));
+            assert!(report
+                .unknowns
+                .iter()
+                .any(|error| error.contains("bad-path")));
+            let scoped =
+                inspect_global_packages(&ctx, &GlobalPackageScope::named(["@scope/good".into()]));
+            assert_eq!(scoped.packages.len(), 1);
+            assert!(scoped.unknowns.is_empty());
+        }
+    }
 
     fn context(
         kind: GlobalManagerKind,
@@ -2723,6 +2908,11 @@ mod tests {
             &[("pkg", "cli.js")],
         );
         std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_lock(
+            &prefix,
+            "pkg",
+            "https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz",
+        );
         let home = temp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let context = GlobalDiagnosticContext {
@@ -2837,10 +3027,51 @@ mod tests {
         assert_eq!(diagnostic.package.source, GlobalPackageSource::Local);
         let text = render_diagnostic(diagnostic).join("\n");
         assert!(
-            text.contains("add --allow-scripts=pkg to the original global install command"),
+            text.contains(
+                "add --allow-scripts=file:../pkg-1.0.0.tgz to the original global install command"
+            ),
             "{text}"
         );
         assert!(!text.contains("npm install -g --allow-scripts"), "{text}");
+    }
+
+    #[test]
+    fn npm_unknown_source_keeps_the_original_command_in_blocked_and_unknown_policy() {
+        for config in ["", "allow-scripts=pkg\n"] {
+            let temp = tempfile::tempdir().unwrap();
+            let prefix = npm_prefix(temp.path());
+            let root = modules(&prefix).join("pkg");
+            write_package(
+                &root,
+                "pkg",
+                "1.0.0",
+                &[("postinstall", "node install.js")],
+                &[("pkg", "cli.js")],
+            );
+            std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join(".npmrc"), config).unwrap();
+            let context = npm_blocked_context(temp.path(), prefix, &home);
+            let report = inspect_global_packages(&context, &GlobalPackageScope::all());
+            let diagnostic = &report.packages[0];
+            assert_eq!(diagnostic.package.source, GlobalPackageSource::Unknown);
+            if config.is_empty() {
+                assert!(diagnostic.policy.is_blocked());
+            } else {
+                assert!(matches!(
+                    diagnostic.policy,
+                    GlobalScriptPolicy::Unknown { .. }
+                ));
+            }
+            let text = render_diagnostic(diagnostic).join("\n");
+            assert!(text.contains("add --allow-scripts=<SOURCE>"), "{text}");
+            assert!(text.contains("original global install command"), "{text}");
+            assert!(text.contains(".package-lock.json"), "{text}");
+            assert!(!text.contains("--allow-scripts=pkg"), "{text}");
+            assert!(!text.contains("npm install -g"), "{text}");
+            assert!(!text.contains("npm config set"), "{text}");
+        }
     }
 
     #[test]
@@ -2865,7 +3096,6 @@ mod tests {
                 package,
                 scripts: vec![InstallScriptKind::Install],
                 policy,
-                history: ScriptHistory::Unknown,
                 artifacts: Vec::new(),
                 observation_key: String::new(),
             };
@@ -2882,6 +3112,33 @@ mod tests {
             "{local}"
         );
         assert!(!local.contains("pnpm add -g --allow-build"), "{local}");
+    }
+
+    #[test]
+    fn npm_registry_remedy_uses_the_resolved_version() {
+        let context = context(GlobalManagerKind::Npm, Some("12.1.0"), &[]);
+        let package = GlobalPackageIdentity {
+            install_key: "real".into(),
+            display_name: "real".into(),
+            version: Some("9.9.9".into()),
+            resolved_identity: Some("https://registry.npmjs.org/real/-/real-1.0.0.tgz".into()),
+            source: GlobalPackageSource::Registry,
+            root: PathBuf::from("/pkg"),
+        };
+        let policy = GlobalScriptPolicy::Blocked {
+            reason: GlobalBlockReason::NotAllowListed,
+            source: GlobalPolicySource::Default,
+        };
+        let remedies = remedies(&context, &package, &policy, &[], None);
+        match &remedies[0] {
+            GlobalRemedy::NativePolicy {
+                entries, reinstall, ..
+            } => {
+                assert_eq!(entries, &["real"]);
+                assert_eq!(reinstall.as_deref(), Some("real@1.0.0"));
+            }
+            other => panic!("unexpected remedy: {other:?}"),
+        }
     }
 
     fn osdk_context(prefix: PathBuf) -> GlobalDiagnosticContext {
@@ -2902,6 +3159,68 @@ mod tests {
             child_env: BTreeMap::new(),
             layout: GlobalPackageLayout::NpmPrefix { prefix },
         }
+    }
+
+    #[test]
+    fn requested_policy_receipt_identity_round_trips() {
+        for (policy, identity) in [
+            (GlobalRequestedPolicy::Deny, "deny"),
+            (GlobalRequestedPolicy::AllowAll, "allow-all"),
+            (
+                GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()]),
+                "packages:@scope/a,b",
+            ),
+        ] {
+            assert_eq!(policy.receipt_identity(), identity);
+            assert_eq!(GlobalRequestedPolicy::from_receipt(identity), policy);
+        }
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt(" DENY "),
+            GlobalRequestedPolicy::Deny
+        );
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt(" ALLOW-ALL "),
+            GlobalRequestedPolicy::AllowAll
+        );
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt(" packages: @scope/a, ,b "),
+            GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()])
+        );
+        for raw in ["", "packages: ,", "future-policy"] {
+            assert_eq!(
+                GlobalRequestedPolicy::from_receipt(raw),
+                GlobalRequestedPolicy::Unknown(format!(
+                    "unrecognized build policy `{}`",
+                    raw.trim()
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn requested_policy_reads_recorded_receipt_values() {
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt("deny"),
+            GlobalRequestedPolicy::Deny
+        );
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt("allow-all"),
+            GlobalRequestedPolicy::AllowAll
+        );
+        assert_eq!(
+            GlobalRequestedPolicy::from_receipt("packages:@scope/a,b"),
+            GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()])
+        );
+        // A policy this build does not understand must stay unknown rather than
+        // be treated as deny or allow.
+        assert!(matches!(
+            GlobalRequestedPolicy::from_receipt("future-policy"),
+            GlobalRequestedPolicy::Unknown(_)
+        ));
+        assert!(matches!(
+            GlobalRequestedPolicy::from_receipt("packages:"),
+            GlobalRequestedPolicy::Unknown(_)
+        ));
     }
 
     fn osdk_policy(requested: GlobalRequestedPolicy) -> OsdkInstallPolicy {
@@ -3147,6 +3466,92 @@ mod tests {
         );
         // An unresolved placeholder makes npm fail to load the file.
         assert!(parse_npmrc("globalconfig=${MISSING}\n", &env).is_none());
+        assert_eq!(expand_env("${MISSING?}", &env).as_deref(), Some(""));
+        assert_eq!(
+            expand_env(r"\${MISSING}", &env).as_deref(),
+            Some("${MISSING}")
+        );
+        assert_eq!(
+            expand_env(r"\\${CUSTOM_NPMRC}", &env).as_deref(),
+            Some(r"\/tmp/custom")
+        );
+        assert_eq!(expand_env("${custom_npmrc}", &env).is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn npmrc_preserves_malformed_and_escaped_placeholders() {
+        let env = BTreeMap::from([("A".to_string(), "值".to_string())]);
+        for (input, expected) in [
+            (r"${A}${MISSING?}${A?}", "值值"),
+            (r"\\\${MISSING?}", r"\${MISSING?}"),
+            (r"\\\\${A}", r"\\值"),
+            ("${outer${A}}", "${outer值}"),
+            ("${}${?}${A??}${A", "${}${?}${A??}${A"),
+        ] {
+            assert_eq!(
+                expand_env(input, &env).as_deref(),
+                Some(expected),
+                "{input}"
+            );
+        }
+        assert_eq!(expand_env(r"\\${MISSING}", &env), None);
+    }
+
+    #[test]
+    fn builtin_npmrc_selects_user_and_global_layers_with_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = npm_prefix(temp.path());
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let npm = temp.path().join("tools/npm");
+        std::fs::create_dir_all(npm.join("bin")).unwrap();
+        std::fs::write(
+            npm.join("package.json"),
+            r#"{"name":"npm","version":"11.16.0"}"#,
+        )
+        .unwrap();
+        let executable = npm.join("bin/npm-cli.js");
+        std::fs::write(&executable, "").unwrap();
+        let user = temp.path().join("selected-user.npmrc");
+        let global = temp.path().join("selected-global.npmrc");
+        let builtin_global = temp.path().join("builtin-global.npmrc");
+        std::fs::write(&user, format!("globalconfig={}\n", global.display())).unwrap();
+        std::fs::write(&global, "ignore-scripts=true\n").unwrap();
+        std::fs::write(
+            npm.join("npmrc"),
+            format!(
+                "userconfig=${{SELECTED_USER}}\nglobalconfig={}\n",
+                builtin_global.display()
+            ),
+        )
+        .unwrap();
+        let mut context = installed_context(temp.path(), &prefix, &home);
+        context.manager.executable = executable;
+        context
+            .child_env
+            .insert("SELECTED_USER".into(), user.display().to_string());
+        let paths = config_files(&context)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect::<Vec<_>>();
+        // Only the built-in npmrc follows the canonical executable path.
+        let builtin = npm.canonicalize().unwrap().join("npmrc");
+        assert_eq!(paths, [user.clone(), global, builtin]);
+        let config = config_layers(&context);
+        assert!(matches!(
+            lookup_bool(&config.layers, "ignore-scripts"),
+            Some((true, GlobalPolicySource::GlobalConfig(_)))
+        ));
+        // Explicit CLI and environment paths retain priority over builtin.
+        let explicit = temp.path().join("explicit.npmrc");
+        std::fs::write(&explicit, "ignore-scripts=false\n").unwrap();
+        context.child_env.insert(
+            "npm_config_userconfig".into(),
+            explicit.display().to_string(),
+        );
+        assert_eq!(config_files(&context)[0].1, explicit);
+        context.invocation.config_args = vec!["--userconfig".into(), user.display().to_string()];
+        assert_eq!(config_files(&context)[0].1, user);
     }
 
     /// npm lets the user npmrc redirect `globalconfig`. The diagnosis must read
@@ -3278,6 +3683,15 @@ mod tests {
             "{:?}",
             by_name.packages[0].policy
         );
+        let hint = render_diagnostic(&by_name.packages[0]).join("\n");
+        assert!(
+            hint.contains(&format!(
+                "--allow-scripts={}",
+                quote_permission_entry(&format!("file:{}", tarball.display()))
+            )),
+            "{hint}"
+        );
+        assert!(!hint.contains("--allow-scripts=pkg"), "{hint}");
 
         // npm 12 stores a `file:` install with a `file:` resolved source, so the
         // matching allow entry is the absolute path.
@@ -3329,6 +3743,9 @@ mod tests {
             "{:?}",
             by_alias.packages[0].policy
         );
+        let hint = render_diagnostic(&by_alias.packages[0]).join("\n");
+        assert!(hint.contains("--allow-scripts=real"), "{hint}");
+        assert!(!hint.contains("--allow-scripts=alias"), "{hint}");
 
         std::fs::write(home.join(".npmrc"), "allow-scripts=real@1.0.0\n").unwrap();
         let by_real = inspect_global_packages(&context, &GlobalPackageScope::all());
@@ -3374,6 +3791,27 @@ mod tests {
             .remedies
             .iter()
             .any(|remedy| matches!(remedy, GlobalRemedy::Inspect { .. })));
+    }
+
+    #[test]
+    fn npm_twelve_reports_unknown_for_an_unsupported_source() {
+        let package = GlobalPackageIdentity {
+            install_key: "pkg".into(),
+            display_name: "pkg".into(),
+            version: Some("1.0.0".into()),
+            resolved_identity: Some("git+ssh://git@example.invalid/pkg#abc123".into()),
+            source: GlobalPackageSource::Unknown,
+            root: PathBuf::from("/pkg"),
+        };
+        assert_eq!(
+            npm_allow_scripts_coverage(
+                &["git+ssh://git@example.invalid/pkg#abc123".into()],
+                &package,
+                Path::new("/work")
+            ),
+            AllowCoverage::Unknown,
+        );
+        assert!(npm_allow_entry(&package).is_none());
     }
 
     /// A link resolves to its target directory and a remote tarball to its URL;
@@ -3879,10 +4317,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn invocation_separator_keeps_operands_out_of_config() {
+        for kind in [GlobalManagerKind::Npm, GlobalManagerKind::Pnpm] {
+            let args = ["install", "-g", "--", "--no-global", "--cache", "pkg"].map(str::to_string);
+            let invocation = classify_invocation(kind, &args, &BTreeMap::new());
+            assert!(invocation.installs_globally());
+            assert_eq!(invocation.packages, ["--no-global", "--cache", "pkg"]);
+        }
+    }
+
     /// An explicit `--global=false`/`--no-global` or `--dry-run=false` must win
     /// over a bare key-presence check and over the environment.
     #[test]
     fn boolean_overrides_are_read_by_value() {
+        for kind in [GlobalManagerKind::Npm, GlobalManagerKind::Pnpm] {
+            for (flags, global, dry_run) in [
+                (vec!["-g", "--no-global"], false, false),
+                (vec!["--global=false", "-g"], true, false),
+                (vec!["-g", "--dry-run", "--dry-run=false"], true, false),
+                (vec!["-g", "--dry-run=false", "--dry-run"], true, true),
+            ] {
+                let args = [vec!["install"], flags, vec!["pkg"]]
+                    .concat()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let invocation = classify_invocation(kind, &args, &BTreeMap::new());
+                assert_eq!(invocation.global, global, "{kind:?} {args:?}");
+                assert_eq!(invocation.dry_run, dry_run, "{kind:?} {args:?}");
+            }
+        }
         let invocation = classify_invocation(
             GlobalManagerKind::Npm,
             &[

@@ -1141,6 +1141,88 @@ fn unconfigured_dynamic_corepack_blocks_the_shared_launcher() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("no backend provides"));
 }
 
+#[cfg(unix)]
+#[test]
+fn shared_corepack_runs_under_an_explicit_system_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let node = root.join("host/bin");
+    write_executable(
+        &node.join("node"),
+        "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo v26.0.0; else echo SYSTEM_NODE; fi\n",
+    );
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[settings.precedence]\ntool_order=['system']\n",
+    )
+    .unwrap();
+    let prefix = test_dirs(root).npm_global_prefix();
+    write_executable(&prefix.join("bin/corepack"), "#!/usr/bin/env node\n");
+    let output = isolated_command(root, root)
+        .args(["corepack", "--version"])
+        .env("PATH", node)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"SYSTEM_NODE\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_managers_apply_registry_policy_only_when_fetching() {
+    for (manager, version, key) in [
+        ("pnpm", "10.2.0", "pnpm_config_registry"),
+        ("yarn", "1.22.22", "YARN_REGISTRY"),
+        ("yarnpkg", "4.1.0", "YARN_NPM_REGISTRY_SERVER"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("osdk.toml"), "[tools]\nnode='26.0.0'\n").unwrap();
+        let dirs = test_dirs(root);
+        let node = dirs.install_path("node", "26.0.0");
+        write_executable(&node.join("bin/node"), "#!/bin/sh\nexit 1\n");
+        std::fs::write(node.join(".osdk-complete"), "").unwrap();
+        let prefix = dirs.npm_global_prefix();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let package = if manager == "pnpm" { "pnpm" } else { "yarn" };
+        let path = prefix.join("lib/node_modules").join(package);
+        write_executable(
+            &path.join("bin/manager"),
+            &format!("#!/bin/sh\necho \"${key}\"\n"),
+        );
+        std::fs::write(
+            path.join("package.json"),
+            format!(r#"{{"name":"{package}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(path.join("bin/manager"), prefix.join("bin").join(manager))
+            .unwrap();
+        let server = ProbeServer::start("200 OK");
+        configure_registry(root, server.url());
+        let run = |arg| {
+            isolated_command(root, &project)
+                .args([manager, arg])
+                .output()
+                .unwrap()
+        };
+        let info = run("--version");
+        assert!(info.status.success(), "{manager}: {info:?}");
+        assert_eq!(info.stdout, b"\n");
+        let install = run("install");
+        assert!(install.status.success(), "{manager}: {install:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&install.stdout).trim(),
+            server.url(),
+            "{manager}"
+        );
+        assert_eq!(server.wait_for_requests(1), 1);
+        server.assert_anonymous();
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn redirected_npm_global_cmd_launchers_follow_node_selection() {
@@ -1504,6 +1586,83 @@ fn install_npm_fixture(root: &Path, project: &Path, npm_script: &str, node_scrip
     ] {
         std::fs::write(marker, b"").unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_global_uninstall_keeps_other_package_quiet_through_shim() {
+    use osdk_core::global_scripts::load_diagnostic_state;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    install_npm_fixture(
+        root,
+        &project,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/manager-calls"
+case "$1" in
+  install)
+    for name in pkg-a pkg-b; do
+      package="$npm_config_prefix/lib/node_modules/$name"
+      /bin/mkdir -p "$package"
+      printf '{"name":"%s","version":"1.0.0","scripts":{"postinstall":"node install.js"},"bin":{"%s":"cli.js"}}' "$name" "$name" > "$package/package.json"
+      printf '#!/usr/bin/env node\n' > "$package/cli.js"
+    done
+    ;;
+  uninstall) /bin/rm -rf "$npm_config_prefix/lib/node_modules/pkg-a" ;;
+  rebuild) ;;
+  *) exit 9 ;;
+esac
+"#,
+        "#!/bin/sh\nexit 0\n",
+    );
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(
+        root.join("installs/npm/2.0.0/package.json"),
+        r#"{"name":"npm","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    let run = |arguments: &[&str]| {
+        let output = isolated_command(root, &project)
+            .arg("npm")
+            .args(arguments)
+            .env("OSDK_LANG", "en")
+            .env("npm_config_ignore_scripts", "true")
+            .env("npm_config_registry", "https://registry.example.test/")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let installed = run(&["install", "-g", "pkg-a", "pkg-b"]);
+    for name in ["pkg-a", "pkg-b"] {
+        assert!(installed.contains(name), "{installed}");
+    }
+    assert!(installed.contains("postinstall"), "{installed}");
+    let dirs = test_dirs(root);
+    let before = load_diagnostic_state(&dirs).packages;
+    assert_eq!(before.len(), 2, "{before:?}");
+    let b_key = format!("npm|{}|pkg-b", dirs.npm_global_prefix().display());
+    let b_observation = before.get(&b_key).unwrap();
+    assert!(run(&["rebuild", "-g", "pkg-b"]).is_empty());
+    let removed = run(&["uninstall", "-g", "pkg-a"]);
+    assert!(removed.is_empty(), "{removed}");
+    let after = load_diagnostic_state(&dirs).packages;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after.get(&b_key), Some(b_observation));
+    let rebuilt = run(&["rebuild", "-g", "pkg-b"]);
+    assert!(rebuilt.is_empty(), "{rebuilt}");
+    assert_eq!(load_diagnostic_state(&dirs).packages, after);
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/manager-calls")).unwrap(),
+        "install -g pkg-a pkg-b\nrebuild -g pkg-b\nuninstall -g pkg-a\nrebuild -g pkg-b\n"
+    );
 }
 
 #[cfg(unix)]

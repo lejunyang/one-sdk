@@ -95,7 +95,10 @@ the `node`, `npm`, or `npx` runtime shims. For `corepack`, pnpm, Yarn and Bun,
 the shim uses the npm global launcher only if a Node selection can supply its
 runtime and the selected tool has no applicable launcher. A selected Node
 that lacks the optional Corepack launcher can run npm-global Corepack using
-that Node. Missing selections for these npm-global launchers leave the host
+that Node. A system Node can also supply the runtime for shared Corepack.
+Shared package managers follow the same registry preflight as managed tools.
+Yarn's major version comes from its own package metadata.
+Missing selections for these npm-global launchers leave the host
 route available, and invalid or unavailable Node selections report an error.
 After resolving declarations, the shim searches the original
 PATH, skips osdk-owned paths and dispatchers, and restores the owner's native

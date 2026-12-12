@@ -61,6 +61,7 @@ Node 的 Corepack 也可能在 Node 安装目录中提供 `npm`/`npx`、`pnpm`/`
 命令：项目或全局配置选中了独立 manager 时，对应 shim 始终路由到独立 backend；没有
 独立选择时，才使用当前 Node 安装中实际存在的 Corepack launcher。如果没有独立选择或
 随附启动器，shim 可以用选中的 Node 运行 `npm install -g` 装到共享 npm 目录的包管理器。
+共享的 pnpm、Yarn 和 Bun 下载依赖时也会按配置选源。无法识别 Yarn 主版本时保留原生配置。
 Node 和包管理器均无版本声明时，pnpm、Yarn 和 Bun 的 shim 可以使用
 [原 PATH](../config/tool-selection#unselected-shims) 上的命令。
 
@@ -351,3 +352,5 @@ proxy = "https://proxy.golang.org,direct"
 实际注入并与其组合时报错；若调用环境已经覆盖对应字段而无需注入，不触发此错误。发现可能的 uv workspace 时整组委托 uv，包含成员资格与排除规则，
 不注入 osdk 索引；uv 仍可能校验成员元数据。候选文件不等于逐字段 winner。含原生选项或无法读取的 requirements/constraints、`uv pip sync`/`compile` 的位置输入，以及显式配置/目录（含 `-C`）/offline/dotenv 调用参数（包括子命令之前的参数）委托 uv；`UV_NO_CONFIG/UV_OFFLINE/UV_NO_INDEX`
 的 false-like 值不会单凭存在就禁用注入。不会改写原生文件或在执行失败后重装。
+
+npm shim 的全局安装来源与当前安装文件绑定，供 `doctor` 复用；旧记录失效时按原安装来源重新核实许可。详见 npm 指南的全局安装脚本诊断。

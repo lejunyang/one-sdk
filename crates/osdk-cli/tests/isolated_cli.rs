@@ -16432,21 +16432,7 @@ fn doctor_reports_blocked_global_install_scripts_and_missing_bin() {
     .unwrap();
     // The postinstall would have created bin/cli.js; the script was blocked, so
     // the declared bin target is missing.
-    let package = temp
-        .path()
-        .join("data/global/npm/lib/node_modules/blocked-cli");
-    std::fs::create_dir_all(package.join("bin")).unwrap();
-    std::fs::write(
-        package.join("package.json"),
-        serde_json::json!({
-            "name": "blocked-cli",
-            "version": "1.0.0",
-            "bin": { "blocked-cli": "bin/cli.js" },
-            "scripts": { "postinstall": "node scripts/postinstall.js" }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    write_blocked_global_package(temp.path());
 
     let output = run_isolated(temp.path(), &["doctor"]);
     assert!(
@@ -16651,6 +16637,19 @@ fn write_blocked_global_package(root: &Path) {
         .to_string(),
     )
     .unwrap();
+    // npm 12 qualifies the allow-scripts entry by resolved source.
+    std::fs::write(
+        package.parent().unwrap().join(".package-lock.json"),
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": { "node_modules/blocked-cli": {
+                "version": "1.0.0",
+                "resolved": "https://registry.example.test/blocked-cli/-/blocked-cli-1.0.0.tgz"
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
 
 #[cfg(unix)]
@@ -16768,9 +16767,8 @@ fn doctor_uses_a_selected_node_bundled_npm_12_over_an_older_standalone_npm() {
 #[test]
 fn doctor_labels_an_unselected_installed_manager_as_a_candidate() {
     let temp = tempfile::tempdir().unwrap();
-    // Only a standalone npm is installed and nothing selects it. The shim
-    // would refuse to run npm, so doctor may still inspect the package but must
-    // say the manager is not the selected one.
+    // The shim may find host npm on the original PATH. Doctor must label
+    // this unselected managed policy without predicting the host result.
     write_fake_standalone_npm(temp.path(), "12.1.0");
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
     std::fs::write(temp.path().join("config/config.toml"), "[tools]\n").unwrap();
@@ -16784,7 +16782,82 @@ fn doctor_labels_an_unselected_installed_manager_as_a_candidate() {
     );
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("installed but not selected"), "{text}");
+    assert!(text.contains("candidate policy only"), "{text}");
+    assert!(!text.contains("the shim would report"), "{text}");
     assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_system_npm_checks_its_native_prefix_instead_of_the_managed_prefix() {
+    use std::os::unix::fs::PermissionsExt;
+    for user_config in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let native = root.join("native");
+        std::fs::create_dir_all(native.join("bin")).unwrap();
+        let marker = root.join("executed-manager-or-node");
+        for (name, version) in [("npm", "12.1.0"), ("node", "v24.0.0")] {
+            let executable = native.join("bin").join(name);
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nprintf '%s' '{name}' >> '{}'\nprintf '{version}\\n'\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let metadata = native.join("lib/node_modules/npm");
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(
+            metadata.join("package.json"),
+            r#"{"name":"npm","version":"12.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/config.toml"),
+            "[settings.precedence]\ntool_order=['system','osdk']\n",
+        )
+        .unwrap();
+        write_blocked_global_package(root);
+        let prefix = root.join("different native prefix");
+        let package = prefix.join("lib/node_modules/native-only");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"name":"native-only","version":"1.0.0","scripts":{"postinstall":"exit 0"},"bin":{"native-only":"bin/cli.js"}}"#).unwrap();
+        std::fs::write(package.join("bin/cli.js"), "console.log('READY')").unwrap();
+        std::fs::write(prefix.join("lib/node_modules/.package-lock.json"), r#"{"packages":{"node_modules/native-only":{"name":"native-only","version":"1.0.0","resolved":"https://registry.npmjs.org/native-only/-/native-only-1.0.0.tgz"}}}"#).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".npmrc"),
+            if user_config {
+                format!("prefix={}\n", prefix.display())
+            } else {
+                String::new()
+            },
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", native.join("bin").display());
+        let prefix_text = prefix.display().to_string();
+        let mut env = vec![("PATH", path.as_str())];
+        if !user_config {
+            env.push(("npm_config_prefix", prefix_text.as_str()));
+        }
+        let output = run_isolated_in_with_env(root, root, &["doctor"], &env);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!marker.exists(), "doctor executed a host tool");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("native-only@1.0.0"), "{text}");
+        assert!(text.contains("did not allow them"), "{text}");
+        assert!(!text.contains("blocked-cli@1.0.0"), "{text}");
+    }
 }
 
 #[cfg(unix)]
@@ -17711,4 +17784,27 @@ fn reshim_reports_all_conflict_paths_and_still_rebuilds_unrelated_commands() {
             "published conflict {name}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_replace_a_missing_selected_npm_with_an_installed_version() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnpm='8.19.4'\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("did not allow them"), "{text}");
+    assert!(!text.contains("--allow-scripts=blocked-cli"), "{text}");
 }

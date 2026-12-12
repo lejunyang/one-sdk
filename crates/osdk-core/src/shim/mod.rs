@@ -138,6 +138,88 @@ pub fn package_manager_route(
     Some(PackageManagerRoute::Unselected)
 }
 
+/// Resolve the active declaration and its ordered installed fallbacks without
+/// executing a tool. The shim and doctor use this same declaration boundary.
+pub fn resolve_active_installed_config(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    cwd: &Path,
+) -> Result<Option<crate::version::resolver::ActiveVersion>> {
+    let Some(mut active) = crate::version::resolver::resolve_active_config(
+        backend.id(),
+        cwd,
+        &ctx.config,
+        backend.idiomatic_files(),
+    )?
+    else {
+        return Ok(None);
+    };
+    active.spec = active.choose_installed(|candidate| {
+        let candidate = active
+            .expand_alias(&ctx.config, candidate)
+            .unwrap_or_else(|_| candidate.to_string());
+        backend
+            .list_installed(ctx)
+            .ok()
+            .and_then(|installed| {
+                crate::version::installed_match(
+                    ctx,
+                    backend.id(),
+                    &candidate,
+                    active.is_range,
+                    &installed,
+                )
+            })
+            .is_some()
+    });
+    Ok(Some(active))
+}
+
+/// Select a concrete installed static version. A missing declaration or broken
+/// pin stays missing; it never selects an unrelated latest installation.
+pub fn selected_static_version(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    cwd: &Path,
+) -> Result<Option<ToolVersion>> {
+    let Some(active) = resolve_active_installed_config(ctx, backend, cwd)? else {
+        return Ok(None);
+    };
+    let spec = active.expand_alias(&ctx.config, &active.spec)?;
+    Ok(backend
+        .list_installed(ctx)
+        .ok()
+        .and_then(|installed| {
+            crate::version::installed_match(ctx, backend.id(), &spec, active.is_range, &installed)
+        })
+        .map(|version| ToolVersion::new(backend.id(), version)))
+}
+
+/// Find a static launcher with the same directory and suffix order as the shim.
+pub fn static_executable(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    version: &ToolVersion,
+    name: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let mut directories = backend.bin_paths(ctx, version)?;
+    directories.sort();
+    directories.dedup();
+    #[cfg(windows)]
+    let names = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let names = [name.to_string()];
+    Ok(directories
+        .into_iter()
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|path| path.is_file()))
+}
+
 /// Executable names that should route through the shim for an installed
 /// backend version. These are deliberately separate from backend ownership:
 /// Node does not own package-manager launchers, but its bundled copies still
@@ -3119,6 +3201,62 @@ mod tests {
         assert_eq!(
             super::package_manager_route(&registry, &ctx, temporary.path(), "npm"),
             Some(super::PackageManagerRoute::Independent)
+        );
+    }
+
+    #[test]
+    fn a_missing_pin_never_selects_an_unrelated_installed_manager() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("npm", "8.19.4")]);
+        let backend = crate::Registry::new().get("npm").unwrap();
+        assert!(
+            selected_static_version(&ctx, backend.as_ref(), temporary.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn static_manager_launcher_prefers_exe_to_cmd() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm.exe", "npm.cmd"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("npm", "12.1.0")]);
+        let backend = crate::Registry::new().get("npm").unwrap();
+        let executable = static_executable(
+            &ctx,
+            backend.as_ref(),
+            &ToolVersion::new("npm", "12.1.0"),
+            "npm",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            executable
+                .extension()
+                .and_then(|extension| extension.to_str()),
+            Some("exe")
+        );
+    }
+
+    #[test]
+    fn static_selection_uses_ordered_installed_fallbacks() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        std::fs::write(
+            temporary.path().join(".tool-versions"),
+            "nodejs 99.0.0 20.0.0\n",
+        )
+        .unwrap();
+        let ctx = jdk_test_ctx(temporary.path(), &[]);
+        let backend = crate::Registry::new().get("node").unwrap();
+        assert_eq!(
+            selected_static_version(&ctx, backend.as_ref(), temporary.path())
+                .unwrap()
+                .unwrap()
+                .version,
+            "20.0.0"
         );
     }
 

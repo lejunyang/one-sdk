@@ -238,6 +238,8 @@ Use `--package NAME` alone to replace the shared copy with the Node copy.
 
 ### When global install scripts are blocked
 
+Through the npm shim, `global=true` in the user npmrc triggers the same global diagnosis and source recording as `-g`. CLI flags take priority over environment, user, global and builtin configuration. `--no-global` overrides configured global mode and installs into the local project.
+
 From npm 12 on, global installs do not run a package's declared `preinstall`,
 `install`, or `postinstall` scripts by default; from pnpm 10 on, unapproved build
 scripts are skipped. The package is still installed and the command may still
@@ -247,6 +249,12 @@ osdk shim, osdk inspects the affected packages read-only and reports which
 package declared which scripts, why the effective policy did not allow them,
 which config file that policy came from, and the remedy available for the
 actual npm/pnpm version.
+
+npm 12 does not save a global lockfile. For installs through its shim, osdk verifies the local archive or npm’s cached resolution metadata and archive, then records the source for `doctor`. A later install or a change to the installed files invalidates the old source. Missing or unverifiable evidence produces an unknown-source hint.
+
+Repeated operations do not repeat a warning when the package version, script policy,
+and command targets are unchanged. Uninstalling package A preserves package B’s
+diagnostic record, so a later `npm rebuild -g B` stays quiet if B is unchanged.
 
 osdk never edits `.npmrc`, never allows or runs package scripts automatically,
 and never changes the command's real exit code. A declared script is not proof
@@ -267,15 +275,16 @@ npm install -g --allow-scripts=@scope/native-tool @scope/native-tool
 npm config set allow-scripts=@scope/native-tool --location=user
 ```
 
-Entries are matched against the resolved source npm records in
-`.package-lock.json`, not the package's self-reported name: for a registry
+Entries are matched against a verified resolved source, rather than the package's self-reported name: for a registry
 package write the name, `name@*`, an exact version, or several exact versions
 joined by `||` (npm ignores semver ranges and dist-tags); for a local tarball or
 directory write the `file:` path npm recorded; an alias install is allowed by
 the real package name, not the alias. `ignore-scripts=true` overrides the allow
 list. The command above also reinstalls the package; when it came from a local
 path, link, or alias, add the matching `--allow-scripts=<source>` to the
-original install command instead of substituting a registry package.
+original install command instead of substituting a registry package. For an
+unknown source, verify its permission identity in the original install command, an available native lock,
+or `.osdk-script-sources.json` in the prefix, then add the flag to that same command and reinstall.
 
 pnpm 10/11 use their own global policy:
 
@@ -302,6 +311,14 @@ installed global packages -- including `npm:` tools that osdk installed itself
 -- with the same inspection, for later troubleshooting. `osdk use -g` installs
 in isolation with scripts denied by default and never reads your npmrc; opt in
 with `-o allow_builds=true` (see "Build-script policy" below).
+
+Controlled `osdk use -g npm:PKG` and `osdk upgrade -g npm:PKG` also report
+script and artifact advisories after installation, with remedies expressed as
+osdk `-o allow_builds=...` options. After successful publication, file paths
+refer to the final installation directory. On failure, readable packages and
+files are inspected before staging cleanup; the original error and cleanup
+behavior are preserved. Unchanged policy and artifact observations for the
+same installation are not repeated.
 
 ## Package and version syntax
 

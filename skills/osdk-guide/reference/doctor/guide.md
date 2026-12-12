@@ -46,9 +46,13 @@ XDG `config.yaml` 中的 `allowBuilds` 代替全局规则；配置不可读或�
 版本使用带重装目标的完整命令 `npm install -g --allow-scripts=PKG PKG@VERSION`（用户级持久化用
 `npm config set allow-scripts=PKG --location=user`）；本地路径、链接或别名的包只在原安装命令上
 添加对应的 `--allow-scripts=<来源>`（本地 tarball/目录用其 `file:` 路径，别名用真实包名）。
-npm 12 按 `.package-lock.json` 记录的解析来源匹配，不按包自报的名字。项目级 `npm approve-scripts` 不适用
+来源未知时，先从原安装命令、可用的原生锁或 prefix 下的 `.osdk-script-sources.json` 核实许可身份，再在原命令上添加许可参数后重装。
+npm shim 的有效全局模式优先级依次为 CLI、环境、用户、全局和 builtin 配置；用户 npmrc 的 `global=true` 同样触发安装后诊断和来源记录，显式 `--no-global` 保留本地安装。
+npm 12 全局安装不保存锁文件。经 osdk shim 安装时，osdk 核对归档与 npm 缓存的来源，并保存绑定当前安装文件的诊断记录；doctor 复用该记录。文件变化、重装或记录缺失后，来源重新核实，证据不足就报未知。许可按已核实的来源匹配，不按包自报的名字。项目级 `npm approve-scripts` 不适用
 于 `-g`。osdk 自有的 `osdk use -g` 安装不读取用户 npmrc，需要放行时用
 `-o allow_builds=true`。doctor 不修改 npmrc、不运行包脚本，也不因这些发现改变退出码。
 
 托管 npm 默认 prefix 的合法刷新不会被误报为配置漂移；更新只维护已知干净的对应文件
 记录，不会重录整个安装目录或掩盖既有修改，旧安装缺失的完整性基线也不会自动生成。
+
+System npm/pnpm 的全局包按实际原生 prefix、PNPM_HOME/global-dir 检查，与 osdk 共享目录分开。目录未知时沿提示查询，不把 System 策略套到托管包。显式 pin 缺失不会选最新已安装副本；候选 manager 单独标注。

@@ -194,11 +194,16 @@ shim 的退出后对账，安装完成后运行 `osdk reshim` 发布入口。
 
 ### 全局安装脚本被拦时
 
+经 npm shim 安装时，用户 npmrc 的 `global=true` 与显式 `-g` 一样触发全局诊断和来源记录。命令行优先于环境、用户、全局和 builtin 配置；`--no-global` 覆盖配置中的全局模式，包仍安装到项目本地目录。
+
 npm 12 起全局安装默认不执行包声明的 `preinstall`、`install`、`postinstall`；pnpm 10 起
 默认不执行未批准的构建脚本。包本身会装好、命令退出码仍可能是 0，但脚本本该生成的文件
 （原生二进制、补全脚本等）可能缺失。经 osdk shim 执行的全局安装或更新结束后，osdk 会
 只读检查本次涉及的包，指出哪个包声明了哪几类脚本、当前真正生效的策略为什么没放行、
 该策略来自哪个配置文件，以及按本次实际 npm/pnpm 版本可用的放行办法。
+
+同一包的版本、脚本策略和命令目标都未变化时，重复操作不会再次提示。卸载包 A 后，仍保留
+包 B 的诊断记录；随后对未变化的 B 执行 `npm rebuild -g B` 也保持安静。
 
 它不会修改 `.npmrc`、不会自动放行或运行任何包脚本，也不改变命令的真实退出码。声明了脚本
 不等于安装失败：策略与实际产物分开报告，只有目标文件确实缺失或明显异常时才提示产物问题；
@@ -214,11 +219,12 @@ npm install -g --allow-scripts=@scope/native-tool @scope/native-tool
 npm config set allow-scripts=@scope/native-tool --location=user
 ```
 
-条目与 npm 在 `.package-lock.json` 中记录的解析来源比较，不按包自报的名字：registry 包
+条目与已核实的解析来源比较，不按包自报的名字。npm 12 的全局安装不保存锁文件；经 osdk shim 安装时，osdk 核对本地归档或 npm 缓存中的解析 metadata 与归档，并记录来源供 `doctor` 复用。安装或目标文件发生变化后，旧来源失效。registry 包
 写包名、`包名@*`、精确版本，或用 `||` 连接多个精确版本（npm 忽略 semver 范围和 dist-tag）；
 本地 tarball 或目录写它记录的 `file:` 路径；别名安装按真实包名放行，写别名不生效。
 `ignore-scripts=true` 优先于 allowlist。上面这条命令会同时重装该包；包若来自本地路径、链接
 或别名，请在原安装命令上加上对应的 `--allow-scripts=<来源>` 后重装，不要换成 registry 包。
+来源未知时，先从原安装命令、可用的原生锁或 prefix 下的 `.osdk-script-sources.json` 核实许可身份，再沿用原命令加上许可参数后重装。
 
 pnpm 10/11 使用自己的全局策略：
 
@@ -240,6 +246,11 @@ npm 11 及更早版本默认执行安装脚本，也不读取 `allow-scripts`，
 `osdk doctor` 用同一套检查报告已安装的全局包（包括 osdk 自己安装的 `npm:` 工具），
 可以在事后排查。`osdk use -g` 的隔离安装默认禁止脚本，也不会读取用户 npmrc；需要放行时
 使用 `-o allow_builds=true`（见下文「构建脚本策略」）。
+
+受控 `osdk use -g npm:PKG` 和 `osdk upgrade -g npm:PKG` 安装完成后也会给出同一套
+脚本与产物提示，修复办法使用 osdk 的 `-o allow_builds=...`。成功发布后，提示中的文件路径
+指向最终安装目录。安装失败时，清理暂存目录前先检查仍可读的包和文件，保留原安装错误与
+清理行为。同一安装的策略与产物观察没有变化时不重复提示。
 
 ## 包名与版本语法
 

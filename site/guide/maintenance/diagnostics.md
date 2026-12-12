@@ -125,3 +125,7 @@ osdk install --force node@20.11.1
 
 osdk 更新托管 npm 的默认 prefix 时会维护对应配置文件的完整性记录，不会把合法刷新
 误报成漂移；已有 npmrc 修改和其他安装文件损坏仍会被报告，不会重建缺失的旧基线。
+
+System npm/pnpm 使用其实际原生全局目录和恢复后的环境，不将该策略用于 osdk 共享目录中的包。npm 的 prefix 读取命令行、环境及有效 npmrc；pnpm 使用 PNPM_HOME 或显式 global-dir。目录无法确定时，诊断给出 prefix/global-dir 查询位置。
+
+npm 12 全局安装没有原生锁文件。`doctor` 会复用 npm shim 在安装时核实的来源；缺少记录或安装文件已变化时，显示来源未知并给出查证位置。

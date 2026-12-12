@@ -67,7 +67,8 @@ shim 启动时重新加载配置并按当前工作目录选择已安装版本，
 重定向的 npm 目录不认领 `node`、`npm` 或 `npx` 的运行时 shim。对于 `corepack`、
 pnpm、Yarn 和 Bun，shim 在已选 Node 可提供解释器且已选工具无对应启动器时，才使用
 npm 全局启动器。选中的 Node 缺少可选的 Corepack 时，可以用该 Node 运行 npm 全局
-Corepack。缺少 Node 选择时保留宿主回退，Node 选择无效或不可用时报错。
+Corepack。选中系统 Node 时也能运行共享 Corepack。共享包管理器复用托管工具的选源检查，
+Yarn 主版本取自它自己的包清单。缺少 Node 选择时保留宿主回退，Node 选择无效或不可用时报错。
 完成版本解析后，shim 从原 PATH 查找目标，跳过 osdk 目录和分发器，并恢复所属工具的
 原生环境。普通命令直接执行，Node、npm 和 Go 保留原有校验。Windows 下的 npm/npx
 通过 Node 直接运行 `node_modules/npm/bin` 下的 JavaScript 入口。

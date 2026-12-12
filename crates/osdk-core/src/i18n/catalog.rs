@@ -60,8 +60,8 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "doctor.global_scripts_candidate_title",
         (
-            "global {manager} packages at {path} (installed but not selected; the shim would report no selected {manager} version):",
-            "全局 {manager} 包（{path}）：已安装但未选中，shim 会提示未选择 {manager} 版本：",
+            "global {manager} packages at {path} (installed but not selected, candidate policy only):",
+            "全局 {manager} 包（{path}）：已安装但未选中，以下仅为候选版本的脚本策略：",
         ),
     );
     m.insert(
@@ -99,7 +99,6 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         "global.scripts.source_osdk",
         ("osdk install options", "osdk 安装选项"),
     );
-    m.insert("global.scripts.source_unknown", ("unknown", "未知"));
     m.insert(
         "global.scripts.reason_ignore",
         ("ignore-scripts is enabled", "已启用 ignore-scripts"),
@@ -124,10 +123,6 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
             "this manager version cannot be evaluated safely",
             "无法可靠判断该包管理器版本的策略",
         ),
-    );
-    m.insert(
-        "global.scripts.reason_unknown",
-        ("the effective policy is unknown", "当前有效策略未知"),
     );
     m.insert("global.scripts.state_missing", ("missing", "不存在"));
     m.insert(
@@ -177,6 +172,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "global.scripts.inspect_build_policy",
+        (
+            "unrecognized build policy `{raw}`",
+            "无法识别构建策略 `{raw}`",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_unverified_source",
+        (
+            "the resolved source could not be verified for an allow-scripts entry",
+            "无法核实 allow-scripts 条目所需的实际安装来源",
+        ),
+    );
+    m.insert(
         "global.scripts.inspect_source",
         (
             "the resolved source of {package} could not be verified against allow-scripts",
@@ -213,6 +222,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "To allow these scripts and reinstall this package in one global install: npm install -g --allow-scripts={entry} {spec}. To persist it for your user: npm config set allow-scripts={entry} --location=user. Effective config: {source}.",
             "允许这些脚本并重装该包：npm install -g --allow-scripts={entry} {spec}；为当前用户持久化：npm config set allow-scripts={entry} --location=user。当前有效配置：{source}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.npm_allow_unverified",
+        (
+            "Verify the package's resolved source in the global .package-lock.json or the original install command, then add --allow-scripts=<SOURCE> to that original global install command and reinstall. Replace <SOURCE> with the verified permission identity; do not infer a registry package from its name.",
+            "请从全局 .package-lock.json 或原安装命令核实包的实际来源，再在原全局安装命令中加上 --allow-scripts=<SOURCE> 后重装。将 <SOURCE> 替换为核实后的许可身份，不要按包名猜测 registry 安装目标。",
         ),
     );
     m.insert(

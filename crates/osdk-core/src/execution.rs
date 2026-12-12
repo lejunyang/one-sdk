@@ -1179,15 +1179,27 @@ pub fn runtime_environment(
     cwd: &Path,
     tool: &str,
 ) -> Result<RuntimeEnvironment> {
+    runtime_environment_inner(ctx, registry, cwd, tool, true)
+}
+
+fn runtime_environment_inner(
+    ctx: &Ctx,
+    registry: &crate::backend::registry::Registry,
+    cwd: &Path,
+    tool: &str,
+    probe: bool,
+) -> Result<RuntimeEnvironment> {
     let backend = registry.get(tool)?;
-    match resolve(ctx, backend.as_ref(), cwd)?.target {
+    match resolve_inner(ctx, backend.as_ref(), cwd, probe, true)?.target {
         Some(ExecutionTarget::System(mut target)) => {
-            let mut env = BTreeMap::new();
-            env.insert(
-                "PATH".into(),
-                path_with(ctx, [target.bin_dir().to_path_buf()])?,
-            );
-            target.verify(ctx, &env)?;
+            if probe {
+                let mut env = BTreeMap::new();
+                env.insert(
+                    "PATH".into(),
+                    path_with(ctx, [target.bin_dir().to_path_buf()])?,
+                );
+                target.verify(ctx, &env)?;
+            }
             Ok((vec![target.bin_dir().to_path_buf()], target.env))
         }
         Some(ExecutionTarget::Managed(active)) => {
@@ -1228,6 +1240,31 @@ pub fn runtime_environment(
             "no {tool} runtime selected for system execution"
         ))),
     }
+}
+
+/// Both manager paths need the same selected Node and native package root.
+/// Doctor must not execute Node or materialize the runtime launcher cache.
+pub enum ManagerPurpose {
+    Diagnose,
+    Execute,
+}
+
+pub fn system_package_manager_env(
+    ctx: &Ctx,
+    registry: &crate::backend::registry::Registry,
+    cwd: &Path,
+    target: &SystemTarget,
+    purpose: ManagerPurpose,
+) -> Result<BTreeMap<String, String>> {
+    let execute = matches!(purpose, ManagerPurpose::Execute);
+    let (node_bins, mut env) = runtime_environment_inner(ctx, registry, cwd, "node", execute)?;
+    let mut bins = node_bins.clone();
+    bins.push(target.bin_dir().to_path_buf());
+    if execute {
+        bins = node_child_path(ctx, bins, &node_bins)?;
+    }
+    env.insert("PATH".into(), path_with(ctx, bins)?);
+    Ok(env)
 }
 
 pub fn jdk_environment(

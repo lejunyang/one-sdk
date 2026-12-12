@@ -1770,7 +1770,9 @@ impl BuildPolicy {
     }
 }
 
+mod installed;
 mod project_bin;
+pub use installed::*;
 mod validate;
 // Re-export with pub use (not pub(crate)): each item keeps its own
 // visibility, so pub fns like publish_project_bin_generation /
