@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote_plus
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--bin', default='target/debug/osdk')
@@ -110,9 +111,18 @@ def isolated_environment(source, base, state):
 # query parameter. The recorder keeps the URL -- which index, which host, which
 # package path is what makes a receipt reproducible -- and masks only that.
 URL_USERINFO = re.compile(r'(?<=://)[^/@\s]+@')
-URL_SECRET_QUERY = re.compile(
-    r'(?i)([?&][^=&\s#]*(?:token|secret|password|passwd|key|auth|credential'
-    r'|signature)[^=&\s#]*=)[^&#\s]*')
+URL_QUERY_PAIR = re.compile(r'([?&][^=&\s#]+=)([^&#\s]*)')
+SECRET_QUERY_MARKERS = ('token', 'secret', 'password', 'passwd', 'key', 'auth',
+                        'credential', 'signature')
+
+
+def _mask_secret_query(match):
+    # Decode the name for comparison only. A shared access signature uses
+    # the short key sig, which can also arrive percent-encoded.
+    key = unquote_plus(match.group(1)[1:-1]).lower()
+    if key == 'sig' or any(marker in key for marker in SECRET_QUERY_MARKERS):
+        return match.group(1) + '<redacted>'
+    return match.group(0)
 
 
 def redact(text):
@@ -123,7 +133,7 @@ def redact(text):
     the URL stays readable.
     """
     text = URL_USERINFO.sub('<redacted>@', text)
-    return URL_SECRET_QUERY.sub(r'\1<redacted>', text)
+    return URL_QUERY_PAIR.sub(_mask_secret_query, text)
 
 
 def redacted(value):
@@ -624,22 +634,28 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
         # environment and the child must see the real value. The evidence --
         # the receipt's environment, argv and both streams -- must keep the
         # URL and lose only its credentials. A variable named as a credential
-        # is still replaced whole.
+        # is still replaced whole. Repeated or encoded signatures must
+        # disappear without hiding the ordinary query values around them.
         proxy_url = 'http://proxy-user:fake-password@127.0.0.1:1/'
+        sas_url = ('https://storage.example.invalid/packages/a.whl'
+                   '?sv=2023-11-03&sig=fake-signature&si%67=fake-encoded&SIG=fake-repeat&sp=r')
+        fake_secrets = (*fake_secrets, 'fake-signature', 'fake-encoded', 'fake-repeat')
         environment.update(UV_INDEX_URL=fake_url, HTTPS_PROXY=proxy_url,
-                           NPM_TOKEN='fake-token')
+                           PIP_INDEX_URL=sas_url, NPM_TOKEN='fake-token')
         try:
             entry = spawn('self-test-redaction',
                           [sys.executable, '-c',
                            'import os, sys; print(os.environ["UV_INDEX_URL"]); '
-                           'sys.stderr.write(os.environ["HTTPS_PROXY"]); '
-                           'print(sys.argv[1])', fake_url], root)
+                           'print(os.environ["PIP_INDEX_URL"]); '
+                           'print(os.environ["HTTPS_PROXY"], file=sys.stderr); '
+                           'sys.stderr.write(sys.argv[1]); '
+                           'print(sys.argv[2])', sas_url, fake_url], root)
             combined, rc = finish(entry, 30)
         finally:
-            for name in ('UV_INDEX_URL', 'HTTPS_PROXY', 'NPM_TOKEN'):
+            for name in ('UV_INDEX_URL', 'HTTPS_PROXY', 'PIP_INDEX_URL', 'NPM_TOKEN'):
                 environment.pop(name, None)
         assert rc == 0, combined
-        assert fake_url in combined and proxy_url in combined, \
+        assert fake_url in combined and proxy_url in combined and combined.count(sas_url) == 2, \
             'the child did not see the real URL the scenario set'
         receipt_dir = sorted(record_root.glob('*-self-test-redaction'))[-1]
         for name in ('meta.json', 'stdout.log', 'stderr.log'):
@@ -647,16 +663,25 @@ with tempfile.TemporaryDirectory(prefix='osdk-deps-live-') as temporary:
             assert '<redacted>' in text, f'{name} has no <redacted> marker'
             assert not any(secret in text for secret in fake_secrets), \
                 f'{name} wrote a URL credential into the evidence'
+            # Only the credential is masked: the index, the package path and
+            # the non-secret query keys stay readable.
+            assert 'sig=<redacted>' in text, f'{name} lost the sig key of the SAS URL'
+            assert 'sv=2023-11-03&' in text and '&sp=r' in text, \
+                f'{name} masked a non-secret query key'
         receipt = json.loads((receipt_dir / 'meta.json').read_text())
         assert receipt['env']['UV_INDEX_URL'] == 'https://<redacted>@127.0.0.1:1/index?token=<redacted>', \
             receipt['env']['UV_INDEX_URL']
+        assert receipt['env']['PIP_INDEX_URL'] == (
+            'https://storage.example.invalid/packages/a.whl'
+            '?sv=2023-11-03&sig=<redacted>&si%67=<redacted>&SIG=<redacted>&sp=r'), receipt['env']['PIP_INDEX_URL']
+        assert receipt['argv'][3] == receipt['env']['PIP_INDEX_URL'], receipt['argv']
         assert receipt['env']['NPM_TOKEN'] == '<redacted>', receipt['env']['NPM_TOKEN']
         assert 'NPM_TOKEN' in receipt['redacted_env_keys'], receipt['redacted_env_keys']
         # An uncaught assertion quotes the command output that failed. The
         # traceback the script prints on failure is masked the same way.
         buffer = io.StringIO()
         with contextlib.redirect_stderr(buffer):
-            sys.excepthook(AssertionError, AssertionError('failed: ' + fake_url), None)
+            sys.excepthook(AssertionError, AssertionError('failed: ' + fake_url + ' ' + sas_url), None)
         assert '<redacted>' in buffer.getvalue(), buffer.getvalue()
         assert not any(secret in buffer.getvalue() for secret in fake_secrets), \
             'the failure traceback wrote a URL credential'
