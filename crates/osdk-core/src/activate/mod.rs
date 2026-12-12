@@ -1806,12 +1806,14 @@ mod tests {
         let project_b = temporary.path().join("B");
         std::fs::create_dir(&project_a).unwrap();
         std::fs::create_dir(&project_b).unwrap();
+        // Only the project name selects the stub response. PowerShell can
+        // expand an 8.3 TEMP alias in the parent of both directories.
         let program = format!(
             "Set-StrictMode -Version Latest\n\
              $ErrorActionPreference = 'Stop'\n\
              if (Test-Path Variable:IsWindows) {{ Remove-Variable -Name IsWindows -Force }}\n\
              function global:osdk {{\n\
-             if ((Get-Location).Path -eq {}) {{\n{}\n}} else {{\n{}\n}}\n}}\n\
+             if ([IO.Path]::GetFileName((Get-Location).ProviderPath) -eq 'A') {{\n{}\n}} else {{\n{}\n}}\n}}\n\
              function global:prompt {{ 'probe> ' }}\n\
              $env:PATH = '{}'\n\
              $env:OSDK_ADDED_PATH = '/c/osdk/shims:/c/osdk/go/bin'\n\
@@ -1834,7 +1836,6 @@ mod tests {
              if ($env:PATH -cne '{}' -or (Test-Path Env:OSDK_ADDED_PATH) -or (Test-Path Env:OSDK_ADDED_PATH_MATCH)) {{ throw \"refresh left $($env:PATH)\" }}\n\
              Write-Output \"refreshed=$env:PATH\"\n\
              Write-Output 'GIT_BASH_HANDOFF_OK'\n",
-            powershell_quote(&project_a.display().to_string()),
             hook(&[shim, tool]),
             hook(&[]),
             active,
