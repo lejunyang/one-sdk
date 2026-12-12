@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import tarfile
+import time
 import unittest
 
 
@@ -31,14 +32,39 @@ class GlobalMode(unittest.TestCase):
             "HOME": "home", "OSDK_CONFIG_DIR": "config", "OSDK_DATA_DIR": "data",
             "OSDK_CACHE_DIR": "cache", "OSDK_STORE_DIR": "store",
             "OSDK_INSTALL_DIR": "installs", "CARGO_HOME": "cargo",
-            "RUSTUP_HOME": "rustup", "TMPDIR": "tmp",
+            "RUSTUP_HOME": "rustup", "CARGO_TARGET_DIR": "target", "TMPDIR": "tmp",
+            "XDG_CONFIG_HOME": "xdg-config", "XDG_DATA_HOME": "xdg-data",
+            "XDG_CACHE_HOME": "xdg-cache", "XDG_STATE_HOME": "xdg-state",
+            "npm_config_cache": "npm-cache", "PNPM_HOME": "pnpm-home",
+            "pnpm_config_store_dir": "pnpm-store",
         }.items():
             path = self.root / directory
             path.mkdir()
             self.env[key] = str(path)
-        self.node_version = subprocess.check_output(
-            [str(self.node), "--version"], env={"PATH": os.defpath}, text=True
-        ).strip().removeprefix("v")
+        self.env["USERPROFILE"] = self.env["HOME"]
+        self.env["TMP"] = self.env["TEMP"] = self.env["TMPDIR"]
+        guard = self.root / "loopback-only.cjs"
+        guard.write_text("""const net = require('net');
+const connect = net.Socket.prototype.connect;
+net.Socket.prototype.connect = function(...args) {
+  const options = args[0];
+  const host = typeof options === 'object'
+    ? (Array.isArray(options) ? options[0]?.host : options.host) : args[1];
+  if (host && !['127.0.0.1', 'localhost', '::1'].includes(host))
+    throw new Error('NON_LOOPBACK_DENIED');
+  return connect.apply(this, args);
+};
+""")
+        self.env["NODE_OPTIONS"] = f'--require="{guard}"'
+        node = self.root / "node"
+        shutil.copy2(self.node, node)
+        self.command("recorder-exit7", node, "-e", "process.exit(7)", expected_rc=7)
+        self.command("recorder-missing", self.root / "missing-program", expected_rc=127)
+        self.command("network-negative", node, "-e",
+            "require('net').connect({host:'example.invalid',port:443})", expected_rc=1)
+        self.assertIn("NON_LOOPBACK_DENIED", (self.root / "network-negative.stderr").read_text())
+        stdout, _ = self.command("copied-node-version", node, "--version")
+        self.node_version = stdout.strip().removeprefix("v")
         self.npm_version = json.loads((self.npm_root / "package.json").read_text())["version"]
         self.assertEqual(self.npm_version.split(".")[0], "12")
         node_root = self.root / "installs/node" / self.node_version
@@ -46,7 +72,7 @@ class GlobalMode(unittest.TestCase):
         shutil.copy2(self.node, node_root / "bin/node")
         (node_root / ".osdk-complete").touch()
         npm_root = self.root / "installs/npm" / self.npm_version
-        shutil.copytree(self.npm_root, npm_root, symlinks=True)
+        shutil.copytree(self.npm_root, npm_root)
         for name in ("npm", "npx"):
             launcher = npm_root / "bin" / name
             launcher.unlink(missing_ok=True)
@@ -85,25 +111,33 @@ class GlobalMode(unittest.TestCase):
         shutil.rmtree(self.root / "installs")
         shutil.rmtree(self.root / "data/shims")
 
-    def command(self, label, *args, expected=None):
+    def command(self, label, *args, expected=None, expected_rc=0):
         args = list(map(str, args))
-        process = subprocess.Popen(args, cwd=self.root, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        started = time.monotonic()
         timed_out = False
         try:
-            stdout, stderr = process.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(process.pid, signal.SIGKILL)
-            stdout, stderr = process.communicate()
+            process = subprocess.Popen(args, cwd=self.root, env=self.env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                stdout, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+            rc = process.returncode
+        except FileNotFoundError as error:
+            stdout, stderr, rc = "", str(error), 127
         (self.root / f"{label}.stdout").write_text(stdout)
         (self.root / f"{label}.stderr").write_text(stderr)
         (self.root / f"{label}.json").write_text(json.dumps({
             "command": args, "cwd": str(self.root), "env": self.env,
-            "rc": process.returncode, "timeout": timed_out,
+            "rc": rc, "actual_timeout": timed_out, "timeout_seconds": 60,
+            "elapsed_seconds": time.monotonic() - started,
+            "stdout_sha256": hashlib.sha256(stdout.encode()).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr.encode()).hexdigest(),
         }, indent=2))
         self.assertFalse(timed_out, label)
-        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(rc, expected_rc, stderr)
         if expected is not None:
             self.assertEqual(stdout.strip(), expected)
         return stdout, stderr
