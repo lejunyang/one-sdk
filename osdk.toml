@@ -92,8 +92,14 @@ roots = [".github/action-smoke"]
 
 # --- the everyday loop -------------------------------------------------------
 [tasks]
+# Cargo no longer pins a mirror in `.cargo/config.toml`; these tasks ask the
+# published osdk CLI which source is reachable and pass that one to Cargo
+# through a throw-away `--config`. `scripts/cargo-source.py` leaves a native
+# source/registry/credential configuration alone and falls back to the official
+# index when that is what osdk selected. Formatting needs no registry, so it
+# stays a plain command and keeps working offline.
 fmt = "cargo fmt --all"
-build = "cargo build --workspace"
+build = "python scripts/cargo-source.py run -- build --workspace"
 
 [tasks.fmt-check]
 description = "Formatting, as CI checks it"
@@ -104,22 +110,43 @@ description = "Lints at the CI gate's own setting"
 # `-- -D warnings` rather than parsing output: the gate is the exit code, and a
 # checker that greps for `^error` misses `warning:` and reports clean while CI
 # fails (AGENTS.md, 验证失效模式).
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = "python scripts/cargo-source.py run -- clippy --workspace --all-targets -- -D warnings"
 
 [tasks.test]
 description = "Workspace test suite"
-run = "python scripts/test-workspace.py"
+run = "python scripts/cargo-source.py run -- python scripts/test-workspace.py"
+
+[tasks.cargo-source-check]
+description = "Cargo source selection helper: lock parsing, native config, merge and process wiring"
+# The selection is mocked here on purpose. Evidence that the published osdk
+# picks a live mirror lives in the run notes; a mocked selector must never be
+# mistaken for that evidence.
+run = "python scripts/test-cargo-source.py"
+
+[tasks.cargo-source-windows-config]
+description = "Strict default Windows osdk config write-through in a disposable profile"
+# This case writes the caller's Roaming AppData config, so it is deliberately
+# outside `ci` and `cargo-source-check`. The named task supplies the write
+# opt-in, then its strict entry proves the target is disposable: under Wine the
+# resolved directory must map inside WINEPREFIX, and a native CI runner is
+# identified by GITHUB_ACTIONS with RUNNER_TEMP. A missing condition, skipped
+# check or zero-test run is an error, never a successful no-op.
+run = "python scripts/test-cargo-source.py --strict-windows-config"
+env = { OSDK_CARGO_SOURCE_WINDOWS_WRITE = "1" }
+when = { os = "windows" }
 
 [tasks.msrv]
 description = "Minimum supported Rust version still compiles"
-# Pinned separately from [tools]: this must use the OLD compiler, so it asks
-# rustup for it explicitly instead of the project toolchain.
-run = "rustup run 1.91.1 cargo check --locked --workspace"
+# Pinned separately from [tools]: this must use the OLD compiler. Wrapping the
+# Python helper in `rustup run` does not affect Cargo that Python starts later,
+# so the helper resolves the concrete 1.91.1 Cargo and puts its bin (including
+# rustc) ahead of the project's 1.98.0 toolchain.
+run = "python scripts/cargo-source.py run --rust-toolchain 1.91.1 -- check --locked --workspace"
 
 # --- what CI runs, grouped so the name says which platform it covers ---------
 [tasks.ci]
 description = "Everything CI runs on this platform"
-run = [{ tasks = ["fmt-check", "clippy", "test"] }]
+run = [{ tasks = ["fmt-check", "clippy", "cargo-source-check", "test"] }]
 
 [tasks.windows-smoke]
 description = "Windows runtime contract: shims, long paths, StrictMode activation"
@@ -146,7 +173,7 @@ when = { os = ["linux", "windows"] }
 description = "Windows GNU test suite under Wine, from Linux"
 # Requires mingw-w64 and the x86_64-pc-windows-gnu target; the script downloads
 # and checksums its own pinned Wine build.
-run = "./scripts/windows-wine-tests.sh"
+run = "python scripts/cargo-source.py run -- ./scripts/windows-wine-tests.sh"
 when = { os = "linux" }
 
 [tasks.installers]
@@ -191,22 +218,23 @@ when = { os = ["linux", "macos"] }
 
 [tasks.distro-detection]
 description = "Package-manager detection inside real distro containers"
-# Skips cleanly when neither docker nor podman is present.
-run = "./scripts/linux-distro-detection.sh"
+# Skips cleanly when neither docker nor podman is present. The script builds
+# two binaries of its own, so it runs through the source helper as well.
+run = "python scripts/cargo-source.py run -- ./scripts/linux-distro-detection.sh"
 when = { os = "linux" }
 
 [tasks.container-smoke]
 description = "Native Docker, Buildx, containerd, registry, plan, and preview smoke test"
 # Uses isolated osdk directories, never applies native configuration or prune,
 # and removes the pinned test image if this invocation introduced it.
-run = "./scripts/container-smoke.sh"
+run = "python scripts/cargo-source.py run -- ./scripts/container-smoke.sh"
 when = { os = "linux" }
 
 [tasks.bench]
 description = "Interaction-latency benchmarks (hook-env, shim, inventory scan)"
 # Required after touching hook-env, activation, shim startup or the inventory
 # scan: these measure traversal counts, which stay deterministic under noise.
-run = "cargo bench -p osdk-core"
+run = "python scripts/cargo-source.py run -- bench -p osdk-core"
 
 [tasks.size]
 description = "Release binary sizes, measured the way that gives the real number"
@@ -216,8 +244,8 @@ description = "Release binary sizes, measured the way that gives the real number
 # compile-time assertion against exactly this -- if it fires, fix the command,
 # not the assertion.
 run = [
-  "cargo build --release -p osdk-cli",
-  "cargo build --release -p osdk-shim",
+  "python scripts/cargo-source.py run -- build --release -p osdk-cli",
+  "python scripts/cargo-source.py run -- build --release -p osdk-shim",
 ]
 env = { CARGO_TARGET_DIR = "target/size-check" }
 
@@ -253,7 +281,9 @@ run = "python3 scripts/test-package-sources.py"
 [tasks.node-migration-rollback]
 description = "Real npm rollback from Node 20.19.0 to 16.20.2 and 22.17.0 (Linux)"
 when = { os = "linux" }
-run = [{ argv = ["python", "scripts/test-node-migration-rollback.py", "--osdk={{osdk}}"] }]
+# The script builds the current checkout before testing it, so it goes through
+# the source helper too; it forwards OSDK_CARGO_SOURCE_CONFIG to that build.
+run = [{ argv = ["python", "scripts/cargo-source.py", "run", "--", "python", "scripts/test-node-migration-rollback.py", "--osdk={{osdk}}"] }]
 
 [tasks.node-migration-rollback.options.osdk]
 help = "CLI binary to test (defaults to building the current checkout)"
@@ -333,4 +363,4 @@ default = "target/debug/osdk"
 
 [tasks.go-private-proxy]
 description = "Private Go module lookup against loopback proxies (requires Go on PATH)"
-run = ["cargo build --locked -p osdk-cli --bin osdk", "python scripts/test-go-private-proxy.py"]
+run = ["python scripts/cargo-source.py run -- build --locked -p osdk-cli --bin osdk", "python scripts/test-go-private-proxy.py"]

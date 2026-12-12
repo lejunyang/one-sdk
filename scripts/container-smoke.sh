@@ -51,7 +51,13 @@ chmod +x "$temporary/native-bin/docker"
 if [[ -n "${OSDK_CONTAINER_SMOKE_BIN:-}" ]]; then
     osdk_binary="$OSDK_CONTAINER_SMOKE_BIN"
 else
-    cargo build --locked -p osdk-cli --bin osdk
+    # Local runs get a temporary config from cargo-source.py; CI prepares
+    # CARGO_HOME once and leaves the variable unset.
+    cargo_args=()
+    if [[ -n "${OSDK_CARGO_SOURCE_CONFIG:-}" ]]; then
+        cargo_args+=(--config "$OSDK_CARGO_SOURCE_CONFIG")
+    fi
+    cargo "${cargo_args[@]}" build --locked -p osdk-cli --bin osdk
     target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
     if [[ "$target_dir" != /* ]]; then
         target_dir="$repo_root/$target_dir"

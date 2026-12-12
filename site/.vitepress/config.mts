@@ -112,7 +112,10 @@ const zhInternalsSidebar: Item[] = [
     ['原生容器诊断与操作', 'containers'],
     ['系统包管理器的检查机制', 'system-packages']
   ]),
-  group('工程', zhInternals, [['发布流水线', 'releasing']])
+  group('工程', zhInternals, [
+    ['构建期 Cargo 源选择', 'build-cargo-source'],
+    ['发布流水线', 'releasing']
+  ])
 ]
 
 // ---------------------------------------------------------------- English
@@ -214,7 +217,10 @@ const enInternalsSidebar: Item[] = [
     ['Native Container Diagnostics and Operations', 'containers'],
     ['How System Package Managers Are Inspected', 'system-packages']
   ]),
-  group('Engineering', enInternals, [['Release Pipeline', 'releasing']])
+  group('Engineering', enInternals, [
+    ['Build-time Cargo Source Selection', 'build-cargo-source'],
+    ['Release Pipeline', 'releasing']
+  ])
 ]
 
 const zhNav: DefaultTheme.NavItem[] = [

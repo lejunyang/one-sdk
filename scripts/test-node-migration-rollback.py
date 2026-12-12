@@ -433,9 +433,19 @@ class MigrationRollback(unittest.TestCase):
 
 def build_osdk():
     repo = Path(__file__).resolve().parent.parent
+    # `osdk run node-migration-rollback` wraps this script in cargo-source.py,
+    # which passes the selected source as a temporary config. CI prepares
+    # CARGO_HOME once instead, so the variable is unset there.
+    command = ["cargo"]
+    source_config = os.environ.get("OSDK_CARGO_SOURCE_CONFIG")
+    if source_config:
+        command += ["--config", source_config]
+    command += [
+        "build", "--locked", "-p", "osdk-cli", "--bin", "osdk",
+        "--message-format=json-render-diagnostics",
+    ]
     build = subprocess.run(
-        ["cargo", "build", "--locked", "-p", "osdk-cli", "--bin", "osdk",
-         "--message-format=json-render-diagnostics"],
+        command,
         cwd=repo, stdout=subprocess.PIPE, text=True, check=True,
     )
     for line in build.stdout.splitlines():

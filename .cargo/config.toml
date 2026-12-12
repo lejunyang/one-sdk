@@ -1,13 +1,10 @@
-# osdk uses the rsproxy.cn mirror for the crates.io registry so contributors in
-# China (and this environment) get fast builds. Override by editing or removing.
-[source.crates-io]
-replace-with = "rsproxy-sparse"
-
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
-
-[registries.rsproxy]
-index = "https://rsproxy.cn/crates.io-index"
+# This repository does not pin a crates.io mirror here. A fixed mirror turns a
+# single stalled endpoint into a failed build, including builds that only need a
+# crate already in Cargo.lock. The local osdk tasks ask the published
+# osdk CLI to rank its sources and apply the one it actually selected; see
+# `scripts/cargo-source.py`. Contributors who configure their own mirror in
+# `~/.cargo/config.toml` keep it: the helper detects native source, registry and
+# credential settings and leaves them alone.
 
 [net]
 git-fetch-with-cli = true

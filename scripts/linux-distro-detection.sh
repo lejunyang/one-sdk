@@ -55,9 +55,16 @@ echo "using container runtime: $runtime"
 # does not provide, so a shared glibc build can fail before osdk starts.
 glibc_target="x86_64-unknown-linux-gnu"
 musl_target="x86_64-unknown-linux-musl"
+# When run through `osdk run distro-detection`, cargo-source.py selected a source
+# and handed it over as a temporary config. CI instead prepares CARGO_HOME once,
+# so the variable is unset there and plain cargo reads that shared selection.
+cargo_args=()
+if [[ -n "${OSDK_CARGO_SOURCE_CONFIG:-}" ]]; then
+    cargo_args+=(--config "$OSDK_CARGO_SOURCE_CONFIG")
+fi
 for target in "$glibc_target" "$musl_target"; do
     echo "building osdk for $target"
-    cargo build --locked -p osdk-cli --bin osdk --target "$target"
+    cargo "${cargo_args[@]}" build --locked -p osdk-cli --bin osdk --target "$target"
 done
 target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
 if [[ "$target_dir" != /* ]]; then

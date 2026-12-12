@@ -23,8 +23,8 @@
 
 `osdk-cli` 和 `osdk-shim` 都以精确版本依赖 `osdk-core`，所以 Registry 可见性等待不能
 省略。core 在自身上传前经过 dry-run，两个依赖它的 package 则在 core 可见后一起
-经过 `cargo publish --locked --dry-run`。发布 job 会移除仓库的构建镜像配置，并使用官方
-crates.io index 与仓库 lockfile 校验可发布依赖。只有 crate
+经过 `cargo publish --locked --dry-run`。crates.io 发布 job 使用官方 crates.io index
+与仓库 lockfile 校验可发布依赖，不套用构建期的镜像选择。只有 crate
 发布全部成功后，流水线才创建 GitHub tag/Release、归档八个平台产物并生成
 `SHA256SUMS`：x64/arm64 Linux 各有 GNU 和 musl 两份，加上 macOS 与 Windows 的
 x64/arm64 各一份。这样不会在 crates.io 发布失败时留下一个看似完整的 GitHub Release。
