@@ -722,9 +722,11 @@ environment: a `npm_config_userconfig`, `HOME` or `USERPROFILE` declared in
 `[deps].env` replaces the inherited one, so execution, the ownership-root
 fingerprint and `--verify` read one config file. A relative path is resolved
 against the npm child's working directory (the member directory when a member
-is selected), so these checks read the file npm itself reads. Otherwise an
-inherited config could make `--verify` treat a missing dev dependency as
-omitted by design.
+is selected), so these checks read the file npm itself reads. Planning
+replaces a relative value with the absolute file it reaches from that
+directory, and the group comparison, the fingerprint, `--verify` and the
+command itself all use that one path. Otherwise an inherited config could make
+`--verify` treat a missing dev dependency as omitted by design.
 
 When `--verify` finds no usable cache -- a moved checkout whose old absolute
 root key no longer resolves, or evidence with no fingerprints -- it does not
@@ -759,6 +761,11 @@ effective settings first: any difference in build-script permission,
 environment, offline flags, source/tool selection, resolved tool versions (for
 example a `.nvmrc` Node pin), `dir` or timeout is an error asking for identical
 settings, never the first member's permission or runtime applied to the rest.
+The environment is compared after anchoring: two members that declare the same
+relative `npm_config_userconfig` which reaches a different file from each
+member's directory cannot be satisfied by one command, and the error names
+both files. Different spellings that reach one file may be merged, and the
+root command reads that file by its absolute path.
 Only a compatible group runs, and each member records its manifest, lock
 entry and success fingerprint from the plan that actually executed.
 

@@ -27,7 +27,7 @@ pub fn read_text_without_bom(path: &Path) -> std::io::Result<String> {
 }
 
 /// Collapse dot segments in a native path without following symlinks.
-pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+pub fn normalize_lexically(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

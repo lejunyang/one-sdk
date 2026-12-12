@@ -225,6 +225,12 @@ environment, sources, tool versions (including native files such as `.nvmrc`)
 and timeout; a mismatch is an error asking for identical settings, never one
 member's build scripts or runtime applied to another.
 
+osdk resolves relative `npm_config_userconfig`, `HOME` and `USERPROFILE` values
+from each member directory, including values inherited from the shell. If
+`../policy.npmrc` points to different files, osdk stops before any prerequisite
+runs. Equivalent paths and case variants of the same npm config key can share
+one install.
+
 **Why this cannot be delegated**: `yarn@1.22.19` and `bun` exit 0 and install
 normally with no lockfile at all, and `yarn@1` silently accepts berry's
 `--immutable` while neither freezing nor blocking scripts. Passing the flag

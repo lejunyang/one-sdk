@@ -1215,6 +1215,86 @@ env={npm_config_userconfig="../policy.npmrc"}
     node_require(member, 'is-odd', success=False)
     run('deps', '--verify', '--no-install-tools', '--filter', 'wsrel/packages/one')
 
+    # A coordinated install runs one npm command in the ownership root, but a
+    # relative `npm_config_userconfig` is resolved from each member's own
+    # directory. Two members declaring the same relative value therefore read
+    # different files: one keeps devDependencies, the other omits them. No
+    # single root command can honor both, so the group must refuse before any
+    # `depends` step runs. Different values that reach the same file are one
+    # policy and install together.
+    write('wsgrp/package.json', json.dumps({'name': 'wsgrp-root', 'private': True,
+          'workspaces': ['apps/*', 'packages/*']}))
+    for relative in ('apps/one', 'packages/two'):
+        write(f'wsgrp/{relative}/package.json', json.dumps({
+            'name': relative.rsplit('/', 1)[-1], 'version': '1.0.0',
+            'devDependencies': {'is-odd': '3.0.1'}}))
+    write('wsgrp/prep/mark.py',
+          'import pathlib\npathlib.Path(__file__).with_name("ran.txt").write_text("ran")\n')
+    write('osdk.toml', (root / 'osdk.toml').read_text() + '''
+[deps.projects."wsgrp/apps/one".npm]
+timeout="2m"
+env={npm_config_userconfig="../policy.npmrc"}
+depends=["//wsgrp/prep:prep"]
+
+[deps.projects."wsgrp/packages/two".npm]
+timeout="2m"
+env={npm_config_userconfig="../policy.npmrc"}
+depends=["//wsgrp/prep:prep"]
+
+[deps.projects."wsgrp/prep".prep]
+run="python3 mark.py"
+timeout="2m"
+''')
+    run('--yes', 'trust', str(root / 'osdk.toml'))
+    run('exec', '--no-deps', '--', 'npm', 'install', '--package-lock-only',
+        '--ignore-scripts', '--offline', cwd=root / 'wsgrp')
+    group_lock = root / 'wsgrp/package-lock.json'
+    assert group_lock.is_file()
+    group_sha = sha256(group_lock)
+    # `../policy.npmrc` from each member's directory, and from the ownership
+    # root, where a coordinated command runs.
+    one_policy = root / 'wsgrp/apps/policy.npmrc'
+    two_policy = root / 'wsgrp/packages/policy.npmrc'
+    one_policy.write_text('')
+    two_policy.write_text('omit=dev\n')
+    (root / 'wsgrp/policy.npmrc').write_text('omit=dev\n')
+    one = root / 'wsgrp/apps/one'
+    two = root / 'wsgrp/packages/two'
+    group_marker = root / 'wsgrp/prep/ran.txt'
+    # Alone, the member reads its own file and keeps the dev dependency. The
+    # `depends` step is selected by operand, as `--filter` selects members only;
+    # a custom `run` step has no frozen guarantee, so these runs are not frozen.
+    run('deps', '--no-install-tools', '//wsgrp/apps/one:npm', '//wsgrp/prep:prep')
+    assert group_marker.is_file(), 'the single-member install must run its depends step'
+    node_require(one, 'is-odd')
+    run('deps', '--verify', '--no-install-tools', '--filter', 'wsgrp/apps/one')
+    group_marker.unlink()
+    for order in (('apps/one', 'packages/two'), ('packages/two', 'apps/one')):
+        failure = run('deps', '--no-install-tools',
+                      f'//wsgrp/{order[0]}:npm', f'//wsgrp/{order[1]}:npm', '//wsgrp/prep:prep',
+                      success=False)
+        assert 'npm config location' in failure, failure
+        assert str(one_policy.resolve()) in failure, failure
+        assert str(two_policy.resolve()) in failure, failure
+        assert not group_marker.exists(), 'a conflicting group must fail before its depends steps run'
+        node_require(one, 'is-odd')
+    # Different values that reach the same file are one policy: the group
+    # installs both members with it, in either order.
+    write('osdk.toml', (root / 'osdk.toml').read_text().replace(
+        '[deps.projects."wsgrp/packages/two".npm]\ntimeout="2m"\n'
+        'env={npm_config_userconfig="../policy.npmrc"}',
+        '[deps.projects."wsgrp/packages/two".npm]\ntimeout="2m"\n'
+        'env={npm_config_userconfig="../../apps/policy.npmrc"}'))
+    run('--yes', 'trust', str(root / 'osdk.toml'))
+    for order in (('apps/one', 'packages/two'), ('packages/two', 'apps/one')):
+        run('deps', '--no-install-tools',
+            f'//wsgrp/{order[0]}:npm', f'//wsgrp/{order[1]}:npm', '//wsgrp/prep:prep')
+        node_require(one, 'is-odd')
+        node_require(two, 'is-odd')
+        run('deps', '--verify', '--no-install-tools', '--filter', 'wsgrp/apps/one')
+        run('deps', '--verify', '--no-install-tools', '--filter', 'wsgrp/packages/two')
+    assert sha256(group_lock) == group_sha, 'the group installs must not rewrite the root lock'
+
     # A script-disabled root install must not revive a script-enabled member's
     # old success. The member's dependency runs an install script that writes an
     # artifact; the root install replaces the tree without running it, so

@@ -1372,6 +1372,89 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
 }
 
 #[test]
+fn npm_workspace_group_resolves_a_relative_userconfig_from_each_member() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+    );
+    write(
+        root,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+    );
+    write(root, "apps/one/package.json", r#"{"name":"one"}"#);
+    write(root, "packages/two/package.json", r#"{"name":"two"}"#);
+    write(root, "apps/policy.npmrc", "omit=dev\n");
+    write(root, "packages/policy.npmrc", "");
+    let selections = [
+        ["//apps/one:npm", "//packages/two:npm"],
+        ["//packages/two:npm", "//apps/one:npm"],
+    ];
+    // One relative value, two files: `../policy.npmrc` reaches a different file
+    // from each member's directory, and a root command can only read one of
+    // them. Either selection order must refuse before anything is installed.
+    write(
+        root,
+        "osdk.toml",
+        r#"[deps.projects.'apps/one'.npm]
+env = {npm_config_userconfig = "../policy.npmrc"}
+[deps.projects.'packages/two'.npm]
+env = {npm_config_userconfig = "../policy.npmrc"}
+"#,
+    );
+    for selection in selections {
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                selection[0],
+                selection[1],
+                "--dry-run",
+                "--no-install-tools",
+            ],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+        assert!(stderr.contains("npm config location"), "{stderr}");
+        assert!(stderr.contains("apps/policy.npmrc"), "{stderr}");
+        assert!(stderr.contains("packages/policy.npmrc"), "{stderr}");
+    }
+    // Different values that reach the same file describe one configuration.
+    // The group then runs it from the ownership root with both workspaces.
+    write(
+        root,
+        "osdk.toml",
+        r#"[deps.projects.'apps/one'.npm]
+env = {npm_config_userconfig = "../policy.npmrc"}
+[deps.projects.'packages/two'.npm]
+env = {NPM_CONFIG_USERCONFIG = "../../apps/./policy.npmrc"}
+"#,
+    );
+    for selection in selections {
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                selection[0],
+                selection[1],
+                "--dry-run",
+                "--no-install-tools",
+            ],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.matches("would run in").count(), 1, "{stdout}");
+        assert!(stdout.contains("--workspace=apps/one"), "{stdout}");
+        assert!(stdout.contains("--workspace=packages/two"), "{stdout}");
+    }
+}
+
+#[test]
 fn npm_workspace_member_without_a_root_lock_fails_frozen_and_names_the_root() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

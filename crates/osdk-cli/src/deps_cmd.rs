@@ -787,26 +787,31 @@ fn ensure_group_settings_match(
     owner_root: &Path,
 ) -> anyhow::Result<()> {
     let first = &resolved[indices[0]];
+    let first_env = grouped_environment(&first.declared_env);
     for &index in &indices[1..] {
         let member = &resolved[index];
-        let mut differing = Vec::new();
+        let mut differing: Vec<String> = Vec::new();
         if !same_execution(&first.plan, &member.plan) {
-            differing.push("install command (allow_build_from_source/offline)");
+            differing.push("install command (allow_build_from_source/offline)".into());
         }
-        if first.declared_env != member.declared_env {
-            differing.push("environment");
+        let member_env = grouped_environment(&member.declared_env);
+        if first_env != member_env {
+            differing.push("environment".into());
+            if let Some(note) = relative_config_note(&first_env, &member_env) {
+                differing.push(note);
+            }
         }
         if first.config.dir != member.config.dir {
-            differing.push("dir");
+            differing.push("dir".into());
         }
         if first.config.timeout != member.config.timeout {
-            differing.push("timeout");
+            differing.push("timeout".into());
         }
         if first.config.project_tools != member.config.project_tools {
-            differing.push("resolved tools");
+            differing.push("resolved tools".into());
         }
         if first.config.project_context != member.config.project_context {
-            differing.push("sources/tool settings");
+            differing.push("sources/tool settings".into());
         }
         if !differing.is_empty() {
             return Err(anyhow!(
@@ -820,6 +825,34 @@ fn ensure_group_settings_match(
         }
     }
     Ok(())
+}
+
+/// npm config keys are case-insensitive even on Unix. Other keys retain
+/// their spelling because lifecycle scripts can read them directly.
+fn grouped_environment(env: &BTreeMap<String, String>) -> BTreeMap<String, &str> {
+    env.iter()
+        .map(|(key, value)| (canonical_npm_key(key), value.as_str()))
+        .collect()
+}
+
+/// Show only the conflicting config locations, never the other settings.
+fn relative_config_note(
+    first: &BTreeMap<String, &str>,
+    member: &BTreeMap<String, &str>,
+) -> Option<String> {
+    first.iter().find_map(|(key, value)| {
+        let is_location = key.eq_ignore_ascii_case("npm_config_userconfig")
+            || key.eq_ignore_ascii_case("HOME")
+            || key.eq_ignore_ascii_case("USERPROFILE");
+        (is_location && member.get(key).is_some_and(|other| other != value)).then(|| {
+            format!(
+                "npm config location (`{key}` names {} for one member and {} for the other; \
+                 a relative path is resolved from each member's own directory, so declare an absolute one)",
+                value,
+                member[key]
+            )
+        })
+    })
 }
 
 /// The parts of a plan that a coordinated install executes once for all members.
@@ -944,6 +977,9 @@ fn plan_project(
         config,
         &resolved_tool_versions(app, config),
     )?;
+    if project.provider == "npm" && config.run.is_none() {
+        anchor_npm_config_paths(&plan.cwd, &mut plan.env, inherited_environment());
+    }
     if let Some(owner) = &native_lock {
         if project.provider == "cargo" {
             if options.frozen
@@ -2485,6 +2521,35 @@ fn npm_effective_key(key: &str) -> bool {
         || key.eq_ignore_ascii_case("USERPROFILE")
 }
 
+/// The member child reads a relative config from its own working directory.
+/// Preserve that location when a coordinated install moves to the root. Use
+/// the same overlay as the fingerprint, including an explicit empty value.
+fn anchor_npm_config_paths(
+    cwd: &Path,
+    env: &mut BTreeMap<String, String>,
+    inherited: impl Iterator<Item = (String, String)>,
+) {
+    let effective = effective_npm_environment(inherited, env);
+    for key in ["npm_config_userconfig", "HOME", "USERPROFILE"] {
+        let Some(value) = effective.get(key) else {
+            continue;
+        };
+        if value.is_empty() || Path::new(value).is_absolute() {
+            continue;
+        }
+        let joined = cwd.join(value);
+        let anchored = dunce::canonicalize(&joined)
+            .unwrap_or_else(|_| osdk_core::fs::normalize_lexically(&joined));
+        let spelling = env
+            .keys()
+            .rev()
+            .find(|k| canonical_npm_key(k) == key)
+            .cloned()
+            .unwrap_or_else(|| key.to_owned());
+        env.insert(spelling, anchored.to_string_lossy().into_owned());
+    }
+}
+
 /// The `.npmrc` files npm reads for this ownership root, lowest precedence
 /// first: the user config, then the project/workspace-root config.
 ///
@@ -3295,6 +3360,148 @@ mod tests {
             owner,
         );
         assert!(policy.omits_dev());
+    }
+
+    #[test]
+    fn relative_npm_config_locations_are_anchored_where_the_plan_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("apps/one")).unwrap();
+        std::fs::write(root.join("apps/policy.npmrc"), "omit=dev\n").unwrap();
+        let cwd = root.join("apps/one");
+
+        let mut env = BTreeMap::from([
+            (
+                "npm_config_userconfig".to_string(),
+                "../policy.npmrc".to_string(),
+            ),
+            ("HOME".to_string(), "../home".to_string()),
+            ("npm_config_omit".to_string(), "dev".to_string()),
+            (
+                "npm_config_registry".to_string(),
+                "https://example.test/".to_string(),
+            ),
+            ("EMPTY".to_string(), String::new()),
+        ]);
+        super::anchor_npm_config_paths(&cwd, &mut env, std::iter::empty());
+        // An existing file is its real path; a missing one keeps the normalized
+        // joined path. Values that are not relative locations are left alone.
+        assert_eq!(
+            env["npm_config_userconfig"],
+            dunce::canonicalize(root.join("apps/policy.npmrc"))
+                .unwrap()
+                .to_string_lossy()
+        );
+        assert_eq!(std::path::Path::new(&env["HOME"]), root.join("apps/home"));
+        assert_eq!(env["npm_config_omit"], "dev");
+        assert_eq!(env["npm_config_registry"], "https://example.test/");
+        assert_eq!(env["EMPTY"], "");
+
+        let inherited = [(
+            "NPM_CONFIG_USERCONFIG".to_string(),
+            "../policy.npmrc".to_string(),
+        )];
+        let mut inherited_only = BTreeMap::new();
+        super::anchor_npm_config_paths(&cwd, &mut inherited_only, inherited.clone().into_iter());
+        assert_eq!(
+            inherited_only["npm_config_userconfig"],
+            env["npm_config_userconfig"]
+        );
+        let mut cleared = BTreeMap::from([("npm_config_userconfig".to_string(), String::new())]);
+        super::anchor_npm_config_paths(&cwd, &mut cleared, inherited.into_iter());
+        assert_eq!(cleared["npm_config_userconfig"], "");
+
+        // Two spellings of one file must compare equal, and an absolute value
+        // must pass through unchanged.
+        let mut spelled = BTreeMap::from([(
+            "NPM_CONFIG_USERCONFIG".to_string(),
+            ".././policy.npmrc".to_string(),
+        )]);
+        super::anchor_npm_config_paths(&cwd, &mut spelled, std::iter::empty());
+        assert_eq!(
+            spelled["NPM_CONFIG_USERCONFIG"],
+            env["npm_config_userconfig"]
+        );
+        let absolute = root.join("apps/policy.npmrc");
+        let mut kept = BTreeMap::from([(
+            "npm_config_userconfig".to_string(),
+            absolute.to_string_lossy().into_owned(),
+        )]);
+        super::anchor_npm_config_paths(&cwd, &mut kept, std::iter::empty());
+        assert_eq!(kept["npm_config_userconfig"], absolute.to_string_lossy());
+    }
+
+    #[test]
+    fn coordinated_npm_groups_compare_members_by_the_config_file_each_one_reads() {
+        fn item(root: &std::path::Path, relative: &str, userconfig: &str) -> super::Resolved {
+            let project = DetectedProject {
+                provider: "npm".into(),
+                ecosystem: Ecosystem::Node,
+                root: root.join(relative),
+                manifest: root.join(relative).join("package.json"),
+                native_lock: None,
+                declared_manager: None,
+            };
+            let mut config = ProviderConfig::default();
+            config
+                .env
+                .insert("npm_config_userconfig".into(), userconfig.into());
+            let choice = InstallerChoice {
+                provider: "npm".into(),
+                origin: InstallerOrigin::Default,
+                version: None,
+            };
+            let mut plan =
+                osdk_core::deps::plan(&project, &choice, &config, &BTreeMap::new()).unwrap();
+            // `plan_project` anchors a member's plan where the npm child runs.
+            super::anchor_npm_config_paths(&plan.cwd, &mut plan.env, std::iter::empty());
+            super::Resolved {
+                schema: None,
+                rooted: Some((format!("//{relative}:npm"), "test".into())),
+                project,
+                choice,
+                config,
+                declared_env: plan.env.clone(),
+                plan,
+                decision: osdk_core::deps::state::Decision::Fresh,
+                unit: None,
+                native_lock: Some(NativeLockOwner {
+                    root: root.to_path_buf(),
+                    lock: Some(root.join("package-lock.json")),
+                    inputs: Vec::new(),
+                    inputs_complete: true,
+                    status: NativeLockStatus::Checked,
+                    reason: None,
+                }),
+                lock_path: std::env::temp_dir().join("test-osdk.lock"),
+                notes: Vec::new(),
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // The same declared value names a different file from each member.
+        let split = vec![
+            item(root, "apps/one", "../policy.npmrc"),
+            item(root, "packages/two", "../policy.npmrc"),
+        ];
+        for indices in [[0, 1], [1, 0]] {
+            let error = super::ensure_group_settings_match(&split, &indices, root)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("npm config location"), "{error}");
+            let shown = error.replace('\\', "/");
+            assert!(shown.contains("apps/policy.npmrc"), "{error}");
+            assert!(shown.contains("packages/policy.npmrc"), "{error}");
+        }
+        // Different values that reach the same file can be installed together.
+        let merged = vec![
+            item(root, "apps/one", "../policy.npmrc"),
+            item(root, "packages/two", "../../apps/policy.npmrc"),
+        ];
+        for indices in [[0, 1], [1, 0]] {
+            super::ensure_group_settings_match(&merged, &indices, root).unwrap();
+        }
     }
 
     /// `npm_config_userconfig` and `HOME` locate the user `.npmrc`, so they must
