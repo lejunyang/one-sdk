@@ -277,18 +277,22 @@ set -e OSDK_MANAGED_ENV OSDK_ORIGINAL_PATH OSDK_ORIGINAL_PATH_SET OSDK_ADDED_PAT
 "#
         .to_string(),
         Shell::Powershell => r#"# osdk shell deactivation (powershell)
-if (Test-Path Env:OSDK_MANAGED_ENV) {
-  foreach ($osdkKey in ($env:OSDK_MANAGED_ENV -split ',')) {
-    if ($osdkKey -ceq 'GOPROXY') { continue }
-    if ($osdkKey -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
-    $original = "OSDK_ORIG_${osdkKey}"
-    $present = "${original}_PRESENT"
-    if ([Environment]::GetEnvironmentVariable($present) -eq '1') {
-      [Environment]::SetEnvironmentVariable($osdkKey, [Environment]::GetEnvironmentVariable($original))
-    } else {
-      Remove-Item "Env:$osdkKey" -ErrorAction SilentlyContinue
+# Invoke-Expression runs in the caller's scope. Keep the loop variables
+# local while restoring the environment for the whole process.
+& {
+  if (Test-Path Env:OSDK_MANAGED_ENV) {
+    foreach ($osdkKey in ($env:OSDK_MANAGED_ENV -split ',')) {
+      if ($osdkKey -ceq 'GOPROXY') { continue }
+      if ($osdkKey -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+      $original = "OSDK_ORIG_${osdkKey}"
+      $present = "${original}_PRESENT"
+      if ([Environment]::GetEnvironmentVariable($present) -eq '1') {
+        [Environment]::SetEnvironmentVariable($osdkKey, [Environment]::GetEnvironmentVariable($original))
+      } else {
+        Remove-Item "Env:$osdkKey" -ErrorAction SilentlyContinue
+      }
+      Remove-Item "Env:$original","Env:$present","Env:${original}_SET" -ErrorAction SilentlyContinue
     }
-    Remove-Item "Env:$original","Env:$present","Env:${original}_SET" -ErrorAction SilentlyContinue
   }
 }
 @@OSDK_GOPROXY@@
@@ -1815,11 +1819,18 @@ mod tests {
              function global:osdk {{\n\
              if ([IO.Path]::GetFileName((Get-Location).ProviderPath) -eq 'A') {{\n{}\n}} else {{\n{}\n}}\n}}\n\
              function global:prompt {{ 'probe> ' }}\n\
+             $original = 'caller'; $present = 42; $osdkKey = 'keep'\n\
+             $env:OSDK_MANAGED_ENV = 'OSDK_TEST_PROBE'\n\
+             $env:OSDK_TEST_PROBE = 'managed'\n\
+             $env:OSDK_ORIG_OSDK_TEST_PROBE = 'restored'\n\
+             $env:OSDK_ORIG_OSDK_TEST_PROBE_PRESENT = '1'\n\
              $env:PATH = '{}'\n\
              $env:OSDK_ADDED_PATH = '/c/osdk/shims:/c/osdk/go/bin'\n\
              $env:OSDK_ADDED_PATH_MATCH = '1/1'\n\
              {}\n\
              if ($env:PATH -cne '{}' -or (Test-Path Env:OSDK_ADDED_PATH) -or (Test-Path Env:OSDK_ADDED_PATH_MATCH)) {{ throw \"deactivate left $($env:PATH)\" }}\n\
+             if ($original -cne 'caller' -or $present -ne 42 -or $osdkKey -cne 'keep') {{ throw 'deactivation overwrote caller variables' }}\n\
+             if ($env:OSDK_TEST_PROBE -cne 'restored') {{ throw 'deactivation did not restore the managed value' }}\n\
              Write-Output \"deactivated=$env:PATH\"\n\
              {}\n\
              if ($env:PATH -cne '{}') {{ throw \"second deactivate changed $($env:PATH)\" }}\n\
