@@ -34,8 +34,8 @@ impl GlobalDiagnosticContext {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cwd.to_path_buf()),
         };
-        let mut context = Self::from_owner(
-            owner,
+        let (mut context, config) = Self::with_config(
+            kind,
             executable,
             args,
             child_env,
@@ -44,9 +44,8 @@ impl GlobalDiagnosticContext {
                 GlobalManagerKind::Npm => GlobalPackageLayout::NpmPrefix { prefix: default },
                 GlobalManagerKind::Pnpm => GlobalPackageLayout::PnpmHome { home: default },
             },
-        )
-        .expect("supported owner");
-        let mut config = config_layers(&context);
+        );
+        let mut config = config.unwrap_or_else(|| config_layers(&context));
         if kind == GlobalManagerKind::Pnpm
             && manager_major(context.manager.version.as_deref()) == Some(11)
         {

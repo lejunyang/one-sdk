@@ -153,6 +153,19 @@ impl GlobalDiagnosticContext {
         layout: GlobalPackageLayout,
     ) -> Option<Self> {
         let kind = GlobalManagerKind::from_owner(owner)?;
+        Some(Self::with_config(kind, executable, args, child_env, cwd, layout).0)
+    }
+
+    // Native managers need these same layers to locate their global directory.
+    // Keep the explicit-flag fast path for managed managers.
+    fn with_config(
+        kind: GlobalManagerKind,
+        executable: &Path,
+        args: &[String],
+        child_env: BTreeMap<String, String>,
+        cwd: &Path,
+        layout: GlobalPackageLayout,
+    ) -> (Self, Option<ConfigSet>) {
         let version = manager_version_from_executable(executable, kind);
         let invocation = classify_invocation(kind, args, &child_env);
         let mut context = Self {
@@ -169,11 +182,13 @@ impl GlobalDiagnosticContext {
         // Both managed and native managers use the same effective global mode.
         // Keep explicit CLI/environment choices, including --no-global, ahead
         // of the user/global/builtin configuration layers.
-        if global_from_options(&parse_cli_values(args, kind), &context.child_env).is_none() {
-            context.invocation.global = lookup_bool(&config_layers(&context).layers, "global")
-                .is_some_and(|(global, _)| global);
+        if global_from_options(&parse_cli_values(args, kind), &context.child_env).is_some() {
+            return (context, None);
         }
-        Some(context)
+        let config = config_layers(&context);
+        context.invocation.global =
+            lookup_bool(&config.layers, "global").is_some_and(|(global, _)| global);
+        (context, Some(config))
     }
 }
 

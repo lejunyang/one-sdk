@@ -85,19 +85,11 @@ impl SourceCapture {
         }
         requests.retain(|key, _| !ambiguous.contains(key));
         let transaction = format!("{}-{}", std::process::id(), timestamp());
-        let previous = package_roots(&context.layout)
-            .into_iter()
-            .filter_map(|root| {
-                let binding = binding(&root)?;
-                let source = recorded_source(context, &root);
-                Some((root.install_key, (binding, source)))
-            })
-            .collect();
-        let capture = Self {
+        let mut capture = Self {
             context: context.clone(),
             transaction,
             requests,
-            previous,
+            previous: BTreeMap::new(),
             source_settings: source_settings(&config),
         };
         let scope = if !context.invocation.packages.is_empty()
@@ -107,20 +99,34 @@ impl SourceCapture {
         } else {
             GlobalPackageScope::from_invocation(&context.invocation)
         };
-        let mut affected: BTreeSet<String> = package_roots(&context.layout)
-            .into_iter()
-            .filter(|root| scope.includes(&root.install_key))
-            .map(|root| root.install_key)
-            .collect();
-        affected.extend(capture.requests.keys().cloned());
-        // Named uninstall of A preserves the verified source of B.
+        let mut affected: BTreeSet<String> = capture.requests.keys().cloned().collect();
+        let manager = manager_key(context);
+        // Hash files outside the state lock. Read old sources from the same
+        // snapshot we invalidate, so a concurrent writer cannot be rolled back.
+        for root in package_roots(&context.layout) {
+            if !scope.includes(&root.install_key) && !affected.contains(&root.install_key) {
+                continue;
+            }
+            if let Some(binding) = binding(&root) {
+                capture
+                    .previous
+                    .insert(root.install_key.clone(), (binding, None));
+            }
+            affected.insert(root.install_key);
+        }
         change_state(context, |state| {
             for key in affected {
+                if let Some((binding, source)) = capture.previous.get_mut(&key) {
+                    *source = state
+                        .entries
+                        .get(&key)
+                        .and_then(|entry| entry.source(&manager, binding));
+                }
                 state.entries.insert(
                     key,
                     SourceEntry {
                         transaction: capture.transaction.clone(),
-                        manager: manager_key(context),
+                        manager: manager.clone(),
                         binding: String::new(),
                         resolved: None,
                     },
@@ -245,10 +251,16 @@ pub(super) fn recorded_source(
 ) -> Option<String> {
     let state = read_state(context);
     let entry = state.entries.get(&root.install_key)?;
-    if entry.manager != manager_key(context) || entry.binding != binding(root)? {
-        return None;
+    entry.source(&manager_key(context), &binding(root)?)
+}
+
+impl SourceEntry {
+    fn source(&self, manager: &str, binding: &str) -> Option<String> {
+        if self.manager != manager || self.binding != binding {
+            return None;
+        }
+        self.resolved.clone()
     }
-    entry.resolved.clone()
 }
 
 fn setting<'a>(config: &'a ConfigSet, key: &str) -> Option<&'a str> {
@@ -913,7 +925,9 @@ mod tests {
             &["uninstall".into(), "-g".into(), "other".into()],
             &BTreeMap::new(),
         );
-        SourceCapture::begin(&remove).unwrap().finish(0);
+        let removal = SourceCapture::begin(&remove).unwrap();
+        assert!(!removal.previous.contains_key("real"));
+        removal.finish(0);
         assert!(recorded_source(&context, &root).is_some());
         let mut different = context.clone();
         different.manager.version = Some("13.0.0".into());
