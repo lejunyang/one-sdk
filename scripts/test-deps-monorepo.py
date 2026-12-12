@@ -1252,12 +1252,14 @@ timeout="2m"
     assert group_lock.is_file()
     group_sha = sha256(group_lock)
     # `../policy.npmrc` from each member's directory, and from the ownership
-    # root, where a coordinated command runs.
+    # root, where a coordinated command runs and the same relative value lands
+    # one level above it. That file omits devDependencies, so a group command
+    # that read it would leave out what the first member's own file keeps.
     one_policy = root / 'wsgrp/apps/policy.npmrc'
     two_policy = root / 'wsgrp/packages/policy.npmrc'
     one_policy.write_text('')
     two_policy.write_text('omit=dev\n')
-    (root / 'wsgrp/policy.npmrc').write_text('omit=dev\n')
+    (root / 'policy.npmrc').write_text('omit=dev\n')
     one = root / 'wsgrp/apps/one'
     two = root / 'wsgrp/packages/two'
     group_marker = root / 'wsgrp/prep/ran.txt'
