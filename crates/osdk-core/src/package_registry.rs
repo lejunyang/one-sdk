@@ -311,7 +311,11 @@ fn first_positional_index(
     None
 }
 
-fn option_takes_separate_value(
+/// Whether `argument` is an option whose value npm/pnpm expect as the next
+/// argv entry. Shared by the registry precheck and the global install-script
+/// diagnosis so the two cannot drift: both must skip `--cache /path` the same
+/// way, whether the option sits before or after the subcommand.
+pub(crate) fn option_takes_separate_value(
     manager: PackageManager,
     executable: &str,
     command: Option<&str>,
@@ -321,9 +325,11 @@ fn option_takes_separate_value(
         PackageManager::Npm => {
             matches!(
                 argument,
-                "--cache"
+                "--allow-scripts"
+                    | "--cache"
                     | "--config"
                     | "--globalconfig"
+                    | "--location"
                     | "--prefix"
                     | "--registry"
                     | "--script-shell"
@@ -331,15 +337,13 @@ fn option_takes_separate_value(
                     | "--workspace"
                     | "-w"
             ) || executable == "npx"
-                && matches!(
-                    argument,
-                    "--allow-scripts" | "--call" | "--package" | "--shell" | "-c" | "-p"
-                )
+                && matches!(argument, "--call" | "--package" | "--shell" | "-c" | "-p")
         }
         PackageManager::Pnpm => {
             matches!(
                 argument,
-                "--cache-dir"
+                "--allow-build"
+                    | "--cache-dir"
                     | "--config"
                     | "--config-dir"
                     | "--config-file"
@@ -348,6 +352,7 @@ fn option_takes_separate_value(
                     | "--global-bin-dir"
                     | "--global-dir"
                     | "--globalconfig"
+                    | "--location"
                     | "--prefix"
                     | "--registry"
                     | "--reporter"
@@ -358,7 +363,7 @@ fn option_takes_separate_value(
                     | "-C"
                     | "-F"
             ) || (executable == "pnpx" || command == Some("dlx"))
-                && matches!(argument, "--allow-build" | "--package" | "-p")
+                && matches!(argument, "--package" | "-p")
         }
         PackageManager::YarnClassic | PackageManager::YarnBerry => {
             matches!(

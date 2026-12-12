@@ -1435,6 +1435,8 @@ mod tests {
         let install_root = Path::new("/tmp/osdk-global/install");
         let bin_dir = install_root.join("bin");
         let version = ToolVersion::new("npm:prettier", "3.6.2");
+        let npm_manager = ToolVersion::new("npm", "11.16.0");
+        let pnpm_manager = ToolVersion::new("pnpm", "11.28.5");
         let dirs = osdk_core::dirs::Dirs::resolve_from(|key| match key {
             "OSDK_DATA_DIR" => Some("/tmp/osdk-global/data".into()),
             "OSDK_CACHE_DIR" => Some("/tmp/osdk-global/cache".into()),
@@ -1448,6 +1450,7 @@ mod tests {
             &bin_dir,
             "prettier@3.6.2",
             &version,
+            &npm_manager,
             &dirs,
             false,
         )
@@ -1465,6 +1468,7 @@ mod tests {
             &bin_dir,
             "prettier@3.6.2",
             &version,
+            &pnpm_manager,
             &dirs,
             false,
         )
@@ -1483,6 +1487,7 @@ mod tests {
             &bin_dir,
             "prettier@3.6.2",
             &version,
+            &npm_manager,
             &dirs,
             true,
         )
@@ -1492,6 +1497,70 @@ mod tests {
             native_preflight_args(NpmInstaller::Npm, "prettier@3.6.2", true),
             vec!["install", "prettier@3.6.2", "--offline"]
         );
+    }
+
+    #[test]
+    fn npm_twelve_allow_all_uses_the_explicit_opt_in() {
+        let install_root = Path::new("/tmp/osdk-global/install");
+        let bin_dir = install_root.join("bin");
+        let dirs = osdk_core::dirs::Dirs::resolve_from(|key| match key {
+            "OSDK_DATA_DIR" => Some("/tmp/osdk-global/data".into()),
+            "OSDK_CACHE_DIR" => Some("/tmp/osdk-global/cache".into()),
+            "OSDK_CONFIG_DIR" => Some("/tmp/osdk-global/config".into()),
+            _ => None,
+        })
+        .unwrap();
+        let mut version = ToolVersion::new("npm:fixture", "1.0.0");
+        version.options.insert("allow_builds".into(), "true".into());
+
+        // npm 12 blocks install scripts by default; `allow_builds = true` must
+        // reach npm's explicit opt-in instead of silently doing nothing.
+        let npm12 = native_args(
+            NpmInstaller::Npm,
+            install_root,
+            &bin_dir,
+            "fixture@1.0.0",
+            &version,
+            &ToolVersion::new("npm", "12.1.0"),
+            &dirs,
+            false,
+        )
+        .unwrap();
+        assert!(npm12
+            .iter()
+            .any(|arg| arg == "--dangerously-allow-all-scripts"));
+        assert!(npm12.iter().any(|arg| arg == "--ignore-scripts=false"));
+        assert!(!npm12.iter().any(|arg| arg == "--ignore-scripts"));
+
+        // Older npm runs scripts by default and does not know the npm 12 flag.
+        let npm11 = native_args(
+            NpmInstaller::Npm,
+            install_root,
+            &bin_dir,
+            "fixture@1.0.0",
+            &version,
+            &ToolVersion::new("npm", "11.16.0"),
+            &dirs,
+            false,
+        )
+        .unwrap();
+        assert!(!npm11
+            .iter()
+            .any(|arg| arg == "--dangerously-allow-all-scripts"));
+        assert!(!npm11.iter().any(|arg| arg == "--ignore-scripts"));
+
+        // An unreadable manager major cannot promise the opt-in.
+        assert!(native_args(
+            NpmInstaller::Npm,
+            install_root,
+            &bin_dir,
+            "fixture@1.0.0",
+            &version,
+            &ToolVersion::new("npm", "unknown"),
+            &dirs,
+            false,
+        )
+        .is_err());
     }
 
     #[test]

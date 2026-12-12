@@ -174,19 +174,31 @@ npm/pnpm/Yarn/Bun/Deno 命令，每次调用独立判断，不能与这里的 TT
 `allow_builds` 从 CLI 字符串或结构化 `[tools]` 读取：
 
 - false 值或空值仍为 deny；
-- 包名数组会记录进安装身份，但 npm 没有 pnpm `onlyBuiltDependencies` 那样的包级机制——
-  `--ignore-scripts` 只能全开或全关——因此在 npm 下该 allowlist **fail closed 为 deny**，
-  而不会静默放行整个依赖图。确实需要包级 allowlist 时请选择 pnpm；
-- true 值会去掉 `--ignore-scripts`，是显式危险的全图放行。
+- 包名数组会记录进安装身份，但当前 osdk 的 npm 安装适配器不支持包名列表；npm 12 的
+  原生命令支持按包 `--allow-scripts`，受管安装尚未接入。因此在 npm 下该 allowlist 会在
+  安装前直接报错，而不会静默放行整个依赖图。确实需要包级 allowlist 时请选择 pnpm；
+- true 值是显式危险的全图放行。npm 12 起安装脚本默认被拦，此时会同时传入
+  `--ignore-scripts=false` 与 `--dangerously-allow-all-scripts`，否则省略
+  `--ignore-scripts` 并不等于放行；npm 12 以前脚本本就默认执行，只去掉
+  `--ignore-scripts`，不发送旧版不认识的参数。无法读出受管 npm 的主版本时，
+  `true` 在安装前报错，而不是发出一个无法兑现的放行承诺。
 
-由于该 allowlist 仍是 material option 身份的一部分，即使 npm 无法实施它，修改它也会重新
-计算安装指纹；这样当该包之后改用 pnpm 重新安装时，被记录的意图依然准确。
+由于该 allowlist 仍是 material option 身份的一部分，修改它也会重新计算安装指纹；这样当该
+包之后改用 pnpm 重新安装时，被记录的意图依然准确。
 
 `osdk lock` 的 graph-only 阶段无论最终安装策略如何都设置 `ignore_scripts = true`、
 `run_root_lifecycle = false` 和 `lockfile_only = true`。结构化工具项支持字符串、布尔值
 与字符串数组；合并配置时，更高优先级文件的同名工具项整体替换较低层条目，不逐字段
 继承。`use -o allow_builds=esbuild,sharp` 会规范化并持久化为字符串数组，true/false
 则持久化为布尔值，使生成的项目配置继续保持结构化。
+
+原生 pnpm 11 全局脚本诊断读取 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml`，
+`--global-dir` 指定的根则使用其 `v11/pnpm-workspace.yaml`。共享 core 解析器以 `allowBuilds`
+的布尔规则判断当前包，匹配的拒绝规则先于允许规则；CLI `--allow-build` 覆盖同名键。
+`ignoreScripts` 和 `dangerouslyAllowAllBuilds` 也按 CLI 覆盖全局 workspace 的规则处理。
+调用项目及 XDG `config.yaml` 的 `allowBuilds` 不参与。超出可解析的规则或不可读文件报告
+未知和路径，不据此推断历史执行。包定位按安装键和物理包目录去重，避免同一全局安装组
+的实目录与 hash 链接重复诊断；不同版本和安装别名分别保留。pnpm 9/10 的版本分支保持各自的行为。
 
 ## lock schema 4、兼容 npm metadata 与原生依赖图所有权
 
@@ -280,6 +292,48 @@ bin owner 判定是另一项独立
 
 因此 fail closed 的边界是 **shim 发布与命令路由**。包内容可能已经成功物化到安装
 目录；冲突不会把这一步描述成已回滚的全局安装事务。
+
+## 全局安装脚本诊断
+
+`osdk-core` 的 `global_scripts` 模块提供唯一的只读诊断。shim 在全局安装、更新或卸载退出后
+调用它，`osdk doctor` 对存量包复用同一入口。它不新增 `Backend` trait 方法，也不引入安装
+路径专属依赖；诊断代码本身会进入 shim，Linux release 实测 shim 由 5,145,080 增至
+5,218,328 字节（+1.4%），CLI 由 17,842,216 增至 17,907,304 字节（+0.4%），都远低于
+10% 的体积门槛。
+
+输入是实际 manager 身份（版本从可执行文件自身的 `package.json` 读取；Unix 解析符号链接，
+同时接受 `<node>/lib/node_modules/npm` 与 Windows 的 `<node>/node_modules/npm`）、调用
+分类、完整子进程环境和全局布局。输出逐包区分三件事：声明的脚本类别（含 `binding.gyp` 的
+隐式 node-gyp）、当前策略，以及 bin 目标观察（缺失、`ExeShellText`、不可读）。历史执行
+记录固定为未知；声明脚本或目标存在都不单独证明安装成功。
+
+npm 12 的策略按 CLI/环境、用户、全局、builtin 求值，全局安装跳过项目层；`ignore-scripts`
+优先于 allowlist。allow 条目接受包名、`name@*`、精确版本，以及用 `||` 连接、每段都是精确
+版本的写法；范围与 dist-tag 被忽略。列表只按逗号切分，与 npm 的解析一致。匹配对象是
+`.package-lock.json` 记录的解析来源（registry tarball URL、`file:`/`directory:` 路径或链接
+目标），不是包自报的 manifest 名：本地 tarball/目录要用记录的路径放行，别名按真实包名匹配，
+解析来源缺失时结论降为未知，不拿自报名字冒充许可身份。pnpm 9 默认执行
+构建，10/11 默认拒绝未批准的构建，并读取 `allow-build` 与 `only-built-dependencies`。
+读不出的配置文件把结论降级为未知并列出路径，不拿默认值冒充。求值时先读用户 npmrc，跟随它
+用 `globalconfig` 和 `prefix` 指向的文件，`${VAR}` 按完整子进程环境展开；占位符无法解析时
+该文件按不可读处理，结论保持未知。
+
+osdk 自有全局安装的策略来自 receipt 的 `build_policy`，不从用户 npmrc 重新推导：它的隔离
+环境用空 user/global npmrc 加显式参数运行。修复建议因此是 `osdk use -g ... -o
+allow_builds=...`，而不是原生 `npm config set`。link、alias 和本地 tarball 不会被编造成
+registry 重装规格。
+
+shim 在 `run_and_sync_global` 中保留子进程真实退出码，只对全局、非 dry-run 的
+install/update/remove 触发检查；显式目标收窄扫描范围，`update`/`remove` 回退到完整布局。
+去重状态写在 `<data>/global/.script-diagnostics.toml`，键由 manager、全局根与安装身份组成，
+只保存观察指纹（不含 argv、环境、token 或配置正文）。同一观察不重复提示，策略或产物变化
+会重新提示，卸载后清理对应键；`npm --version` 这类非安装命令不做包扫描。诊断输出全部走
+stderr，任何失败都只是提示。
+
+`doctor` 用当前可执行文件与当前环境重建上下文，并与 shim 共用同一条 package-manager 路由：
+显式选中独立 npm/pnpm 或 `System` 执行来源时检查该副本，否则检查所选 Node 随附的 npm；
+已安装但未选中的独立 manager 只作为候选单独标注，不冒充当前 manager。osdk 自有工具从安装清单和 receipt 读取；receipt 缺失或 manifest 不可读
+时只把该包标为未知。某个 manager 或包失败不影响其余 doctor 输出。
 
 ## 主要验证点
 

@@ -238,6 +238,12 @@ prefix/home，不承诺写入 osdk 共享目录或自动对账。
 直接调用包管理器二进制或经其他执行入口运行后，可能需要 `osdk reshim`。
 这些是原生安装，与带版本 receipt/lock 的 `osdk use npm:<package>` 流程不同。
 
+全局安装或更新结束后，osdk 还会只读检查包声明的 `preinstall`/`install`/`postinstall`
+是否被当前 npm/pnpm 版本的有效策略放行。npm 12 与 pnpm 10/11 默认会拦下未批准的脚本，
+命令仍可能退出 0 而缺少脚本生成的文件；提示给出包名、脚本类别、配置位置和放行办法，
+但不修改配置、不运行脚本、不改变退出码。存量包用 `osdk doctor` 查看，详见
+[npm 全局安装脚本](./npm#全局安装脚本被拦时)。
+
 ```bash
 npm i -g @anthropic-ai/claude-code
 pnpm add -g cowsay

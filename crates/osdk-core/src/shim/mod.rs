@@ -37,6 +37,112 @@ pub fn package_manager_backend_for_command(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Which copy of a package-manager launcher owns a command in the current
+/// context.
+///
+/// The shim dispatches the command and `osdk doctor` inspects the same
+/// manager's global packages, so both must agree on this decision. Keeping it
+/// in one place stops the doctor from evaluating a standalone npm the user
+/// installed but never selected while the shim actually runs the npm bundled
+/// with the selected Node, or the other way around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageManagerRoute {
+    /// An explicitly selected standalone manager (or a `System` execution
+    /// source) owns the command.
+    Independent,
+    /// The `npm`/`npx` launcher bundled with the selected Node installation
+    /// owns the command.
+    NodeBundled,
+    /// Nothing selects the manager. The shim refuses to run it; an installed
+    /// copy is only a candidate that callers may inspect separately.
+    Unselected,
+}
+
+/// Resolve the package-manager route for `tool_name` in `cwd`.
+///
+/// This is the dispatch rule the shim has always used: an explicit independent
+/// selection, including a `System` execution source, wins; otherwise a selected
+/// Node owns `npm`/`npx` and any package-manager launcher that Node itself
+/// exposes. `None` means `tool_name` is not a package-manager launcher, or the
+/// Node backend is unavailable, so the caller should use its normal backend
+/// lookup.
+pub fn package_manager_route(
+    registry: &crate::Registry,
+    ctx: &Ctx,
+    cwd: &Path,
+    tool_name: &str,
+) -> Option<PackageManagerRoute> {
+    let manager_id = package_manager_backend_for_command(tool_name)?;
+    let manager = registry.get(manager_id).ok()?;
+    if crate::execution::enabled(ctx)
+        && matches!(
+            crate::execution::resolve_without_probes(ctx, manager.as_ref(), cwd)
+                .ok()
+                .and_then(|selection| selection.target),
+            Some(crate::execution::ExecutionTarget::System(_))
+        )
+    {
+        return Some(PackageManagerRoute::Independent);
+    }
+    // An explicit independent selection is authoritative even when the selected
+    // version is missing: falling back to Node would hide a broken project pin.
+    if crate::version::resolver::resolve_active_config(
+        manager_id,
+        cwd,
+        &ctx.config,
+        manager.idiomatic_files(),
+    )
+    .ok()
+    .flatten()
+    .is_some()
+    {
+        return Some(PackageManagerRoute::Independent);
+    }
+
+    let node = registry.get("node").ok()?;
+    if let Some(active) = crate::version::resolver::resolve_active_config(
+        "node",
+        cwd,
+        &ctx.config,
+        node.idiomatic_files(),
+    )
+    .ok()
+    .flatten()
+    {
+        // `npm` and `npx` always belong to the selected Node, even when that
+        // installation is missing; normal resolution reports the broken pin.
+        if matches!(tool_name, "npm" | "npx") {
+            return Some(PackageManagerRoute::NodeBundled);
+        }
+        if let Ok(installed) = node.list_installed(ctx) {
+            if let Some(version) = crate::version::installed_match(
+                ctx,
+                "node",
+                &active.spec,
+                active.is_range,
+                &installed,
+            ) {
+                let version = ToolVersion::new("node", version);
+                if node
+                    .bin_paths(ctx, &version)
+                    .map(|paths| {
+                        crate::backend::bin_names_in_dirs(&paths)
+                            .iter()
+                            .any(|name| name == tool_name)
+                    })
+                    .unwrap_or(false)
+                {
+                    return Some(PackageManagerRoute::NodeBundled);
+                }
+            }
+        }
+    }
+
+    // Nothing is selected. Name the manager anyway so the shim can report "no
+    // version selected" instead of "no backend provides npm".
+    (tool_name == manager_id || tool_name == "npx").then_some(PackageManagerRoute::Unselected)
+}
+
 /// Executable names that should route through the shim for an installed
 /// backend version. These are deliberately separate from backend ownership:
 /// Node does not own package-manager launchers, but its bundled copies still
@@ -2870,5 +2976,65 @@ mod tests {
         for name in package_managers {
             assert!(routed.contains(&name.to_string()), "{name}");
         }
+    }
+
+    fn write_installed_manager(root: &Path, tool: &str, version: &str, bins: &[&str]) {
+        let install = root.join("installs").join(tool).join(version);
+        let bin = install.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+        for name in bins {
+            let path = bin.join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_standalone_npm_does_not_override_the_selected_node() {
+        // The shim runs the npm bundled with the selected Node. A newer
+        // standalone npm that is installed but never selected must not take
+        // that route, or doctor would evaluate a policy the user never ran.
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("node", "20.0.0")]);
+        let registry = crate::Registry::new();
+        for command in ["npm", "npx"] {
+            assert_eq!(
+                super::package_manager_route(&registry, &ctx, temporary.path(), command),
+                Some(super::PackageManagerRoute::NodeBundled),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_standalone_npm_selection_overrides_node() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("node", "20.0.0"), ("npm", "12.1.0")]);
+        let registry = crate::Registry::new();
+        assert_eq!(
+            super::package_manager_route(&registry, &ctx, temporary.path(), "npm"),
+            Some(super::PackageManagerRoute::Independent)
+        );
+    }
+
+    #[test]
+    fn an_installed_but_unselected_manager_is_only_a_candidate() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[]);
+        let registry = crate::Registry::new();
+        assert_eq!(
+            super::package_manager_route(&registry, &ctx, temporary.path(), "npm"),
+            Some(super::PackageManagerRoute::Unselected)
+        );
     }
 }

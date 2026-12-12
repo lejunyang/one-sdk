@@ -31,5 +31,23 @@ prefix 内的重复包。可先用 `node migrate-packages --from VERSION --to-gl
 单独处理，不会建议按 registry 包迁移。原生或含安装脚本的包默认保留；共享迁移可显式选择
 `--package NAME --allow-scripts`，预览后加 `--apply`。doctor 本身不迁移或删包。
 
+pnpm 11 原生全局许可读取 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml` 的
+`allowBuilds`，CLI `--allow-build` 覆盖同名键，匹配的拒绝规则优先。不要拿调用项目或
+XDG `config.yaml` 中的 `allowBuilds` 代替全局规则；配置不可读或规则不明时按未知处理。
+同一个 pnpm 全局安装组的目录别名只报告一次，不同版本与安装别名仍分别检查。
+
+普通诊断还会只读检查已有全局 npm/pnpm 包的安装脚本策略和命令目标，包括 osdk 自己安装的
+全局 `npm:` 工具。检查的 manager 与 shim 路由一致：显式选中独立 npm/pnpm 或 `System` 来源时
+用该副本，否则用所选 Node 随附的 npm；已安装但未选中的 manager 只作为候选单独标注。
+输出会指出声明了 `preinstall`/`install`/`postinstall` 却未被当前策略
+放行的包、策略来自哪个配置文件、以及缺失或明显异常的 bin 目标。脚本是否真的执行过通常
+未知，因此只报告当前能读到的事实，不会因为声明了脚本就断言安装失败。修复时按实际 npm
+版本使用带重装目标的完整命令 `npm install -g --allow-scripts=PKG PKG@VERSION`（用户级持久化用
+`npm config set allow-scripts=PKG --location=user`）；本地路径、链接或别名的包只在原安装命令上
+添加对应的 `--allow-scripts=<来源>`（本地 tarball/目录用其 `file:` 路径，别名用真实包名）。
+npm 12 按 `.package-lock.json` 记录的解析来源匹配，不按包自报的名字。项目级 `npm approve-scripts` 不适用
+于 `-g`。osdk 自有的 `osdk use -g` 安装不读取用户 npmrc，需要放行时用
+`-o allow_builds=true`。doctor 不修改 npmrc、不运行包脚本，也不因这些发现改变退出码。
+
 托管 npm 默认 prefix 的合法刷新不会被误报为配置漂移；更新只维护已知干净的对应文件
 记录，不会重录整个安装目录或掩盖既有修改，旧安装缺失的完整性基线也不会自动生成。

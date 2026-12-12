@@ -191,6 +191,55 @@ shim 的退出后对账，安装完成后运行 `osdk reshim` 发布入口。
 [Node 迁移流程](../runtimes/node#将旧-node-全局包迁往共享目录)预览并执行
 `node migrate-packages --from VERSION --to-global`。不同版本需明确选择源包。
 
+### 全局安装脚本被拦时
+
+npm 12 起全局安装默认不执行包声明的 `preinstall`、`install`、`postinstall`；pnpm 10 起
+默认不执行未批准的构建脚本。包本身会装好、命令退出码仍可能是 0，但脚本本该生成的文件
+（原生二进制、补全脚本等）可能缺失。经 osdk shim 执行的全局安装或更新结束后，osdk 会
+只读检查本次涉及的包，指出哪个包声明了哪几类脚本、当前真正生效的策略为什么没放行、
+该策略来自哪个配置文件，以及按本次实际 npm/pnpm 版本可用的放行办法。
+
+它不会修改 `.npmrc`、不会自动放行或运行任何包脚本，也不改变命令的真实退出码。声明了脚本
+不等于安装失败：策略与实际产物分开报告，只有目标文件确实缺失或明显异常时才提示产物问题；
+脚本是否真的执行过通常无法从磁盘确定，osdk 不会据此断言安装失败。
+
+npm 12 的放行按包进行。`-g` 只读取 CLI/环境、用户、全局与 builtin 配置，项目的 `.npmrc`
+和 `package.json#allowScripts` 不参与，`npm approve-scripts` 是项目级命令，同样不适用：
+
+```bash
+# 允许脚本并在同一次全局安装中重装该包
+npm install -g --allow-scripts=@scope/native-tool @scope/native-tool
+# 为当前用户持久放行
+npm config set allow-scripts=@scope/native-tool --location=user
+```
+
+条目与 npm 在 `.package-lock.json` 中记录的解析来源比较，不按包自报的名字：registry 包
+写包名、`包名@*`、精确版本，或用 `||` 连接多个精确版本（npm 忽略 semver 范围和 dist-tag）；
+本地 tarball 或目录写它记录的 `file:` 路径；别名安装按真实包名放行，写别名不生效。
+`ignore-scripts=true` 优先于 allowlist。上面这条命令会同时重装该包；包若来自本地路径、链接
+或别名，请在原安装命令上加上对应的 `--allow-scripts=<来源>` 后重装，不要换成 registry 包。
+
+pnpm 10/11 使用自己的全局策略：
+
+```bash
+pnpm add -g --allow-build=@scope/native-tool @scope/native-tool
+# 或在该版本的全局配置中批准构建
+```
+
+pnpm 11 的持久许可来自 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml` 中的
+`allowBuilds`（例如 `allowBuilds: {"@scope/native-tool": true}`）。显式拒绝项设为
+`false`；CLI `--allow-build` 可以覆盖同名项，`--ignore-scripts` 仍优先。osdk 的安装后提示
+和 `doctor` 读取这份全局文件，不把调用项目的 workspace 或 XDG `config.yaml` 中的
+`allowBuilds` 当成全局许可。文件或规则读不清时会指出具体位置。pnpm 为同一全局
+安装组创建的目录别名只报告一次。
+
+本地路径、链接或别名的包同样只在原安装命令上添加 `--allow-build`。
+
+npm 11 及更早版本默认执行安装脚本，也不读取 `allow-scripts`，因此不会出现这类提示。
+`osdk doctor` 用同一套检查报告已安装的全局包（包括 osdk 自己安装的 `npm:` 工具），
+可以在事后排查。`osdk use -g` 的隔离安装默认禁止脚本，也不会读取用户 npmrc；需要放行时
+使用 `-o allow_builds=true`（见下文「构建脚本策略」）。
+
 ## 包名与版本语法
 
 ```text
@@ -254,10 +303,14 @@ allow_builds = ["@scope/native-tool", "esbuild"]
 | `["pkg-a", "pkg-b"]` | 所选安装器支持 allowlist 时，只允许列出的包 |
 | `true` | 允许整个依赖图执行脚本；只应在完整审阅后使用 |
 
-单次形式是 `-o allow_builds=esbuild,sharp`。npm 没有 pnpm `onlyBuiltDependencies` 那样的
-包级机制，它的 `--ignore-scripts` 只能全开或全关，因此在 npm 下按包 allowlist 会被记录但
-按 deny 处理，而不会静默放行整个依赖图。需要在 npm 下放行脚本请使用 `true`；确实需要
-包级 allowlist 时请选择 pnpm。
+单次形式是 `-o allow_builds=esbuild,sharp`。当前 osdk 的 npm 安装适配器不支持
+`allow_builds` 的包名列表；npm 12 的原生命令支持按包放行（`--allow-scripts`），但 osdk 的
+受管安装尚未接入。因此在 npm 下按包 allowlist 会在安装前直接报错，而不会静默放行整个
+依赖图。需要在 osdk 管理的 npm 安装中放行脚本请使用 `true`；确实需要包级列表时请选择 pnpm。
+
+`true` 按受管安装器的实际主版本兑现。npm 12 起安装脚本默认被拦，osdk 会同时传入
+`--dangerously-allow-all-scripts`；npm 12 以前脚本本就默认执行，只去掉
+`--ignore-scripts`。受管 npm 的主版本读不出来时，`true` 在安装前报错。
 
 ## 选项变更与重新安装
 

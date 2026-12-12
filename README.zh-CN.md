@@ -417,6 +417,13 @@ Node 版本目录中的旧全局命令需迁移后再发布托管 shim；共享 
 保留各自位置，详见[全局安装边界](site/guide/tools/package-managers.md#全局安装自动纳管)
 及[环境变量](site/guide/config/tool-environment.md)。
 
+全局安装结束后，osdk 还会只读检查包声明的 `preinstall`/`install`/`postinstall` 是否被
+当前策略放行。npm 12 起脚本默认被拦，`npm i -g` 退出 0 也可能缺少脚本生成的文件；提示会
+给出包名、脚本类别、实际生效的配置位置和按版本可用的放行办法（如
+`npm install -g --allow-scripts=PKG PKG@VERSION`）。osdk 不修改 npmrc、不自动放行或运行脚本，也不改变
+命令退出码；`osdk doctor` 用同一套检查报告已安装的全局包。详见
+[全局安装脚本被拦时](site/guide/tools/npm.md#全局安装脚本被拦时)。
+
 `where --global` 与 `uninstall --global` 会显式操作配置精确匹配的用户级 npm 安装；不带
 该标志时继续保持原有项目/隔离行为。卸载只删除选中的身份根，同一包版本的其他身份仍然
 保留。全局卸载还会同步删除对应的用户配置、锁条目，以及不再有其他 owner 的 shim。

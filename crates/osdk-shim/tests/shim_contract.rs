@@ -880,6 +880,69 @@ fn generated_wrapper_target_is_refused_before_execution() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("recursive shim target"));
 }
 
+#[cfg(unix)]
+#[test]
+fn npm_shim_uses_the_selected_node_bundled_npm_over_an_unselected_standalone_npm() {
+    // `osdk doctor` and the shim must agree on which npm owns the command. A
+    // newer standalone npm that is installed but never selected must not take
+    // the route from the npm bundled with the selected Node.
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("package.json"), "{}").unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    let log = root.join("calls");
+    write_executable(
+        &root.join("installs/node/20.0.0/bin/npm"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' node-bundled >> '{}'\n",
+            log.display()
+        ),
+    );
+    write_executable(
+        &root.join("installs/node/20.0.0/bin/node"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    std::fs::write(root.join("installs/node/20.0.0/.osdk-complete"), b"").unwrap();
+    std::fs::create_dir_all(root.join("installs/node/20.0.0/node_modules/npm")).unwrap();
+    std::fs::write(
+        root.join("installs/node/20.0.0/node_modules/npm/package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    write_executable(
+        &root.join("installs/npm/12.1.0/bin/npm"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' standalone >> '{}'\n",
+            log.display()
+        ),
+    );
+    std::fs::write(root.join("installs/npm/12.1.0/.osdk-complete"), b"").unwrap();
+    std::fs::write(
+        root.join("installs/npm/12.1.0/package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+
+    let output = isolated_command(root, &project)
+        .args(["npm", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "node-bundled\n");
+}
+
 /// The shim directory must survive into the launched tool's PATH.
 ///
 /// It used to be stripped unconditionally, which is invisible for a leaf tool but

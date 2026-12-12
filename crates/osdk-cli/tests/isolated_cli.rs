@@ -13292,6 +13292,377 @@ fn doctor_reports_legacy_node_global_packages_and_shared_duplicates() {
 
 #[cfg(unix)]
 #[test]
+fn doctor_reports_blocked_global_install_scripts_and_missing_bin() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    // Make the fake manager look like npm 12 so the diagnosis uses the
+    // version's allow-scripts policy instead of an older default.
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    // The postinstall would have created bin/cli.js; the script was blocked, so
+    // the declared bin target is missing.
+    let package = temp
+        .path()
+        .join("data/global/npm/lib/node_modules/blocked-cli");
+    std::fs::create_dir_all(package.join("bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "blocked-cli",
+            "version": "1.0.0",
+            "bin": { "blocked-cli": "bin/cli.js" },
+            "scripts": { "postinstall": "node scripts/postinstall.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "blocked-cli@1.0.0",
+        "postinstall",
+        "did not allow them",
+        "--allow-scripts=blocked-cli",
+        "which is missing",
+        "bin/cli.js",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    // The package was installed; the diagnosis must not claim the install failed.
+    assert!(!text.contains("install failed"), "{text}");
+
+    // Positive control: an effective allow entry removes the policy warning,
+    // while the missing artifact stays visible.
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "allow-scripts=blocked-cli\n",
+    )
+    .unwrap();
+    let allowed = run_isolated(temp.path(), &["doctor"]);
+    let allowed_text = String::from_utf8_lossy(&allowed.stdout);
+    assert!(
+        !allowed_text.contains("did not allow them"),
+        "{allowed_text}"
+    );
+    assert!(allowed_text.contains("which is missing"), "{allowed_text}");
+
+    // ignore-scripts wins over the allow list, as npm itself documents.
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "allow-scripts=blocked-cli\nignore-scripts=true\n",
+    )
+    .unwrap();
+    let ignored = run_isolated(temp.path(), &["doctor"]);
+    let ignored_text = String::from_utf8_lossy(&ignored.stdout);
+    assert!(
+        ignored_text.contains("ignore-scripts is enabled"),
+        "{ignored_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_translates_global_script_states_reasons_and_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    let package = temp
+        .path()
+        .join("data/global/npm/lib/node_modules/blocked-cli");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "blocked-cli", "version": "1.0.0",
+            "bin": { "missing": "missing.js", "shell": "shell.exe" },
+            "scripts": { "postinstall": "node install.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(package.join("shell.exe"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::create_dir_all(temp.path().join("home")).unwrap();
+    std::fs::write(temp.path().join("home/.npmrc"), "ignore-scripts=true\n").unwrap();
+    let output = run_isolated(temp.path(), &["--lang", "zh", "doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "已启用 ignore-scripts",
+        "该文件不存在",
+        "是以 .exe 命名的 shell 脚本",
+        "ignore-scripts 会覆盖所有放行规则",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    for english in [
+        "which is",
+        "该文件missing",
+        "ignore-scripts is enabled",
+        "manager default",
+        "overrides every allow entry",
+    ] {
+        assert!(!text.contains(english), "untranslated {english}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_follows_a_user_npmrc_globalconfig_redirect() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    // npm 10 runs install scripts by default, so only an `ignore-scripts` read
+    // from the redirected global config can explain a blocked result.
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    let package = temp
+        .path()
+        .join("data/global/npm/lib/node_modules/redirected");
+    std::fs::create_dir_all(package.join("bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "redirected",
+            "version": "1.0.0",
+            "bin": { "redirected": "bin/cli.js" },
+            "scripts": { "postinstall": "node scripts/postinstall.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(package.join("bin/cli.js"), b"#!/usr/bin/env node\n").unwrap();
+
+    let custom = temp.path().join("custom-npmrc");
+    std::fs::write(&custom, "ignore-scripts=true\n").unwrap();
+    std::fs::create_dir_all(temp.path().join("home")).unwrap();
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "globalconfig=${CUSTOM_NPMRC}\n",
+    )
+    .unwrap();
+
+    let custom_value = custom.display().to_string();
+    let output = run_isolated_in_with_env(
+        temp.path(),
+        temp.path(),
+        &["doctor"],
+        &[("CUSTOM_NPMRC", custom_value.as_str())],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("redirected@1.0.0"), "{text}");
+    assert!(text.contains("ignore-scripts is enabled"), "{text}");
+
+    // Negative control: without the variable the placeholder cannot resolve, so
+    // the redirect is not silently treated as the default global config.
+    let unresolved = run_isolated(temp.path(), &["doctor"]);
+    let unresolved_text = String::from_utf8_lossy(&unresolved.stdout);
+    assert!(
+        !unresolved_text.contains("ignore-scripts is enabled"),
+        "{unresolved_text}"
+    );
+}
+
+#[cfg(unix)]
+fn write_fake_standalone_npm(root: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = root.join("installs/npm").join(version);
+    let bin = install.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    std::fs::write(
+        install.join("package.json"),
+        format!(r#"{{"name":"npm","version":"{version}"}}"#),
+    )
+    .unwrap();
+    let npm = bin.join("npm");
+    std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn write_blocked_global_package(root: &Path) {
+    let package = root.join("data/global/npm/lib/node_modules/blocked-cli");
+    std::fs::create_dir_all(package.join("bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "blocked-cli",
+            "version": "1.0.0",
+            "bin": { "blocked-cli": "bin/cli.js" },
+            "scripts": { "postinstall": "node scripts/postinstall.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_the_selected_node_npm_instead_of_an_unselected_standalone_npm() {
+    let temp = tempfile::tempdir().unwrap();
+    // The selected Node bundles npm 10, which runs install scripts by default.
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    // A newer standalone npm is installed but never selected. The shim would
+    // still run the Node-bundled copy, so doctor must not report npm 12's
+    // allow-scripts policy as if it were the current one.
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    // npm 10 allows scripts, so no policy warning may come from npm 12.
+    assert!(!text.contains("did not allow them"), "{text}");
+    assert!(!text.contains("--allow-scripts=blocked-cli"), "{text}");
+    // The missing artifact is still reported on its own.
+    assert!(text.contains("which is missing"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_an_explicitly_selected_standalone_npm_over_the_node_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\nnpm = \"12.1.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    // The shim runs the selected npm 12, so doctor must report its policy.
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    assert!(text.contains("did not allow them"), "{text}");
+    assert!(text.contains("--allow-scripts=blocked-cli"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_a_selected_node_bundled_npm_12_over_an_older_standalone_npm() {
+    let temp = tempfile::tempdir().unwrap();
+    // Mirror of the previous case: the selected Node bundles npm 12, while an
+    // older standalone npm is installed but never selected. Doctor must follow
+    // the Node copy the shim would run and report npm 12's blocked policy.
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    write_fake_standalone_npm(temp.path(), "10.9.9");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    assert!(text.contains("did not allow them"), "{text}");
+    assert!(text.contains("--allow-scripts=blocked-cli"), "{text}");
+    assert!(!text.contains("installed but not selected"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_labels_an_unselected_installed_manager_as_a_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    // Only a standalone npm is installed and nothing selects it. The shim
+    // would refuse to run npm, so doctor may still inspect the package but must
+    // say the manager is not the selected one.
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(temp.path().join("config/config.toml"), "[tools]\n").unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("installed but not selected"), "{text}");
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn shared_node_migration_plans_duplicates_without_changing_packages() {
     let temp = tempfile::tempdir().unwrap();
     let source = write_legacy_global_package(temp.path(), "20.0.0", "agentbuddy", "1.7.11");

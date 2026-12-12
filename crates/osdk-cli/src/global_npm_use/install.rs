@@ -750,6 +750,7 @@ pub(crate) async fn run_native_installer(
         &layout.bin,
         &package_spec,
         version,
+        manager_version,
         &app.ctx.dirs,
         app.ctx.config.settings.offline,
     )?;
@@ -878,12 +879,14 @@ pub(crate) async fn plan_isolated_global_registry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn native_args(
     installer: NpmInstaller,
     install_root: &Path,
     bin_dir: &Path,
     package_spec: &str,
     version: &ToolVersion,
+    manager_version: &ToolVersion,
     dirs: &osdk_core::dirs::Dirs,
     offline: bool,
 ) -> Result<Vec<String>> {
@@ -900,7 +903,23 @@ pub(crate) fn native_args(
             ];
             match build_policy {
                 NpmBuildPolicy::Deny => args.push("--ignore-scripts".into()),
-                NpmBuildPolicy::AllowAll => {}
+                NpmBuildPolicy::AllowAll => {
+                    // npm 12 blocks install scripts unless the package is
+                    // allow-listed. `allow_builds = true` means "run the whole
+                    // graph", which npm 12 only honours with this explicit
+                    // opt-in; older npm runs scripts by default and does not
+                    // know the flag.
+                    let major = npm_manager_major(manager_version).ok_or_else(|| {
+                        anyhow!(
+                            "cannot enable install scripts for npm {}: its major version is unknown",
+                            manager_version.version
+                        )
+                    })?;
+                    if major >= 12 {
+                        args.push("--ignore-scripts=false".into());
+                        args.push("--dangerously-allow-all-scripts".into());
+                    }
+                }
                 NpmBuildPolicy::Packages(_) => {
                     return Err(anyhow!(
                         "installer `npm` cannot enforce a package allowlist; use allow_builds=false or true"
@@ -1156,6 +1175,20 @@ pub(crate) fn parse_npm_build_policy(raw: Option<&str>) -> Result<NpmBuildPolicy
 
 pub(crate) fn npm_build_policy(version: &ToolVersion) -> Result<NpmBuildPolicy> {
     parse_npm_build_policy(version.options.get("allow_builds").map(String::as_str))
+}
+
+/// The major version of the npm/pnpm manager that will actually run. The
+/// allow-all flag differs between manager majors, so it cannot be inferred
+/// from the package being installed.
+fn npm_manager_major(manager_version: &ToolVersion) -> Option<u64> {
+    manager_version
+        .version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .next()?
+        .parse()
+        .ok()
 }
 
 pub(crate) fn npm_build_policy_identity(version: &ToolVersion) -> Result<String> {

@@ -479,6 +479,18 @@ runtime compatibility requirements. System managers and native output overrides
 retain native locations; see [global installation boundaries](site/en/guide/tools/package-managers.md#automatic-global-install-management)
 and [environment variables](site/en/guide/config/tool-environment.md).
 
+After a global install, osdk also checks read-only whether the package's declared
+`preinstall`/`install`/`postinstall` scripts were allowed by the effective
+policy. From npm 12 on scripts are blocked by default, so `npm i -g` can exit 0
+while files the scripts should have created are missing; the hint names the
+package, the script kinds, where the effective policy comes from, and the remedy
+available for that version (for example
+`npm install -g --allow-scripts=PKG PKG@VERSION`).
+osdk does not edit npmrc, does not allow or run scripts automatically, and does
+not change the command's exit code; `osdk doctor` reports already installed
+global packages with the same check. See
+[when global install scripts are blocked](site/en/guide/tools/npm.md#when-global-install-scripts-are-blocked).
+
 `where --global` and `uninstall --global` explicitly target the
 user-wide npm installation whose exact configured identity matches. Without
 that flag, the existing project/isolated behavior is preserved; uninstall

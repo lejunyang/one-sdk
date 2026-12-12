@@ -1698,6 +1698,14 @@ pub fn doctor(app: &App, verify: bool, tool: Option<String>) -> Result<()> {
     println!("  backends     : {}", app.registry.ids().join(", "));
     doctor_proxy_section();
     super::npm_migration::doctor_node_globals(app)?;
+    // Global install-script diagnosis is advisory: a broken package or an
+    // unreadable receipt must not hide the rest of the doctor output.
+    if let Err(error) = super::npm_migration::doctor_global_scripts(app) {
+        println!(
+            "  {}",
+            t!("doctor.global_scripts_failed", error = format!("{error:#}"))
+        );
+    }
     if verify {
         doctor_verify(app, tool.as_deref())?;
     }

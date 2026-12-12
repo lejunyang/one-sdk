@@ -261,6 +261,15 @@ Directly invoking a manager binary or using another execution path may require
 `osdk reshim` afterward. These are native installs, separate from the versioned
 `osdk use npm:<package>` receipt/lock workflow.
 
+After a global install or update, osdk also checks read-only whether the
+package's declared `preinstall`/`install`/`postinstall` scripts were allowed by
+the effective npm/pnpm policy. npm 12 and pnpm 10/11 block unapproved scripts by
+default, so the command may exit 0 while files the scripts should have created
+are missing. The hint names the package, script kinds, config location, and
+remedy, but does not edit configuration, run scripts, or change the exit code.
+Inspect existing packages with `osdk doctor`; see
+[npm global install scripts](./npm#when-global-install-scripts-are-blocked).
+
 ```bash
 npm i -g @anthropic-ai/claude-code
 pnpm add -g cowsay

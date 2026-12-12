@@ -231,17 +231,37 @@ managed npm subprocess.
 `allow_builds` comes from a CLI string or structured `[tools]` entry:
 
 - false values and an empty value remain deny;
-- a package array is recorded in the installation identity, but npm has no
-  per-package equivalent of pnpm's `onlyBuiltDependencies` -- `--ignore-scripts`
-  is all-or-nothing -- so under npm the allowlist **fails closed to deny** rather
+- a package array is recorded in the installation identity, but the current
+  osdk npm install adapter does not support a package-name list; npm 12's native
+  command supports per-package `--allow-scripts`, which the managed install does
+  not use yet. Under npm the allowlist therefore fails before the install rather
   than silently allowing the whole graph. Select pnpm when a genuine per-package
   allowlist is required;
-- a true value drops `--ignore-scripts`, explicitly allowing scripts throughout
-  the dependency graph.
+- a true value explicitly allows scripts throughout the dependency graph. From
+  npm 12 on, install scripts are blocked by default, so dropping
+  `--ignore-scripts` is not enough: osdk also passes `--ignore-scripts=false` and
+  `--dangerously-allow-all-scripts`. Before npm 12 scripts already run by
+  default, so osdk only drops `--ignore-scripts` and does not send a flag that
+  older npm does not know. If the managed npm's major version cannot be read,
+  `true` fails before the install instead of promising an opt-in it cannot
+  deliver.
 
 Because the allowlist is still part of the material option identity, changing it
-re-fingerprints the install even where npm cannot enforce it; the recorded intent
-therefore stays accurate if the package is later reinstalled under pnpm.
+re-fingerprints the install; a later pnpm reinstall therefore keeps the recorded
+intent accurate.
+
+Native pnpm 11 global script diagnosis reads
+`<PNPM_HOME>/global/v11/pnpm-workspace.yaml`, or `v11/pnpm-workspace.yaml` under
+the root selected by `--global-dir`. The shared core parser evaluates boolean
+`allowBuilds` rules with matching denials before permissions; CLI `--allow-build`
+overrides the same key. CLI also overrides the global workspace values of
+`ignoreScripts` and `dangerouslyAllowAllBuilds`. The calling project and XDG
+`config.yaml` do not supply global `allowBuilds`. Unresolved rules and unreadable
+files yield an unknown policy with locations, without inferring past execution.
+Package lookup deduplicates by installation key and physical directory, so a
+group directory and its hash link produce one observation. Different versions
+and installation aliases remain separate.
+pnpm 9/10 retain their separate version branches.
 
 Regardless of the eventual install policy, `osdk lock` uses
 `ignore_scripts = true`, `run_root_lifecycle = false`, and
@@ -374,6 +394,70 @@ Bin-owner resolution is a separate check:
 The fail-closed boundary is therefore **shim publication and command routing**.
 Package contents may already have been materialized; the conflict must not be
 described as a globally rolled-back installation transaction.
+
+## Global install-script diagnosis
+
+The `global_scripts` module in `osdk-core` is the single read-only inspection.
+The shim calls it after a global install, update, or remove exits, and
+`osdk doctor` reuses the same entry point for existing packages. It adds no
+`Backend` trait method and no install-only dependency. The inspection code does
+reach the shim: on a Linux release build the shim grew from 5,145,080 to
+5,218,328 bytes (+1.4%) and the CLI from 17,842,216 to 17,907,304 bytes (+0.4%),
+well below the 10% size budget.
+
+Inputs are the actual manager identity (its version is read from the executable's
+own `package.json`; Unix symlinks are resolved, and both
+`<node>/lib/node_modules/npm` and the Windows `<node>/node_modules/npm` layout
+are accepted), the invocation classification, the complete child environment,
+and the global layout. Per package the output separates three facts: declared
+script kinds (including implicit node-gyp from `binding.gyp`), the current
+policy, and bin-target observations (missing, `ExeShellText`, unreadable).
+Execution history is always unknown; a declared script or a present target does
+not by itself prove the install succeeded.
+
+npm 12 resolves policy from CLI/environment, user, global, and builtin layers and
+skips the project layer for global installs; `ignore-scripts` wins over the
+allowlist. Allow entries may be a package name, `name@*`, an exact version, or
+several exact versions joined by `||`; ranges and dist-tags are ignored. Lists
+split on commas only, matching npm's parser. Entries are matched against the
+resolved source npm records in `.package-lock.json` (a registry tarball URL, a
+`file:`/`directory:` path, or a link target), not the package's self-reported
+manifest name: a local tarball or directory is allowed by its recorded path, an
+alias by the real package name, and a missing resolved source downgrades the
+conclusion to unknown instead of trusting the self-reported name. pnpm 9 runs
+builds by default; 10/11 reject unapproved builds and read `allow-build` and
+`only-built-dependencies`. An unreadable config file downgrades the conclusion
+to unknown and lists its path instead of presenting a default as fact. The user
+npmrc is read first so its `globalconfig` and `prefix` redirects are followed,
+and `${VAR}` placeholders expand from the complete child environment; an
+unresolved placeholder makes that file unreadable, so the conclusion stays
+unknown.
+
+An osdk-owned global install takes its policy from the receipt's `build_policy`
+rather than re-deriving it from a user npmrc, because its isolated environment
+ran with empty user/global npmrc files and explicit flags. Its remedy is
+therefore `osdk use -g ... -o allow_builds=...`, not a native `npm config set`.
+Links, aliases, and local tarballs are never turned into invented registry
+reinstall specs.
+
+`run_and_sync_global` keeps the child's real exit code and triggers the check
+only for global, non-dry-run install/update/remove invocations. Explicit targets
+narrow the scan; `update`/`remove` fall back to the full layout. Deduplication
+state lives in `<data>/global/.script-diagnostics.toml`, keyed by manager,
+global root, and install identity, and stores only an observation fingerprint
+(no argv, environment, token, or config text). An unchanged observation is not
+repeated, a policy or artifact change is reported again, and removed packages
+drop their keys; non-installing commands such as `npm --version` do no package
+scan. All diagnosis lines go to stderr and every failure is advisory.
+
+`doctor` rebuilds the context from the current executable and environment and
+uses the same package-manager route as the shim: an explicitly selected
+standalone npm/pnpm or a `System` execution source wins, otherwise the selected
+Node's bundled npm is inspected; an installed but unselected manager is reported
+only as a labeled candidate, never as the current one. osdk-owned tools come
+from the install inventory and their receipts; a missing receipt or unreadable
+manifest marks only that package unknown. One failing manager or package does not suppress the rest of doctor's
+output.
 
 ## Main verification points
 

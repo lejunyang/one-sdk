@@ -771,58 +771,14 @@ fn owning_backend(
 ) -> Option<std::sync::Arc<dyn osdk_core::backend::Backend>> {
     if let Some(manager_id) = osdk_core::shim::package_manager_backend_for_command(tool_name) {
         let manager = registry.get(manager_id).ok()?;
-        if osdk_core::execution::enabled(ctx)
-            && matches!(
-                osdk_core::execution::resolve_without_probes(ctx, manager.as_ref(), cwd)
-                    .ok()
-                    .and_then(|s| s.target),
-                Some(osdk_core::execution::ExecutionTarget::System(_))
-            )
-        {
-            return Some(manager);
-        }
-        // An explicit independent package-manager selection is authoritative,
-        // including when its selected version is missing: do not silently fall
-        // back to the bundled copy and hide a broken project pin.
-        if (resolve_active_config(manager_id, cwd, &ctx.config, manager.idiomatic_files())
-            .ok()
-            .flatten())
-        .is_some()
-        {
-            return Some(manager);
-        }
-
-        // Node intentionally does not claim package managers in `bin_names`,
-        // because independent backends own those public tool IDs. A routing
-        // shim may still dispatch to the selected Node installation's bundled
-        // launcher when no independent package manager is selected.
-        let node = registry.get("node").ok()?;
-        if let Some(active) =
-            resolve_active_config("node", cwd, &ctx.config, node.idiomatic_files())
-                .ok()
-                .flatten()
-        {
-            // Bundled npm belongs to the selected Node even if that install
-            // is missing. Let normal resolution report the broken Node pin.
-            if matches!(tool_name, "npm" | "npx") {
-                return Some(node);
-            }
-            if let Some(version) =
-                resolve_installed(ctx, node.as_ref(), &active.spec, active.is_range)
-            {
-                let version = ToolVersion::new("node", version);
-                if node
-                    .bin_paths(ctx, &version)
-                    .ok()
-                    .and_then(|paths| find_exe(&paths, tool_name))
-                    .is_some()
-                {
-                    return Some(node);
-                }
-            }
-        }
-
-        return (tool_name == manager_id || tool_name == "npx").then_some(manager);
+        // The doctor evaluates the same route, so a standalone manager that is
+        // installed but not selected cannot be mistaken for the one the shim
+        // runs.
+        return match osdk_core::shim::package_manager_route(registry, ctx, cwd, tool_name)? {
+            osdk_core::shim::PackageManagerRoute::NodeBundled => registry.get("node").ok(),
+            osdk_core::shim::PackageManagerRoute::Independent
+            | osdk_core::shim::PackageManagerRoute::Unselected => Some(manager),
+        };
     }
     if let Ok(b) = registry.get(tool_name) {
         return Some(b);
@@ -1297,7 +1253,98 @@ fn run_and_sync_global(
     // The Windows exec already spawns and waits (there is no process replacement).
     let code = exec(exe, args, env);
     reconcile_after_run(ctx, registry, dynamic_report, cwd, owner);
+    for line in diagnose_global_scripts(&ctx.dirs, cwd, owner, exe, args, env) {
+        eprintln!("osdk: {line}");
+    }
     code
+}
+
+/// After a global npm/pnpm install, update or remove, inspect the packages that
+/// are now present and print actionable hints for blocked install scripts or
+/// suspicious bin artifacts.
+///
+/// This never changes the child's exit code, never edits a config file, and
+/// never runs package code. Version queries (`npm --version`) and other
+/// non-installing commands are classified as `Other` and do no package scan.
+fn diagnose_global_scripts(
+    dirs: &Dirs,
+    cwd: &std::path::Path,
+    owner: &str,
+    exe: &std::path::Path,
+    args: &[String],
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    // The child inherits the shim's environment and then applies the exact
+    // overrides osdk passed to the manager. Diagnostics must see the same view.
+    let mut child_env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    child_env.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    diagnose_global_scripts_with_env(dirs, cwd, owner, exe, args, &child_env)
+}
+
+/// The testable half of [`diagnose_global_scripts`]: it takes the complete child
+/// environment instead of reading the process environment.
+fn diagnose_global_scripts_with_env(
+    dirs: &Dirs,
+    cwd: &std::path::Path,
+    owner: &str,
+    exe: &std::path::Path,
+    args: &[String],
+    child_env: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    use osdk_core::global_scripts::{
+        inspect_global_packages, record_diagnostics, render_diagnostic, GlobalDiagnosticContext,
+        GlobalInvocationKind, GlobalPackageLayout, GlobalPackageScope,
+    };
+
+    let layout = match owner {
+        "npm" => GlobalPackageLayout::NpmPrefix {
+            prefix: dirs.npm_global_prefix(),
+        },
+        "pnpm" => GlobalPackageLayout::PnpmHome {
+            home: dirs.pnpm_global_home(),
+        },
+        _ => return Vec::new(),
+    };
+    let Some(context) =
+        GlobalDiagnosticContext::from_owner(owner, exe, args, child_env.clone(), cwd, layout)
+    else {
+        return Vec::new();
+    };
+    let invocation = &context.invocation;
+    let removes = matches!(invocation.kind, GlobalInvocationKind::Remove);
+    if !invocation.global
+        || invocation.dry_run
+        || !matches!(
+            invocation.kind,
+            GlobalInvocationKind::Install
+                | GlobalInvocationKind::Update
+                | GlobalInvocationKind::Remove
+        )
+    {
+        return Vec::new();
+    }
+    let scope = GlobalPackageScope::from_invocation(invocation);
+    let full_scan = scope.names.is_none() || removes;
+    let report = inspect_global_packages(&context, &scope);
+    let mut lines = Vec::new();
+    for diagnostic in record_diagnostics(dirs, &context, &report, full_scan) {
+        lines.extend(render_diagnostic(&diagnostic));
+    }
+    for unknown in &report.unknowns {
+        lines.push(format!("global package diagnosis skipped {unknown}"));
+    }
+    lines
 }
 
 /// Reconcile one owner's global bin shims after its process exited. A vanished
@@ -1315,7 +1362,10 @@ fn reconcile_after_run(
     match osdk_core::shim::sync_owner_global_shims(ctx, owner, is_protected) {
         Ok(outcome) => {
             for name in outcome.added {
-                eprintln!("osdk: global command `{name}` is now available");
+                eprintln!(
+                    "osdk: {}",
+                    osdk_core::t!("msg.global_command_shim_generated", name = name)
+                );
             }
             for name in outcome.removed {
                 eprintln!("osdk: global command `{name}` removed");
@@ -1594,5 +1644,375 @@ mod resolve_installed_tests {
             resolve_installed(&ctx, java.as_ref(), "17.0.11", false),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod global_diagnostics_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_dirs(temp: &std::path::Path) -> Dirs {
+        Dirs::resolve_from(|key| match key {
+            "OSDK_DATA_DIR" => Some(temp.join("data").display().to_string()),
+            "OSDK_CACHE_DIR" => Some(temp.join("cache").display().to_string()),
+            "OSDK_CONFIG_DIR" => Some(temp.join("config").display().to_string()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    /// A fake npm whose own install metadata reports `version`. The diagnostic
+    /// reads this instead of a Node version or a directory label.
+    fn fake_npm(temp: &std::path::Path, version: &str) -> PathBuf {
+        let root = temp.join("tools").join("npm");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            format!("{{\"name\":\"npm\",\"version\":\"{version}\"}}"),
+        )
+        .unwrap();
+        root.join("bin").join("npm")
+    }
+
+    fn write_global_package(
+        prefix: &std::path::Path,
+        name: &str,
+        version: &str,
+        scripts: &[(&str, &str)],
+        bin: Option<&str>,
+    ) -> PathBuf {
+        let modules = prefix.join(if cfg!(windows) {
+            "node_modules"
+        } else {
+            "lib/node_modules"
+        });
+        let root = modules.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let scripts = scripts
+            .iter()
+            .map(|(key, value)| format!("\"{key}\":\"{value}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bin = bin
+            .map(|target| {
+                format!(
+                    ",\"bin\":{{\"{}\":\"{target}\"}}",
+                    name.rsplit('/').next().unwrap()
+                )
+            })
+            .unwrap_or_default();
+        std::fs::write(
+            root.join("package.json"),
+            format!(
+                "{{\"name\":\"{name}\",\"version\":\"{version}\",\"scripts\":{{{scripts}}}{bin}}}"
+            ),
+        )
+        .unwrap();
+        root
+    }
+
+    /// Record the resolved source npm writes for a registry install. npm 12
+    /// matches `allow-scripts` against this identity, not the manifest name, so
+    /// a package without it is reported as an unknown policy.
+    fn write_npm_global_lockfile(prefix: &std::path::Path, name: &str, version: &str) {
+        let modules = prefix.join(if cfg!(windows) {
+            "node_modules"
+        } else {
+            "lib/node_modules"
+        });
+        std::fs::create_dir_all(&modules).unwrap();
+        let lock = format!(
+            "{{\"lockfileVersion\":3,\"packages\":{{\"node_modules/{name}\":{{\"version\":\"{version}\",\"resolved\":\"https://registry.example.test/{name}/-/{name}-{version}.tgz\"}}}}}}"
+        );
+        std::fs::write(modules.join(".package-lock.json"), lock).unwrap();
+    }
+
+    /// A controlled child environment. Every key npm/pnpm consult is pinned so
+    /// the test never picks up the developer's real npmrc or environment.
+    fn child_env(temp: &std::path::Path, prefix: &std::path::Path) -> BTreeMap<String, String> {
+        let home = temp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = BTreeMap::new();
+        for key in ["HOME", "USERPROFILE"] {
+            env.insert(key.into(), home.display().to_string());
+        }
+        for key in ["npm_config_prefix", "NPM_CONFIG_PREFIX"] {
+            env.insert(key.into(), prefix.display().to_string());
+        }
+        env
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn generated_global_shim_notice_describes_generation_in_both_languages() {
+        use osdk_core::i18n::{interpolate, trl, Lang};
+
+        for (lang, expected) in [
+            (Lang::En, "generated global command shim `pkg`"),
+            (Lang::Zh, "已生成全局命令垫片 `pkg`"),
+        ] {
+            let notice = interpolate(
+                &trl(lang, "msg.global_command_shim_generated"),
+                &[("name", "pkg")],
+            );
+            assert_eq!(notice, expected);
+        }
+    }
+
+    #[test]
+    fn blocked_script_is_reported_after_a_global_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(
+            lines.iter().any(|line| line.contains("postinstall")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("--allow-scripts=pkg")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("command `pkg`")),
+            "a present bin must not be reported as an artifact problem: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_allowed_script_is_not_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\n",
+        )
+        .unwrap();
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &env,
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn ignore_scripts_is_reported_as_the_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("install", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\nignore-scripts=true\n",
+        )
+        .unwrap();
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &env,
+        );
+
+        assert!(
+            lines.iter().any(|line| line.contains("ignore-scripts")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_observation_is_not_repeated() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+
+        let first =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(!first.is_empty());
+        let second =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(second.is_empty(), "repeated identical install: {second:?}");
+    }
+
+    #[test]
+    fn a_same_name_reinstall_with_an_unchanged_bin_is_rechecked() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+        assert!(
+            !diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env)
+                .is_empty()
+        );
+
+        // A same-name reinstall can leave the command name and the aggregated
+        // directory mtime unchanged; the observation itself must still refresh.
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n// rebuilt\n").unwrap();
+        let lines =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(
+            lines.iter().any(|line| line.contains("postinstall")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn changing_the_policy_clears_the_previous_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+        let blocked =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(!blocked.is_empty());
+
+        // Allowing the package and reinstalling must drop the stale warning.
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\n",
+        )
+        .unwrap();
+        let allowed =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(allowed.is_empty(), "{allowed:?}");
+    }
+
+    #[test]
+    fn version_queries_do_not_scan_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["--version"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_non_global_install_does_not_scan_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "pkg"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
