@@ -441,7 +441,7 @@ policy, and bin-target observations (missing, `ExeShellText`, unreadable).
 Execution history is always unknown; a declared script or a present target does
 not by itself prove the install succeeded.
 
-Manager package roots use `dunce::simplified` to simplify Windows verbatim
+Manager package roots use `dunce::canonicalize` to simplify Windows verbatim
 paths. Config-source descriptions omit the `\\?\` prefix and retain the
 `\\server\share` spelling for UNC paths; file access keeps native path semantics.
 

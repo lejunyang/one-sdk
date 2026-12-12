@@ -2232,8 +2232,8 @@ fn named_manager_version(executable: &Path, expected: &str) -> Option<String> {
 }
 
 fn manager_package_root(executable: &Path, expected: &str) -> Option<PathBuf> {
-    let canonical = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
-    let mut current = dunce::simplified(&canonical).parent();
+    let canonical = dunce::canonicalize(executable).unwrap_or_else(|_| executable.to_path_buf());
+    let mut current = canonical.parent();
     let mut depth = 0;
     while let Some(dir) = current {
         if depth > 8 {
