@@ -120,18 +120,22 @@ fn decode_package(install_key: &str, root: &Path) -> Result<InstalledNpmPackage>
     let path = root.join("package.json");
     let bytes = read_stable_regular_file(&path, MAX_MANIFEST_BYTES)
         .map_err(|error| Error::io(&path, error))?;
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| Error::other(format!("invalid {}: {error}", path.display())))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
+        Error::other(format!(
+            "invalid package.json in {}: {error}",
+            root.display()
+        ))
+    })?;
     crate::tool::ToolId::parse(&format!("npm:{install_key}"))?;
     let name = manifest["name"].as_str().unwrap_or("");
-    let linked = std::fs::symlink_metadata(root)
-        .map_err(|error| Error::io(root, error))?
-        .file_type()
-        .is_symlink()
-        || std::fs::symlink_metadata(root.parent().expect("node_modules package parent"))
-            .map_err(|error| Error::io(root, error))?
-            .file_type()
-            .is_symlink();
+    // npm link can create junctions on Windows, including at the scope level.
+    let linked_dir = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|meta| crate::store::dirlink::is_link(&meta))
+            .map_err(|error| Error::io(path, error))
+    };
+    let linked =
+        linked_dir(root)? || linked_dir(root.parent().expect("node_modules package parent"))?;
     let mut scripts = Vec::new();
     let mut has_install_script = false;
     for (key, kind) in [
@@ -270,7 +274,34 @@ mod tests {
         assert!(package_bin_entries(&manifest, "pkg").is_err());
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn invalid_manifest_identifies_the_file_and_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("broken");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{").unwrap();
+        let entries = scan_node_modules(temp.path()).unwrap();
+        let message = entries[0].as_ref().unwrap_err().error.to_string();
+        assert!(message.contains("invalid package.json"), "{message}");
+        assert!(message.contains("broken"), "{message}");
+    }
+
+    #[test]
+    fn package_directory_links_are_not_registry_installations() {
+        let temp = tempfile::tempdir().unwrap();
+        let modules = temp.path().join("node_modules");
+        write(
+            temp.path(),
+            "external",
+            serde_json::json!({"name":"pkg", "version":"1.0.0"}),
+        );
+        std::fs::create_dir(&modules).unwrap();
+        crate::store::dirlink::create(&temp.path().join("external"), &modules.join("pkg")).unwrap();
+        let entries = scan_node_modules(&modules).unwrap();
+        let package = entries[0].as_ref().unwrap();
+        assert!(package.linked && !package.alias && !package.registry_package());
+    }
+
     #[test]
     fn scoped_parent_links_are_recorded_without_losing_install_key() {
         let temp = tempfile::tempdir().unwrap();
@@ -282,7 +313,7 @@ mod tests {
             serde_json::json!({"name":"@scope/pkg", "version":"1.0.0"}),
         );
         std::fs::create_dir(&modules).unwrap();
-        std::os::unix::fs::symlink(&external, modules.join("@scope")).unwrap();
+        crate::store::dirlink::create(&external, &modules.join("@scope")).unwrap();
         let entries = scan_node_modules(&modules).unwrap();
         let package = entries[0].as_ref().unwrap();
         assert_eq!(package.install_key, "@scope/pkg");
