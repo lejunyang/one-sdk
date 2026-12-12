@@ -142,7 +142,10 @@ download_url = "{s.base}/native/"
                     s.responses[f"/{region}/fixture-tool"] = b'{"versions":{"1.2.3":{}}}'
                     s.responses[f"/{region}/fixture-tool/1.2.3"] = json.dumps({"dist":{"tarball":tarball,"integrity":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}).encode()
                 put(root, "installs/node/20.0.0/bin/npm", "#!/bin/sh\nset -eu\n"
-                    'registry=$(while IFS= read -r line; do case "$line" in registry=*) printf %s "${line#registry=}";; esac; done < .npmrc)\n'
+                    # Bash 3.2 parses a case pattern's ')' as the end of $(...).
+                    'while IFS= read -r line; do\n'
+                    '  case "$line" in registry=*) registry=${line#registry=};; esac\n'
+                    'done < .npmrc\n'
                     'case "$registry" in *broken*) exit 42;; *selected*) origin=selected;; *) origin=native;; esac\n'
                     '/bin/mkdir -p node_modules/.bin node_modules/fixture-tool\n'
                     'printf %s \'{"name":"fixture-tool","version":"1.2.3","bin":{"fixture-tool":"cli.js"}}\' > node_modules/fixture-tool/package.json\n'
