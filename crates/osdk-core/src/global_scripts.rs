@@ -724,7 +724,14 @@ fn inspect_package(
     } else {
         Some(package.version.clone())
     };
-    let resolved = resolved_source(context, &root);
+    let resolved = if context.manager.kind == GlobalManagerKind::Pnpm
+        && manager_major(context.manager.version.as_deref()) == Some(11)
+    {
+        pnpm_file_source(&root, &display_name, &package.version)
+            .or_else(|| resolved_source(context, &root))
+    } else {
+        resolved_source(context, &root)
+    };
     let source = detect_source(&root, &package.manifest_name, resolved.as_deref());
     let scripts = package.scripts.clone();
     let artifacts = observe_bin_entries(
@@ -826,6 +833,39 @@ fn read_head(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
     let read = file.read(&mut buffer)?;
     buffer.truncate(read);
     Ok(buffer)
+}
+
+/// pnpm 11 uses a dependency path for local archives. A package name can
+/// deny a build, but cannot grant permission to a non-registry archive.
+fn pnpm_file_source(root: &PackageRoot, name: &str, version: &str) -> Option<String> {
+    let mut modules = root.root.parent()?;
+    if root.install_key.starts_with('@') {
+        modules = modules.parent()?;
+    }
+    let path = modules.parent()?.join("pnpm-lock.yaml");
+    let bytes = read_stable_regular_file(&path, MAX_MANIFEST_BYTES).ok()?;
+    let lock: serde_yaml::Value = serde_yaml::from_slice(&bytes).ok()?;
+    let reference =
+        lock["importers"]["."]["dependencies"][&root.install_key]["version"].as_str()?;
+    let file = reference.strip_prefix("file:")?;
+    // Only suggest a local permission backed by the matching lock entry.
+    // Do not copy remote URLs or arbitrary arguments into an allow flag.
+    if file.is_empty() || file.contains(['?', '#', ',', '\n', '\r']) || file.contains("://") {
+        return None;
+    }
+    let key = format!("{name}@{reference}");
+    let locked = &lock["packages"][&key];
+    (locked["version"].as_str() == Some(version)
+        && locked["resolution"]["tarball"].as_str() == Some(reference))
+    .then(|| reference.to_string())
+}
+
+fn pnpm_file_rule(package: &GlobalPackageIdentity) -> Option<String> {
+    package
+        .resolved_identity
+        .as_deref()
+        .filter(|value| value.starts_with("file:"))
+        .map(|reference| format!("{}@{reference}", package.display_name))
 }
 
 fn detect_source(
@@ -1149,6 +1189,7 @@ fn resolve_pnpm_workspace_builds(
     let mut allowed = false;
     let mut unknown = false;
     let mut allowed_source = source.clone();
+    let file_rule = pnpm_file_rule(package);
     for (entry, value) in &builds {
         let entry_source = cli
             .as_ref()
@@ -1159,7 +1200,8 @@ fn resolve_pnpm_workspace_builds(
             })
             .map(|(_, source)| source.clone())
             .unwrap_or_else(|| source.clone());
-        if name_entry_matches(entry, package) {
+        let exact_file = file_rule.as_ref() == Some(entry);
+        if exact_file || name_entry_matches(entry, package) {
             match value.as_bool() {
                 // pnpm applies matching denials before matching permissions.
                 Some(false) => {
@@ -1168,12 +1210,17 @@ fn resolve_pnpm_workspace_builds(
                         source: entry_source,
                     };
                 }
+                Some(true) if file_rule.is_some() && !exact_file => continue,
                 Some(true) => {
                     allowed = true;
                     allowed_source = entry_source;
                 }
                 None => unknown = true,
             }
+        } else if file_rule.is_some()
+            && entry.starts_with(&format!("{}@file:", package.display_name))
+        {
+            continue;
         } else if split_package_spec(entry).0 == package.display_name
             && split_package_spec(entry)
                 .1
@@ -2243,7 +2290,7 @@ fn remedies(
                 let entry = if context.manager.kind == GlobalManagerKind::Npm {
                     npm_allow_entry(package)
                 } else {
-                    Some(package.install_key.clone())
+                    Some(pnpm_file_rule(package).unwrap_or_else(|| package.install_key.clone()))
                 };
                 if let Some(entry) = entry {
                     let reinstall = match package.source {
@@ -4120,6 +4167,68 @@ mod tests {
             resolve_pnpm_policy(&context, &package, &ConfigSet::default()),
             GlobalScriptPolicy::Allowed { .. }
         ));
+    }
+
+    #[test]
+    fn pnpm_local_archives_require_the_locked_dependency_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("global/v11");
+        let group = workspace.join("group");
+        let root = group.join("node_modules/@scope/pkg");
+        write_package(
+            &root,
+            "@scope/pkg",
+            "1.0.0",
+            &[("postinstall", "echo ran")],
+            &[],
+        );
+        std::fs::write(
+            group.join("pnpm-lock.yaml"),
+            r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      '@scope/pkg': { version: 'file:../pkg.tgz' }
+packages:
+  '@scope/pkg@file:../pkg.tgz':
+    version: 1.0.0
+    resolution: { tarball: 'file:../pkg.tgz' }
+"#,
+        )
+        .unwrap();
+        let mut context = context(GlobalManagerKind::Pnpm, Some("11.28.5"), &[]);
+        context.layout = GlobalPackageLayout::PnpmHome {
+            home: temp.path().to_path_buf(),
+        };
+        context
+            .child_env
+            .insert("HOME".into(), temp.path().display().to_string());
+        let key = "@scope/pkg@file:../pkg.tgz";
+        for (rules, approved) in [
+            ("'@scope/pkg': true".to_string(), false),
+            (format!("'{key}': true"), true),
+            (format!("'{key}': true, '@scope/pkg': false"), false),
+            (format!("'{key}': false"), false),
+            ("'@scope/pkg@file:../other.tgz': true".to_string(), false),
+        ] {
+            std::fs::write(
+                workspace.join("pnpm-workspace.yaml"),
+                format!("allowBuilds: {{{rules}}}"),
+            )
+            .unwrap();
+            let report = inspect_global_packages(&context, &GlobalPackageScope::all());
+            assert_eq!(report.packages.len(), 1);
+            let diagnostic = &report.packages[0];
+            assert_eq!(diagnostic.package.source, GlobalPackageSource::Local);
+            assert!(!diagnostic.policy.is_unknown(), "{rules}");
+            assert_eq!(diagnostic.policy.is_blocked(), !approved, "{rules}");
+            if !approved {
+                assert!(diagnostic.remedies.iter().any(|remedy| matches!(remedy,
+                    GlobalRemedy::NativePolicy { entries, reinstall: None, .. } if entries == &[key]
+                )));
+            }
+        }
     }
 
     #[test]

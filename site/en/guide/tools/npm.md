@@ -302,8 +302,11 @@ not treat `allowBuilds` in the calling project or XDG `config.yaml` as global
 permission. Unreadable files or unresolved rules are reported with their location.
 Directory aliases of the same pnpm global group produce a single report.
 
-For a local path, link, or alias, likewise add `--allow-build` to the original
-install command.
+For a local archive, pnpm 11 requires the dependency path from the global
+group’s `pnpm-lock.yaml`. A package name alone cannot authorize the archive.
+Check the file before adding the exact rule, such as
+`--allow-build=tool@file:../tool.tgz`, to the original install command.
+Keep the original source for links and aliases too.
 
 npm 11 and older run install scripts by default and do not read
 `allow-scripts`, so this warning does not appear. `osdk doctor` reports already

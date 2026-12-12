@@ -205,6 +205,8 @@ osdk 标记值和 npm 生命周期导出的 registry（Windows 上忽略 `npm_co
 `--global-dir` 指定的根则使用其 `v11/pnpm-workspace.yaml`。共享 core 解析器以 `allowBuilds`
 的布尔规则判断当前包，匹配的拒绝规则先于允许规则；CLI `--allow-build` 覆盖同名键。
 `ignoreScripts` 和 `dangerouslyAllowAllBuilds` 也按 CLI 覆盖全局 workspace 的规则处理。
+本地压缩包按组内 `pnpm-lock.yaml` 的根依赖、版本与 tarball 路径匹配完整的
+`包名@file:路径`。包名规则能拒绝本地构建，单凭包名无法放行。
 调用项目及 XDG `config.yaml` 的 `allowBuilds` 不参与。超出可解析的规则或不可读文件报告
 未知和路径，不据此推断历史执行。包定位按安装键和物理包目录去重，避免同一全局安装组
 的实目录与 hash 链接重复诊断；不同版本和安装别名分别保留。pnpm 9/10 的版本分支保持各自的行为。
@@ -465,7 +467,11 @@ Node/npm 安装；当前目录选择 system 目标不会跳过这些托管安装
 
 System 全局诊断复用托管入口的调用初始化，再解析独立的原生目录：选中的 manager、恢复的 child_env 和有效原生 prefix/global-dir 一起传入共享只读检查。原生目录解析复用脚本策略的配置层级；未知目录给查询位置，不回退到 osdk 共享目录。版本查询不执行新增包诊断，安装后提示保持原命令退出码。
 
+Linux 上可用独立的 Node 和 npm 12 目录复测更新、重复安装、脚本策略和诊断去重。
+加上 `--pnpm-root` 可对照 pnpm 11 的全局构建权限。测试使用本地压缩包，保留每次调用的退出码和产物。
+
 ```bash
-osdk run npm-shim-global-mode -- --shim target/debug/osdk-shim \
-  --node /path/to/node --npm-root /path/to/npm-12 --work-dir /path/to/new-state
+osdk run npm-shim-global-mode --shim target/debug/osdk-shim \
+  --node /path/to/node --npm-root /path/to/npm-12 \
+  --pnpm-root /path/to/pnpm-11 --work-dir /path/to/new-state
 ```

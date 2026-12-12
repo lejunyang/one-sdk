@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Real Linux npm shim: -g, user npmrc global=true, and --no-global.
+"""Real Linux npm and pnpm shims: global mode, lifecycle permissions and updates.
 
 Supply a built --shim, a real --node binary, --npm-root (npm 12), and a new
---work-dir. Each case copies the tools and uses fresh SDK, HOME and npm state.
+--work-dir. Add --pnpm-root (pnpm 11) for pnpm policy checks.
+Each case copies the tools and uses fresh SDK, HOME and npm state.
 """
 
 import argparse
@@ -92,11 +93,15 @@ net.Socket.prototype.connect = function(...args) {
         self.command("node-version", "node", "--version", expected=f"v{self.node_version}")
         self.command("npm-version", "npm", "--version", expected=self.npm_version)
         self.archive = self.root / "fixture.tgz"
+        self.pack("1.0.0", command="cli.exe")
+
+    def pack(self, version, command="cli", scripts=True):
+        manifest = {"name": NAME, "version": version, "bin": {"global-mode-fixture": command}}
+        if scripts:
+            manifest["scripts"] = {"postinstall": "node postinstall.js"}
         files = {
-            "package.json": json.dumps({"name": NAME, "version": "1.0.0",
-                "bin": {"global-mode-fixture": "cli.exe"},
-                "scripts": {"postinstall": "node postinstall.js"}}).encode(),
-            "cli.exe": PLACEHOLDER,
+            "package.json": json.dumps(manifest).encode(),
+            command: PLACEHOLDER,
             "postinstall.js": b"require('fs').writeFileSync('postinstall-marker', 'ran');",
         }
         with tarfile.open(self.archive, "w:gz") as archive:
@@ -178,6 +183,118 @@ net.Socket.prototype.connect = function(...args) {
             "source_record": sources.exists(), "diagnostic_record": state.exists(),
         }, indent=2))
 
+    def test_update_and_reinstall(self):
+        prefix = self.root / "data/global/npm"
+        installed = prefix / "lib/node_modules" / NAME
+        state = self.root / "data/global/.script-diagnostics.toml"
+        # npm stamps extracted files with the current time. Freeze the fixture
+        # timestamp at npm exit, before the shim examines the installed files.
+        self.env["FIXTURE_BIN"] = str(installed / "cli")
+        with (self.root / "loopback-only.cjs").open("a") as guard:
+            guard.write("""
+process.on('exit', () => {
+  const fs = require('fs');
+  const file = process.env.FIXTURE_BIN;
+  if (fs.existsSync(file)) fs.utimesSync(file, 1000000000, 1000000000);
+});
+""")
+        previous = None
+        for label, version, warn, built in [
+            ("add", "1.0.0", True, False),
+            ("update", "2.0.0", True, False),
+            ("repeat", "2.0.0", False, False),
+            ("approve", "2.0.0", False, True),
+        ]:
+            if warn:
+                self.archive = self.root / f"{version}.tgz"
+                self.pack(version)
+            if built:
+                (self.root / "home/.npmrc").write_text(f"allow-scripts=file:{self.archive}\n")
+            _, stderr = self.command(label, "npm", "install", "-g", self.archive,
+                                     "--no-audit", "--no-fund")
+            self.assertEqual(f"osdk: global package {NAME}@" in stderr, warn, stderr)
+            self.assertEqual(json.loads((installed / "package.json").read_text())["version"], version)
+            self.assertEqual((installed / "postinstall-marker").exists(), built)
+            self.assertEqual((installed / "cli").read_bytes(), PLACEHOLDER)
+            self.assertEqual((prefix / "bin/global-mode-fixture").resolve(), installed / "cli")
+            record = json.loads((prefix / ".osdk-script-sources.json").read_text())["entries"][NAME]
+            self.assertEqual(record["resolved"], f"file:{self.archive}")
+            self.assertTrue(record["binding"])
+            current = state.read_text()
+            self.assertEqual(NAME in current, not built)
+            if label == "update":
+                self.assertNotEqual(current, previous)
+                self.assertEqual((installed / "cli").stat().st_mtime_ns, mtime)
+            if label == "repeat":
+                self.assertEqual(current, previous)
+            previous = current
+            mtime = (installed / "cli").stat().st_mtime_ns
+
+    def test_ignore_scripts(self):
+        self.pack("1.0.0")
+        (self.root / "home/.npmrc").write_text(f"allow-scripts=file:{self.archive}\n")
+        _, stderr = self.command("ignored", "npm", "install", "-g", self.archive,
+                                 "--ignore-scripts", "--no-audit", "--no-fund")
+        self.assertIn(f"osdk: global package {NAME}@", stderr)
+        self.assertIn("ignore-scripts", stderr)
+        package = self.root / "data/global/npm/lib/node_modules" / NAME
+        self.assertEqual((package / "cli").read_bytes(), PLACEHOLDER)
+        self.assertFalse((package / "postinstall-marker").exists())
+
+    def test_no_lifecycle(self):
+        self.pack("1.0.0", scripts=False)
+        _, stderr = self.command("plain", "npm", "install", "-g", self.archive,
+                                 "--no-audit", "--no-fund")
+        self.assertNotIn(f"osdk: global package {NAME}@", stderr)
+        package = self.root / "data/global/npm/lib/node_modules" / NAME
+        self.assertEqual((package / "cli").read_bytes(), PLACEHOLDER)
+        self.assertFalse((package / "postinstall-marker").exists())
+
+    def check_pnpm(self, approved, name_only=False):
+        if self.pnpm_root is None:
+            self.skipTest("requires --pnpm-root")
+        self.pack("1.0.0")
+        version = json.loads((self.pnpm_root / "package.json").read_text())["version"]
+        self.assertEqual(version.split(".")[0], "11")
+        root = self.root / "installs/pnpm" / version
+        shutil.copytree(self.pnpm_root, root)
+        launcher = root / "bin/pnpm"
+        launcher.unlink(missing_ok=True)
+        launcher.symlink_to("pnpm.mjs")
+        (root / ".osdk-complete").touch()
+        with (self.root / "config/config.toml").open("a") as config:
+            config.write(f'pnpm="{version}"\n')
+        shutil.copy2(self.shim, self.root / "data/shims/pnpm")
+        self.command("pnpm-version", "pnpm", "--version", expected=version)
+        home = self.root / "data/global/pnpm"
+        workspace = home / "global/v11"
+        workspace.mkdir(parents=True, exist_ok=True)
+        dep_path = f"{NAME}@file:{os.path.relpath(self.archive, workspace / 'group')}"
+        key = NAME if name_only else dep_path
+        (workspace / "pnpm-workspace.yaml").write_text(
+            f"allowBuilds:\n  {key}: {str(approved or name_only).lower()}\n")
+        _, stderr = self.command("pnpm-install", "pnpm", "add", "-g", self.archive, "--offline")
+        self.assertEqual(f"osdk: global package {NAME}@" in stderr, not approved, stderr)
+        if not approved:
+            self.assertIn(f"--allow-build={dep_path}", stderr)
+        packages = {p.resolve() for p in workspace.rglob(NAME) if (p / "package.json").is_file()}
+        self.assertEqual(len(packages), 1)
+        package = packages.pop()
+        self.assertEqual((package / "cli").read_bytes(), PLACEHOLDER)
+        self.assertTrue((home / "bin/global-mode-fixture").is_file())
+        self.assertEqual((package / "postinstall-marker").exists(), approved)
+        state = self.root / "data/global/.script-diagnostics.toml"
+        self.assertEqual(state.exists() and NAME in state.read_text(), not approved)
+
+    def test_pnpm_allowed(self):
+        self.check_pnpm(True)
+
+    def test_pnpm_name_alone_does_not_allow_a_file(self):
+        self.check_pnpm(False, name_only=True)
+
+    def test_pnpm_denied(self):
+        self.check_pnpm(False)
+
     def test_explicit_global(self):
         self.check_install(False, ["-g"], True)
 
@@ -192,10 +309,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("shim", "node", "npm-root", "work-dir"):
         parser.add_argument(f"--{option}", type=Path, required=True)
-    parser.add_argument("--case", choices=["explicit-global", "config-global", "no-global-overrides-config"])
+    parser.add_argument("--pnpm-root", type=Path)
+    parser.add_argument("--case", choices=[
+        name[5:].replace("_", "-") for name in unittest.defaultTestLoader.getTestCaseNames(GlobalMode)
+    ])
     args = parser.parse_args()
     GlobalMode.shim, GlobalMode.node, GlobalMode.npm_root, GlobalMode.work = (
         path.resolve() for path in (args.shim, args.node, args.npm_root, args.work_dir))
+    GlobalMode.pnpm_root = args.pnpm_root.resolve() if args.pnpm_root else None
+    if not args.pnpm_root and args.case and args.case.startswith("pnpm-"):
+        parser.error("pnpm checks require --pnpm-root")
     if GlobalMode.work.exists():
         parser.error("--work-dir must be new")
     GlobalMode.work.mkdir(parents=True)
@@ -203,6 +326,9 @@ if __name__ == "__main__":
         "shim_sha256": hashlib.sha256(GlobalMode.shim.read_bytes()).hexdigest(),
         "node_sha256": hashlib.sha256(GlobalMode.node.read_bytes()).hexdigest(),
         "npm_manifest_sha256": hashlib.sha256((GlobalMode.npm_root / "package.json").read_bytes()).hexdigest(),
+        "pnpm_manifest_sha256": hashlib.sha256(
+            (GlobalMode.pnpm_root / "package.json").read_bytes()
+        ).hexdigest() if GlobalMode.pnpm_root else None,
     }, indent=2))
     selected = [f"GlobalMode.test_{args.case.replace('-', '_')}"] if args.case else []
     unittest.main(argv=[__file__, *selected], verbosity=2)

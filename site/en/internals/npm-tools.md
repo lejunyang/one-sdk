@@ -268,6 +268,9 @@ overrides the same key. CLI also overrides the global workspace values of
 `ignoreScripts` and `dangerouslyAllowAllBuilds`. The calling project and XDG
 `config.yaml` do not supply global `allowBuilds`. Unresolved rules and unreadable
 files yield an unknown policy with locations, without inferring past execution.
+For a local archive, the group lockfile’s root dependency, package version and
+tarball path identify its exact `name@file:path` build rule. A name-only rule
+can deny a local build but cannot allow one.
 Package lookup deduplicates by installation key and physical directory, so a
 group directory and its hash link produce one observation. Different versions
 and installation aliases remain separate.
@@ -642,7 +645,12 @@ does not skip managed installations or modify the external target.
 
 System global diagnosis reuses managed invocation initialization and then resolves its separate native directory: the selected manager, restored child_env and effective native prefix/global-dir feed the shared read-only inspection together. Native directory resolution reuses the script policy configuration layers. An unknown directory produces a query location rather than an osdk shared-directory fallback. Version queries skip the added package inspection; post-install hints retain the child exit code.
 
+On Linux, supply Node and npm 12 to test upgrades, reinstalls, script policy
+and diagnostic deduplication. Add `--pnpm-root` to check pnpm 11 global build
+permissions. The tests use local archives and retain exit codes and installed files.
+
 ```bash
-osdk run npm-shim-global-mode -- --shim target/debug/osdk-shim \
-  --node /path/to/node --npm-root /path/to/npm-12 --work-dir /path/to/new-state
+osdk run npm-shim-global-mode --shim target/debug/osdk-shim \
+  --node /path/to/node --npm-root /path/to/npm-12 \
+  --pnpm-root /path/to/pnpm-11 --work-dir /path/to/new-state
 ```

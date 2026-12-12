@@ -240,7 +240,9 @@ pnpm 11 的持久许可来自 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml` 中�
 `allowBuilds` 当成全局许可。文件或规则读不清时会指出具体位置。pnpm 为同一全局
 安装组创建的目录别名只报告一次。
 
-本地路径、链接或别名的包同样只在原安装命令上添加 `--allow-build`。
+pnpm 11 安装本地压缩包时，只放行包名不会执行脚本。先核对压缩包，再从全局安装组的
+`pnpm-lock.yaml` 查到完整依赖标识，在原命令上加入对应参数，例如
+`--allow-build=tool@file:../tool.tgz`。链接和别名也要保留原安装来源。
 
 npm 11 及更早版本默认执行安装脚本，也不读取 `allow-scripts`，因此不会出现这类提示。
 `osdk doctor` 用同一套检查报告已安装的全局包（包括 osdk 自己安装的 `npm:` 工具），

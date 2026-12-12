@@ -34,7 +34,8 @@ prefix 内的重复包。可先用 `node migrate-packages --from VERSION --to-gl
 
 pnpm 11 原生全局许可读取 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml` 的
 `allowBuilds`，CLI `--allow-build` 覆盖同名键，匹配的拒绝规则优先。不要拿调用项目或
-XDG `config.yaml` 中的 `allowBuilds` 代替全局规则；配置不可读或规则不明时按未知处理。
+XDG `config.yaml` 中的 `allowBuilds` 代替全局规则。pnpm 11 的本地压缩包要用该安装组
+`pnpm-lock.yaml` 中的完整 `包名@file:路径`，只放行包名无效。配置或规则不明时按未知处理。
 同一个 pnpm 全局安装组的目录别名只报告一次，不同版本与安装别名仍分别检查。
 
 普通诊断还会只读检查已有全局 npm/pnpm 包的安装脚本策略和命令目标，包括 osdk 自己安装的
