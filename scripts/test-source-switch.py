@@ -150,6 +150,16 @@ download_url = "{s.base}/native/"
                     '/bin/chmod +x node_modules/fixture-tool/cli.js\n'
                     '/bin/ln -s ../fixture-tool/cli.js node_modules/.bin/fixture-tool\n'
                     'printf \'{"lockfileVersion":3,"packages":{"node_modules/fixture-tool":{"version":"1.2.3","resolved":"%sfixture-tool/-/fixture-tool-1.2.3.tgz","integrity":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}}\' "$registry" > package-lock.json\n', True)
+            if mode == "untrusted":
+                # The macOS verifier uses the Keychain, so SSL_CERT_FILE cannot
+                # grant trust to the loopback CA. Never modify user trust.
+                extra.pop("SSL_CERT_FILE")
+                result = run(root, ["install", tool + "@1.2.3"], extra, success=False)
+                assert "failed to verify TLS certificate" in result.stderr
+                assert "Cargo replacement registry did not return config.json" in result.stderr
+                assert not s.requests and not list((root / "installs").rglob("fixture-tool"))
+                print("cargo/untrusted: refused the private issuer before sending HTTP", flush=True)
+                return
             run(root, ["install", tool + "@1.2.3"], extra)
             filename = "fixture-tool" if family == "cargo" else "cli.js"
             old = [p for p in (root / "installs" / family / "fixture-tool").rglob(filename) if p.is_file() and "echo native" in p.read_text()]
@@ -188,9 +198,16 @@ download_url = "{s.base}/native/"
 
 
 if __name__ == "__main__":
-    for family in ["cargo", "npm"]:
+    # Keep the failure check on Linux as well as the successful switches.
+    # Only platforms with process-local CA trust can run the positive cases.
+    if not BASELINE:
+        case("cargo", "untrusted")
+    families = ["npm"] if sys.platform == "darwin" and not BASELINE else ["cargo", "npm"]
+    for family in families:
         for mode in (["pin", "once"] if BASELINE else ["pin", "once", "failed"]):
             case(family, mode)
     if not BASELINE:
         case("npm", "failed", native_configuration=False)
-    print("7 source-switch scenarios passed" if not BASELINE else "4 baseline failures reproduced")
+        print(f"{len(families) * 3 + 2} source-switch scenarios passed")
+    else:
+        print("4 baseline failures reproduced")

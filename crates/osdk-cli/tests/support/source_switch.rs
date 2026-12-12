@@ -17,7 +17,18 @@ fn cargo_and_npm_source_switches_use_the_selected_provider_and_preserve_failed_i
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("7 source-switch scenarios passed"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = if cfg!(target_os = "macos") { 5 } else { 8 };
+    assert!(stdout.contains(&format!("{expected} source-switch scenarios passed")));
+    assert!(stdout.contains("cargo/untrusted: refused"));
+    for family in ["npm", "cargo"] {
+        if family == "cargo" && cfg!(target_os = "macos") {
+            continue;
+        }
+        for mode in ["pin", "once", "failed"] {
+            assert!(stdout.contains(&format!("{family}/{mode}: requests=")));
+        }
+    }
 }
 
 #[cfg(unix)]
