@@ -49,6 +49,11 @@ Rust 尚未安装时，本地锁可以用于暂定预览。实际调用若允许
 共享 rustup 代理使用 osdk 选中的链接工具链执行冻结拉取，无需设置 rustup 默认工具链。
 `--no-install-tools` 仍禁止获取工具。
 
+`osdk deps pnpm --verify` 用于 pnpm 9（v3 store）和 pnpm 10（v10 store）的只读逐文件校验。
+保留默认虚拟 store `node_modules/.pnpm`、`pnpm-lock.yaml` 和安装时使用的 store。
+等长改动会报告文件路径和 SHA-512 差异。
+索引缺失或无法读取时，命令会给出预期路径和 store 版本，并以非零状态退出。
+
 成功安装后写入 `osdk.lock` 的 `run` 使用跨平台规范命令名（如 `bun`、`cargo`），
 不会记录仅供 Windows 查找可执行文件使用的 `.exe` / `.cmd` 后缀。
 

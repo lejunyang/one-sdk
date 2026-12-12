@@ -406,15 +406,14 @@ osdk deps --verify
   | --- | --- | --- |
   | pip / uv | `dist-info/RECORD` | 逐文件 size + sha256 |
   | npm | `node_modules/.package-lock.json` | 逐包 version + integrity |
-  | pnpm | store 的 `*-index.json` | 逐文件 size + sha512 |
+  | pnpm | v3 / v10 store 的包索引 | 逐文件 size + sha512 |
   | yarn | 不支持，如实报告 | — |
 
-  pnpm 的收据比 npm 细：它是**逐文件**的，与 Python 同级。pnpm 不写
-  `.package-lock.json`，`.modules.yaml` 里也只有布局信息；逐文件摘要在内容寻址
-  store 的索引里，而索引地址正好能从 `pnpm-lock.yaml` 记的 integrity 算出来。
-  所以 pnpm 项目要校验需要两样都在：项目里的 lockfile，和本机上的 store。从别的
-  机器 clone 过来、或 store 被 prune 过时，`--verify` 会说「没有收据可读」，而不是
-  报一切正常。
+  用 `osdk deps pnpm --verify` 单独校验 pnpm 项目。支持 pnpm 9 的 v3 store 和
+  pnpm 10 的 v10 store。校验需要默认虚拟 store `node_modules/.pnpm`、项目的
+  `pnpm-lock.yaml` 和安装时使用的 store。
+  某个索引缺失或无法读取时，输出会给出预期索引路径和 store 版本，继续检查其他可读索引，
+  并以非零状态退出。
 
   yarn 明确不做：Berry 的 PnP 把依赖放在单个 zip 支撑的存储里，没有可逐包比对的
   目录树。与其加一个不管环境怎样都会通过的判据，不如如实说不支持。

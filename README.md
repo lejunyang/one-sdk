@@ -512,6 +512,7 @@ osdk deps --list            # detected providers and their freshness
 osdk deps --dry-run         # print what would run, without running it
 osdk deps                   # materialize the manifest
 osdk deps --verify          # check the installed tree against its own receipts
+osdk deps pnpm --verify     # verify pnpm 9 or 10 with the default install layout
 osdk deps npm               # nearest npm project to the working directory
 osdk deps //:npm            # config root only
 osdk deps //apps/api:npm    # one declared sub-project

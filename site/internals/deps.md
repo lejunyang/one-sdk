@@ -314,34 +314,20 @@ venv 都从坏缓存复制。换全新 `UV_CACHE_DIR` 后归零。
 
 ### pnpm：收据在 store 里，地址从 lock 算出来
 
-pnpm 的形状**没有一处像 npm**，所以它的读法是实测出来的而不是照 npm 推的
-（pnpm 9.15.1）：
+`node_modules/.modules.yaml` 提供 `storeDir`。osdk 用 YAML 解析器读取它，
+同样接受 pnpm 10 实际写出的 JSON 对象。`storeDir` 按清单原文作为索引路径前缀，
+后缀由本机 `Path` 拼接，因此跨平台读取时可能混用 `/` 和 `\`，不保证是宿主绝对路径。
+逐文件大小和 SHA-512 来自 store 的 JSON 索引，地址由 `pnpm-lock.yaml` 里的包标识
+和 tarball integrity 决定。
 
-- **没有** `node_modules/.package-lock.json`。
-- `node_modules/.modules.yaml` 存在，但只有 `storeDir` / `virtualStoreDir` /
-  `nodeLinker` 这类布局信息，**不含任何逐包数据**——它是定位器，不是收据。
-- `node_modules/<pkg>` 是 junction（Windows）或 symlink，指向
-  `node_modules/.pnpm/<name>@<version>/node_modules/<name>`，其中的文件再硬链接进
-  内容寻址 store。
-- `pnpm-lock.yaml` 记的 integrity 是**tarball** 的摘要，无法用解包后的目录重算。
+- pnpm 9 的 v3 布局是 `files/<前两位>/<其余完整摘要>-index.json`。
+- pnpm 10 的 v10 布局是 `index/<前两位>/<接下来的 62 位>-<包标识>.json`。
+  registry 包标识是 `name@version`，其中 `/` 等路径特殊字符按 pnpm 的规则替换为 `+`。
 
-差点由此得出「pnpm 没有可离线核对的收据」。真正的收据在 store 里：
-`files/<xx>/<...>-index.json`，带**逐文件** `integrity`(sha512) + `size` + `mode`。
-实测 ms@2.1.3 的 4 个文件，每条 sha512 都与磁盘字节完全一致。
-
-关键是索引**不需要搜索**：tarball integrity 的 base64 解出来转成十六进制，第一个
-字节就是子目录名、其余是文件名主干。实测
-`sha512-6Flzub...` 精确映射到 `files/e8/5973b9...-index.json`。这条映射单独有一个
-测试钉住，用的就是实测出的那个真实路径——否则把前缀从 1 字节改成 2 字节这种改动
-不会被任何测试发现。
-
-由此得到一个必须如实说明的限制：**校验链需要两半**——项目里的 lockfile 提供地址，
-本机的 store 提供摘要。从别的机器 clone、或 store 被 prune 过时，只能报
-`ReceiptMissing`。
-
-反过来，pnpm 的收据比 npm 的**更强**：npm 只到包粒度，所以「改动后长度不变」这类
-篡改它抓不到；pnpm 逐文件有摘要，翻转一个字节也会被报出来。这一条单独有测试，因为
-若只测「改内容能被抓到」，尺寸检查就足以让它通过，摘要比较可以被删掉而无人察觉。
+两种布局都将 tarball 的 SHA-512 从 base64 转成十六进制后计算地址。索引中的每条文件记录
+都必须带有效的 SHA-512 摘要。索引缺失、无法读取或解析时，L2 报告完整路径、store 版本和
+原因。其他包仍会按各自的索引检查，输出保留已检查条目的数量。同样长度的文件改动会报告
+实际与记录的 SHA-512。
 
 dispatch 顺序也是承重的：先看 `.pnpm` 目录再回落 npm。一次 npm 安装之后再用 pnpm
 装，旧的 `.package-lock.json` 会留在原地；读它就是在校验一份**已经不是当前安装**的
@@ -620,12 +606,15 @@ AGENTS.md 记过 pypi 曾经「只写不读」，导致重锁时静默覆盖 loc
 
 ## 实测版本
 
-上面所有关于外部工具行为的断言，来自 2026-09-22 在 Windows x64 上的实测：
-node v22.23.2、npm 10.9.8、pnpm 9.15.1 与 12.5.1、yarn 1.22.19 与 4.6.0
-（经 corepack 0.34.6）、bun 1.4.2。
+2026-09-22 的 Windows x64 依赖安装与脚本开关试验使用 Node v22.23.2、
+npm 10.9.8、pnpm 9.15.1 与 12.5.1、yarn 1.22.19 与 4.6.0（经 corepack 0.34.6）、
+bun 1.4.2。
 
 判定脚本是否真的执行，用的是「脚本往标记文件追加一行、然后读标记文件内容」，
 不看退出码——退出码为 0 不能说明脚本没跑。
+
+2026-11-27 的 pnpm L2 校验试验使用 Linux x86_64、Node v22.23.5、pnpm 9.15.1 与
+10.34.2。两版从同一份 tarball 安装后分别验证了干净安装、等长文件改动和索引缺失。
 
 `deps.<provider>.run` 现在也覆盖内置命令；推荐 argv 数组，例如 `run = ["pnpm", "install", "--offline"]`，保留参数边界。覆盖命令需要 trust，无法保证 frozen 或禁用脚本。`timeout = "5m"` 限制每条命令及其进程树；`outputs = []` 关闭输出跟踪。旧包源字段已移除，见统一包源指南。
 

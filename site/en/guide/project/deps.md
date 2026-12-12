@@ -464,17 +464,15 @@ Two layers, cheapest first:
   | --- | --- | --- |
   | pip / uv | `dist-info/RECORD` | per-file size + sha256 |
   | npm | `node_modules/.package-lock.json` | per-package version + integrity |
-  | pnpm | the store's `*-index.json` | per-file size + sha512 |
+  | pnpm | package index in the v3 / v10 store | per-file size + sha512 |
   | yarn | not supported, reported as such | — |
 
-  pnpm's receipt is finer than npm's: it is **per-file**, on par with Python's.
-  pnpm writes no `.package-lock.json`, and `.modules.yaml` holds layout metadata
-  only; the per-file digests live in the content-addressable store's index, whose
-  address happens to be derivable from the integrity recorded in
-  `pnpm-lock.yaml`. Verifying a pnpm project therefore needs both halves: the
-  lockfile in the project and the store on this machine. For a checkout from
-  another machine, or after the store has been pruned, `--verify` says there is no
-  receipt to read rather than reporting everything fine.
+  Use `osdk deps pnpm --verify` to check just the pnpm project. Verification
+  supports the v3 store used by pnpm 9 and the v10 store used by pnpm 10. Keep
+  the default virtual store at `node_modules/.pnpm`, `pnpm-lock.yaml`, and the
+  store used at install time available. If an index
+  is missing or unreadable, the command names the expected path and store
+  version, checks the remaining readable indexes, and exits non-zero.
 
   yarn is deliberately out of scope: Berry's PnP keeps dependencies in a single
   zip-backed store with no per-package tree to compare against. Saying so is better

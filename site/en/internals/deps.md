@@ -388,41 +388,24 @@ failure recommends clearing the cache and reinstalling.
 
 ### pnpm: the receipt is in the store, and its address comes from the lock
 
-**Nothing** about pnpm's layout resembles npm's, so how to read it was measured
-rather than inferred (pnpm 9.15.1):
+`node_modules/.modules.yaml` supplies `storeDir`. osdk reads it with a YAML
+parser, which also accepts the JSON object written by pnpm 10. The manifest's
+`storeDir` text is used as the index path prefix; the suffix is joined with the
+host's `Path`, so a cross-platform read can mix `/` and `\` and the result is
+not necessarily a host-native absolute path. The store's JSON indexes hold file
+sizes and SHA-512 digests. The package ID and tarball integrity in
+`pnpm-lock.yaml` determine the index address.
 
-- There is **no** `node_modules/.package-lock.json`.
-- `node_modules/.modules.yaml` exists but carries layout metadata only --
-  `storeDir`, `virtualStoreDir`, `nodeLinker` -- and **nothing per package**. It is
-  a locator, not a receipt.
-- `node_modules/<pkg>` is a junction (Windows) or symlink into
-  `node_modules/.pnpm/<name>@<version>/node_modules/<name>`, whose files are in
-  turn hardlinks into the content-addressable store.
-- The integrity in `pnpm-lock.yaml` is the **tarball** digest, which cannot be
-  recomputed from an unpacked tree.
+- pnpm 9 uses v3 at `files/<first two hex digits>/<rest of digest>-index.json`.
+- pnpm 10 uses v10 at `index/<first two hex digits>/<next 62 digits>-<package ID>.json`.
+  Registry package IDs use `name@version`. pnpm replaces path-special characters
+  such as `/` with `+` in the filename.
 
-That very nearly produced the conclusion that pnpm has nothing checkable offline.
-The real receipt is in the store: `files/<xx>/<...>-index.json`, carrying
-**per-file** `integrity` (sha512), `size` and `mode`. Measured on ms@2.1.3's four
-files, every sha512 reproduces the bytes on disk exactly.
-
-The key point is that the index does **not** have to be searched for: base64-decode
-the tarball integrity, render it as hex, and the first byte is the subdirectory
-while the rest is the filename stem. Measured: `sha512-6Flzub...` maps exactly onto
-`files/e8/5973b9...-index.json`. That mapping has a test of its own, using the real
-path pnpm wrote -- otherwise changing the prefix from one byte to two would go
-unnoticed by every test.
-
-This brings a limitation worth stating plainly: **verification needs both halves**
--- the project's lockfile for the addresses, this machine's store for the digests.
-For a checkout from another machine, or after a prune, the only honest answer is
-`ReceiptMissing`.
-
-In exchange, pnpm's receipt is **stronger** than npm's. npm only goes down to the
-package, so an edit that preserves a file's length is invisible to it; pnpm has a
-digest per file, so flipping one byte is reported. That has its own test, because a
-test that only checks "changed contents are caught" would pass on the size
-comparison alone, leaving the digest check deletable without anything noticing.
+Both layouts derive the address by decoding the tarball's base64 SHA-512 digest
+to hex. Each file record in the index must have a valid SHA-512 digest. If an
+index is missing or cannot be read or decoded, L2 reports the full path, store
+version, and reason. It still checks other packages and includes their file
+counts. A same-length edit reports the actual and recorded SHA-512.
 
 Dispatch order is load-bearing too: look for `.pnpm` first, fall back to npm. An
 npm install followed by a pnpm one leaves the old `.package-lock.json` in place, and
@@ -780,13 +763,17 @@ overwrote the promise the lock had recorded.
 
 ## Measured versions
 
-Every claim above about external tool behaviour was measured on Windows x64 on
-2026-09-22: node v22.23.2, npm 10.9.8, pnpm 9.15.1 and 12.5.1, yarn 1.22.19 and
-4.6.0 (via corepack 0.34.6), bun 1.4.2.
+The Windows x64 dependency installation and script-control checks on 2026-09-22
+used Node v22.23.2, npm 10.9.8, pnpm 9.15.1 and 12.5.1, yarn 1.22.19 and 4.6.0
+(via corepack 0.34.6), and bun 1.4.2.
 
 Whether a script actually ran was determined by having it append a line to a
 marker file and then reading that file -- not by the exit code, which being 0
 proves nothing about scripts not running.
+
+The pnpm L2 verification checks on 2026-11-27 used Linux x86_64, Node v22.23.5,
+and pnpm 9.15.1 and 10.34.2. Both versions installed the same tarball to check a
+clean installation, a same-length file edit, and a missing index.
 
 `deps.<provider>.run` also overrides built-in commands; use an argv array such as `run = ["pnpm", "install", "--offline"]` to preserve argument boundaries. Overrides require trust and cannot guarantee frozen installation or disabled scripts. `timeout = "5m"` bounds each command and its process tree. `outputs = []` disables output tracking. Legacy source fields have been removed; see the unified package-source guide.
 
