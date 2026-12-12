@@ -219,7 +219,14 @@ fn github_token_explicit_official_and_relay_keep_the_selected_actual_route() {
                     } else {
                         ("200 OK", r#"[{"tag_name":"v1.2.3"}]"#)
                     };
-                    write!(stream,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    // A CONNECT client can disconnect as soon as it sees 502.
+                    // Send a complete response instead of writing each format
+                    // argument separately to a socket the peer may have closed.
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
                 }
             }
         });
