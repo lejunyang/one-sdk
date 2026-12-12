@@ -3901,6 +3901,249 @@ fn read_only_commands_see_the_project_config_they_report_on() {
     );
 }
 
+#[test]
+fn task_add_preserves_metadata_and_execution_order() {
+    let shell_path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+    } else {
+        PathBuf::from("/usr/bin:/bin")
+    };
+    let original = r#"[tasks.prepare]
+run = "echo prepare"
+
+[tasks.ci]
+# Steps run after prepare.
+run  =  "echo ci-v1" # main command
+depends = ["prepare"]
+description = "CI checks"
+alias = ["check"]
+run_post = "echo cleanup"
+"#;
+    for (extra, saved_run, expected) in [
+        (
+            &[][..],
+            r#""echo ci-v2""#,
+            &["prepare", "ci-v2", "cleanup"][..],
+        ),
+        (
+            &["--run", "echo second"][..],
+            r#"["echo ci-v2", "echo second"]"#,
+            &["prepare", "ci-v2", "second", "cleanup"][..],
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("osdk.toml");
+        std::fs::write(&config, original).unwrap();
+
+        let cli = |args: &[&str]| {
+            let output = run_isolated_in_with_env(
+                temp.path(),
+                temp.path(),
+                args,
+                &[("PATH", &shell_path.to_string_lossy())],
+            );
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let mut args = vec!["task", "add", "ci", "--run", "echo ci-v2"];
+        args.extend_from_slice(extra);
+        cli(&args);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            original.replace(r#""echo ci-v1""#, saved_run)
+        );
+        let info = cli(&["task", "info", "ci"]);
+        let info: toml::Table = toml::from_str(&info).unwrap();
+        assert_eq!(info["description"].as_str(), Some("CI checks"));
+        assert_eq!(info["run_post"].as_str(), Some("echo cleanup"));
+        assert_eq!(
+            cli(&["task", "deps", "ci"]).lines().collect::<Vec<_>>(),
+            ["1. prepare", "2. ci"]
+        );
+        for task in ["ci", "check"] {
+            assert_eq!(cli(&["run", task]).lines().collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn task_add_replaces_explicit_options_in_tables() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    let original = r#"[tasks]
+first = "echo first"
+second = "echo second"
+old = "echo old"
+ci = { run="echo before", depends = ["old"], description = "Old", alias = ["check"], when = { os = "macos" }, run_windows = "echo windows" } # platform task
+
+[tasks.regular]
+run = "echo before"
+# Run these prerequisites.
+depends  =  ["old"] # prerequisite list
+# List help.
+description  =  "Old" # summary
+alias = ["other"]
+"#;
+    std::fs::write(&config, original).unwrap();
+    for name in ["ci", "regular"] {
+        let output = run_isolated(
+            temp.path(),
+            &[
+                "task",
+                "add",
+                name,
+                "--run",
+                "echo after",
+                "--desc",
+                "New",
+                "--depends",
+                "first",
+                "--depends",
+                "second",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(
+        saved,
+        original
+            .replace("\"echo before\"", "\"echo after\"")
+            .replace("[\"old\"]", "[\"first\", \"second\"]")
+            .replace("\"Old\"", "\"New\"")
+    );
+}
+
+#[test]
+fn task_add_uses_shorthand_only_for_new_single_command_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    std::fs::write(
+        &config,
+        r#"[tasks]
+plain = "echo old" # keep this comment
+steps = ["echo old", "echo step"]
+with-desc = "echo old"
+
+[tools]
+node = "20"
+
+# CI 任务说明
+[[tasks.ci]]
+cmd = "echo ci-v1"
+
+[[tasks.ci]]
+cmd = "echo finish"
+"#,
+    )
+    .unwrap();
+    for (name, extra) in [
+        ("new", &[][..]),
+        ("plain", &[][..]),
+        ("steps", &["--run", "echo step"][..]),
+        ("with-desc", &["--desc", "help"][..]),
+        ("ci", &[][..]),
+    ] {
+        let mut args = vec!["task", "add", name, "--run", "echo new"];
+        args.extend_from_slice(extra);
+        let output = run_isolated(temp.path(), &args);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    let doc: toml::Table = toml::from_str(&saved).unwrap();
+    let tasks = &doc["tasks"];
+    assert_eq!(tasks["new"].as_str(), Some("echo new"));
+    assert_eq!(tasks["plain"]["run"].as_str(), Some("echo new"));
+    assert!(saved.contains("} # keep this comment"));
+    let steps = tasks["steps"]["run"].as_array().unwrap();
+    assert_eq!(
+        steps,
+        &[
+            toml::Value::from("echo new"),
+            toml::Value::from("echo step")
+        ]
+    );
+    assert_eq!(tasks["with-desc"]["run"].as_str(), Some("echo new"));
+    assert_eq!(tasks["with-desc"]["description"].as_str(), Some("help"));
+    // The array-of-tables shorthand is promoted to a task table while keeping
+    // its header comment and its position relative to the surrounding tables.
+    assert_eq!(tasks["ci"]["run"].as_str(), Some("echo new"));
+    assert!(
+        saved.contains("# CI 任务说明"),
+        "header comment lost: {saved}"
+    );
+    assert!(
+        saved.contains("[tasks.ci]"),
+        "not promoted to a table: {saved}"
+    );
+    assert!(
+        !saved.contains("[[tasks.ci]]"),
+        "array header kept: {saved}"
+    );
+    let tools_pos = saved.find("[tools]").expect("tools table kept");
+    let ci_pos = saved.find("[tasks.ci]").expect("ci table present");
+    assert!(tools_pos < ci_pos, "table order changed: {saved}");
+
+    let shell_path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+    } else {
+        PathBuf::from("/usr/bin:/bin")
+    };
+    let output = run_isolated_in_with_env(
+        temp.path(),
+        temp.path(),
+        &["run", "ci"],
+        &[("PATH", &shell_path.to_string_lossy())],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "new");
+}
+
+#[test]
+fn task_add_rejects_a_conflicting_body_before_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    for (field, value) in [
+        ("file", "ci.sh"),
+        #[cfg(feature = "scripts")]
+        ("lua", "return 0"),
+    ] {
+        let original = format!("[tasks.ci]\n{field} = \"{value}\"\n");
+        std::fs::write(&config, &original).unwrap();
+        let output = run_isolated(temp.path(), &["task", "add", "ci", "--run", "echo new"]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("`run` and `{field}`")), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+        for run in ["", " \t "] {
+            let output = run_isolated(temp.path(), &["task", "add", "ci", "--run", run]);
+            assert!(!output.status.success(), "accepted {run:?} for {field}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("empty command"), "{stderr}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        }
+    }
+}
+
 /// The exemption must not become a silent widening of trust.
 ///
 /// Loading the project config for read-only commands is only safe while the

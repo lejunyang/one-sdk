@@ -98,9 +98,9 @@ project.
   and lock were adopted, and which were ignored.
 
 All existing read/write entry points — `current`, `where`, `exec`, shims, the
-shell hook, and `use`, `config`, `source` — use the same source resolution.
-There are no new flags for external projects; `--global` still means "user-wide
-default" and is unrelated to project bindings.
+shell hook, and `use`, `config`, `source`, `task add`, `task rm` — use the same
+source resolution. There are no new flags for external projects; `--global`
+still means "user-wide default" and is unrelated to project bindings.
 
 ## Logical project root vs. physical config path are separate
 
@@ -137,6 +137,11 @@ uses the bound project root.
   artifacts, dependency directories) relative to the logical project root, so
   external configuration **does not promise zero writes to the project
   directory**.
+- `osdk task add` and `osdk task rm` rewrite the `osdk.toml` inside the
+  binding directory instead of creating a local `osdk.toml` in the project
+  tree that would shadow it. The binding's other tasks, tools and lock are
+  untouched, and task relative paths still resolve against the logical project
+  root.
 
 Unregistered files already present at a destination bundle are preserved and
 reported as a conflict. `add` publishes a complete bundle at once. `relocate`

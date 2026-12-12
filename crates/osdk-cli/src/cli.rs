@@ -605,17 +605,18 @@ pub enum TaskCommand {
         /// Task name or alias.
         task: String,
     },
-    /// Add a task to the project config.
+    /// Add or update a task in the project config.
     Add {
         /// Task name.
         name: String,
-        /// Command to run; repeat for a sequence.
+        /// Replace the `run` field. Repeat for ordered steps. Edit `run_windows`
+        /// in TOML to change Windows-specific commands.
         #[arg(short = 'r', long = "run", required = true)]
         run: Vec<String>,
-        /// Help text shown by `osdk task list`.
+        /// Replace the description shown by `osdk task list`.
         #[arg(short = 'd', long = "desc")]
         description: Option<String>,
-        /// Prerequisite task; repeatable.
+        /// Replace the prerequisite list; repeat to include multiple tasks.
         #[arg(long = "depends")]
         depends: Vec<String>,
     },

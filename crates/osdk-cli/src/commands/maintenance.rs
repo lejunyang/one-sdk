@@ -981,31 +981,6 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             description,
             depends,
         } => {
-            // Validate before writing: a config that will not load is worse
-            // than a rejected command, because the next osdk invocation fails
-            // on something the user did not type.
-            let mut probe = osdk_core::tasks::TaskSet::default();
-            let mut entries = std::collections::BTreeMap::new();
-            let spec = if run.len() == 1 {
-                osdk_core::tasks::RunSpec::One(run[0].clone())
-            } else {
-                osdk_core::tasks::RunSpec::Many(
-                    run.iter()
-                        .map(|command| osdk_core::tasks::RunStep::Simple(command.clone()))
-                        .collect(),
-                )
-            };
-            entries.insert(
-                name.clone(),
-                osdk_core::tasks::TaskEntry::Full(Box::new(osdk_core::tasks::TaskDef {
-                    run: Some(spec),
-                    description: description.clone(),
-                    depends: depends.clone(),
-                    ..Default::default()
-                })),
-            );
-            probe.apply(entries)?;
-
             let path = crate::config_edit::set_project_task(
                 &name,
                 &run,

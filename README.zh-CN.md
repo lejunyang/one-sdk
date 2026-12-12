@@ -247,7 +247,7 @@ osdk project remove ~/tmp/checkout --dry-run
 ```
 
 被绑定的目录仍是逻辑项目根：任务与 deps 照常解析并写到那里，工具配置则
-留在项目之外。同一根上的本地 `osdk.toml` 永远优先于外置配置。移动或删除
+留在项目之外。`osdk task add` 与 `osdk task rm` 直接改写绑定里的 `osdk.toml`，不会新建遮蔽绑定的本地配置。同一根上的本地 `osdk.toml` 永远优先于外置配置。移动或删除
 绑定时只保留或删除外置目录本身——项目文件与共享工具安装都不受影响。
 
 `project show .` 在子目录中也会报告实际选中的项目。`project add` 与
@@ -288,6 +288,10 @@ osdk run ci
 osdk task list
 osdk run ci --dry-run
 ```
+
+如果当前项目 TOML 已声明 `ci`，可以用 `osdk task add ci --run "cargo test"`
+替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。要修改 Windows 专用命令，
+请在 TOML 中编辑 `run_windows`。
 
 构建任务可声明 `sources` 和 `outputs` 启用增量执行。即使源文件没变，修改 `run`
 命令或更换传给任务的实参也会触发重跑。使用 `freshness = "hash"` 时，

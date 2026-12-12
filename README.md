@@ -277,7 +277,8 @@ osdk project remove ~/tmp/checkout --dry-run
 
 The bound directory remains the logical project root: tasks and deps still
 resolve and write there, while the tool configuration stays out of the project.
-A local `osdk.toml` on the same root always wins over the external copy. Moving
+`osdk task add` and `osdk task rm` edit the binding's `osdk.toml` rather than
+creating a local one that would shadow it. A local `osdk.toml` on the same root always wins over the external copy. Moving
 or removing a binding preserves or deletes only the external directory itself —
 project files and shared tool installations are never touched.
 
@@ -320,6 +321,11 @@ osdk run ci
 osdk task list
 osdk run ci --dry-run
 ```
+
+If the current project TOML already declares `ci`, use
+`osdk task add ci --run "cargo test"` to replace its `run` field while keeping
+its prerequisites, aliases, and cleanup. To change Windows-specific commands,
+edit `run_windows` in TOML.
 
 Declare `sources` and `outputs` for incremental builds. Editing a task's `run`
 command or changing the arguments passed to it triggers a rebuild even when
