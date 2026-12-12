@@ -3400,7 +3400,7 @@ mod tests {
         #[cfg(unix)]
         {
             let routed = routed_target(&ctx, "conda:reviewmeta", "1.0.0", "metacmd");
-            assert_eq!(routed, expected_target);
+            assert_eq!(routed, expected_target.canonicalize().unwrap());
             let (code, stdout) = run_routed(&routed);
             assert_eq!(code, Some(0), "the routed component command must run");
             assert!(
@@ -3636,7 +3636,7 @@ mod tests {
         #[cfg(unix)]
         {
             let routed = routed_target(&ctx, "conda:postgresql", "16.16", "postgres");
-            assert_eq!(routed, expected_target);
+            assert_eq!(routed, expected_target.canonicalize().unwrap());
             let (code, stdout) = run_routed(&routed);
             assert_eq!(code, Some(0));
             assert!(stdout.contains("postgres-main"), "{stdout}");
