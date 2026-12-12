@@ -247,7 +247,9 @@ test "$(command -v node)" = "$shim/node"
         }
 
         Invoke-Stage "Git Bash activation hands its inserted segment to PowerShell" {
-            & (Join-Path $PSScriptRoot 'test-git-bash-powershell-handoff.ps1') -Osdk $osdk -Shim $sourceShim -Bash $bashPath -ParentDirectory $root
+            # The handoff intentionally excludes System32 from PATH. Put the
+            # launcher outside the Unicode fixture so it needs no chcp.exe.
+            & (Join-Path $PSScriptRoot 'test-git-bash-powershell-handoff.ps1') -Osdk $osdk -Shim $sourceShim -Bash $bashPath -ParentDirectory (Split-Path -Parent $root)
         }
 
         $originalPath = $env:PATH

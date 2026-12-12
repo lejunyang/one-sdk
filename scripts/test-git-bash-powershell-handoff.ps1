@@ -75,7 +75,7 @@ try {
 
     # The persistent shim sits between two unrelated directories, so the full
     # order and the number of copies can both be checked after each step.
-    $left = Join-Path $root 'before shims'
+    $left = Join-Path $root 'before shims 中文'
     $middle = Join-Path $root 'removed after handoff'
     $right = Join-Path $root 'after shims'
     New-Item -ItemType Directory -Path $left, $middle, $right -Force | Out-Null
@@ -132,14 +132,35 @@ function Assert-Restored([string]$Step) {
     $go = Get-Command go -ErrorAction SilentlyContinue
     Check ($null -ne $go -and $go.Source -eq (Join-Path $Shims 'go.cmd')) "$Step lost the persistent shim: $($go.Source)"
     if ($Scenario -eq 'deleted-directory') {
-        Push-Location -LiteralPath $ProjectA
+        # Run the actual wrapper by name on the restored PATH. Give cmd its
+        # own pipes so it never waits on the parent Git Bash console.
+        Write-Output "$Step running go --version via $($go.Source)"
+        $process = [Diagnostics.Process]::new()
         try {
-            $version = (& go --version | Out-String).Trim()
-            Check ($LASTEXITCODE -eq 0) "$Step Go shim exited $LASTEXITCODE"
+            $start = $process.StartInfo
+            $start.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')
+            $start.Arguments = '/d /c go --version'
+            $start.WorkingDirectory = $ProjectA
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardInput = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            [void]$process.Start()
+            $process.StandardInput.Close()
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(30000)) {
+                $process.Kill($true)
+                throw "$Step Go shim timed out after 30 seconds"
+            }
+            $version = $stdout.GetAwaiter().GetResult().Trim()
+            $diagnostic = $stderr.GetAwaiter().GetResult().Trim()
+            Check ($process.ExitCode -eq 0) "$Step Go shim exited $($process.ExitCode): $diagnostic"
             Check ($version -ceq $fixtureVersion) "$Step Go shim produced unexpected output: $version"
             Write-Output "$Step shim version=$version"
         }
-        finally { Pop-Location }
+        finally { $process.Dispose() }
     }
 }
 if ($Mode -eq 'deactivate') {
@@ -221,13 +242,14 @@ test "$(command -v go)" = "$shims/go"
                 "$left;$shims;$right"
             }
             foreach ($mode in 'deactivate', 'refresh') {
-                $output = (& $bashPath --noprofile --norc $bashScript $osdkPath $pwsh $child $mode $projectA $projectB $shims $goBin $left $middle $right $scenario 2>&1 | Out-String)
+                Write-Host "Checking Git Bash -> PowerShell $scenario/$mode"
+                $output = @(& $bashPath --noprofile --norc $bashScript $osdkPath $pwsh $child $mode $projectA $projectB $shims $goBin $left $middle $right $scenario 2>&1 |
+                    ForEach-Object { Write-Host $_; $_ })
                 $code = $LASTEXITCODE
-                Write-Output $output.TrimEnd()
                 # The child reports its own result: a PowerShell that starts but
                 # runs nothing also exits 0.
                 $marker = "GIT_BASH_POWERSHELL_HANDOFF_OK scenario=$scenario mode=$mode"
-                if ($code -ne 0 -or $marker -cnotin $output.TrimEnd().Split("`n").TrimEnd("`r")) {
+                if ($code -ne 0 -or $marker -cnotin $output) {
                     throw "Git Bash -> PowerShell $scenario/$mode did not restore PATH (exit $code)"
                 }
             }
