@@ -977,7 +977,9 @@ osdk container doctor --runtime docker
 `daemon.json` 路径和重启步骤见容器指南。
 
 Registry 测试只使用匿名 HTTPS，可检查 image digest、平台选择与有界 Range，并对通过
-内容校验的 mirror 排序。固定 digest 的镜像即使 upstream 不可达也能验证 mirror；可变 tag
+内容校验的 mirror 排序。Registry 测试和 mirror 测速中，`linux/arm64` 和 `linux/arm64/v8`
+都选择默认 ARM64 变体，`linux/arm` 和 `linux/arm/v7` 都选择默认 ARM 变体。
+固定 digest 的镜像即使 upstream 不可达也能验证 mirror；可变 tag
 仍必须由 upstream 解析。每份 mirror plan 只针对一个已配置 policy（Docker Hub 也可使用
 内置 policy）和一个显式 Docker、containerd 或 BuildKit 控制面，并报告确定的 `plan_id`；
 本来可执行的本地 plan 如果没有

@@ -1107,7 +1107,11 @@ running `sudo osdk`; the container guide covers installation, the user-level
 `daemon.json`, and restart steps.
 
 Registry tests use anonymous HTTPS only, validate image digests, platform
-selection, bounded Range support, and rank verified mirrors. A digest-pinned image can still validate mirrors when the upstream is unavailable; mutable tags remain upstream-authoritative. A mirror plan
+selection, bounded Range support, and rank verified mirrors. For Registry tests
+and mirror benchmarks, either `linux/arm64` or `linux/arm64/v8` selects the
+default ARM64 variant. Likewise, `linux/arm` and `linux/arm/v7` both select the
+default ARM variant. A digest-pinned image can still validate mirrors when the
+upstream is unavailable; mutable tags remain upstream-authoritative. A mirror plan
 always targets one configured or Docker Hub built-in registry policy and one
 explicit Docker, containerd, or BuildKit control plane. It reports a
 deterministic `plan_id`;

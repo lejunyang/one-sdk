@@ -1658,10 +1658,25 @@ fn select_platform_descriptor(body: &[u8], requested: &OciPlatform) -> Option<De
             &platform.architecture,
             platform.variant.as_deref(),
         )
-        .is_ok_and(|candidate| &candidate == requested)
+        .is_ok_and(|candidate| {
+            candidate.os() == requested.os()
+                && candidate.architecture() == requested.architecture()
+                && effective_platform_variant(&candidate) == effective_platform_variant(requested)
+        })
     });
     let selected = candidates.next()?;
     candidates.next().is_none().then_some(selected)
+}
+
+// ARM defaults apply only when matching child manifests. Reports use the parsed
+// platform (aliases already normalized, e.g. `aarch64` -> `arm64`) and keep the
+// parsed variant as-is, including when it is absent.
+fn effective_platform_variant(platform: &OciPlatform) -> Option<&str> {
+    match (platform.architecture(), platform.variant()) {
+        ("arm64", None) => Some("v8"),
+        ("arm", None) => Some("v7"),
+        (_, variant) => variant,
+    }
 }
 
 fn first_layer_descriptor(body: &[u8]) -> Option<Descriptor> {
@@ -2450,6 +2465,24 @@ mod tests {
         (body, digest)
     }
 
+    fn image_descriptor(body: &[u8], platform: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "mediaType": OCI_MANIFEST,
+            "digest": sha256_digest(body).unwrap(),
+            "size": body.len(),
+            "platform": platform
+        })
+    }
+
+    fn image_index(manifests: &[serde_json::Value]) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": manifests
+        }))
+        .unwrap()
+    }
+
     fn options(image: Option<ImageReference>) -> RegistryDiagnosticOptions {
         let mut options = RegistryDiagnosticOptions::new(endpoint("registry.example"));
         options.image = image;
@@ -2730,36 +2763,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_selects_exactly_one_platform_child() {
+    async fn arm64_index_selects_the_same_child_with_implicit_and_explicit_defaults() {
         let layer = b"arm64 layer";
-        let (child, _) = image_manifest(layer);
+        let (child, layer_digest) = image_manifest(layer);
         let child_digest = sha256_digest(&child).unwrap();
-        let index = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_INDEX,
-            "manifests": [
-                {
-                    "mediaType": OCI_MANIFEST,
-                    "digest": sha256_digest(b"unused").unwrap(),
-                    "size": 6,
-                    "platform": {"os": "linux", "architecture": "amd64"}
-                },
-                {
-                    "mediaType": OCI_MANIFEST,
-                    "digest": child_digest,
-                    "size": child.len(),
-                    "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}
-                },
-                {
-                    "mediaType": OCI_MANIFEST,
-                    "digest": sha256_digest(b"windows").unwrap(),
-                    "size": 7,
-                    "platform": {"os": "windows", "architecture": "amd64", "os.version": "10.0.20348.0"}
-                }
-            ]
-        }))
-        .unwrap();
+        let amd64 = image_descriptor(
+            b"unused",
+            serde_json::json!({"os": "linux", "architecture": "amd64"}),
+        );
+        for arm64 in [
+            serde_json::json!({"os": "linux", "architecture": "arm64"}),
+            serde_json::json!({"os": "linux", "architecture": "arm64", "variant": "v8"}),
+        ] {
+            let index = image_index(&[amd64.clone(), image_descriptor(&child, arm64.clone())]);
+            let index_digest = sha256_digest(&index).unwrap();
+            let reference = image(&format!("registry.example/team/app@{index_digest}"));
+            for request in ["linux/arm64", "linux/arm64/v8"] {
+                let platform = OciPlatform::parse(request).unwrap();
+                let transport = MockTransport::new([
+                    response(200),
+                    index_response(index.clone()),
+                    manifest_response(child.clone()),
+                    MockStep::Response(
+                        RegistryResponse::new(206)
+                            .header("content-range", "bytes 0-10/11")
+                            .body(layer.to_vec()),
+                    ),
+                ]);
+                let report = diagnose_registry(
+                    &transport,
+                    options(Some(reference.clone())).with_platform(platform.clone()),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    report.status,
+                    RegistryDiagnosticStatus::Healthy,
+                    "{arm64} with {request}"
+                );
+                assert_eq!(report.manifest.status, ManifestCheckStatus::Verified);
+                assert_eq!(report.manifest.kind, Some(ManifestKind::Index));
+                assert_eq!(report.manifest.digest.as_ref(), Some(&index_digest));
+                assert_eq!(report.manifest.child_digest.as_ref(), Some(&child_digest));
+                assert_eq!(report.requested_platform.as_ref(), Some(&platform));
+                assert_eq!(report.manifest.selected_platform.as_ref(), Some(&platform));
+                assert_eq!(report.blob_range.status, BlobRangeStatus::Supported);
+                assert_eq!(report.blob_range.digest.as_ref(), Some(&layer_digest));
+                let seen = transport.seen();
+                assert_eq!(seen.len(), 4);
+                assert!(seen[2].path.ends_with(child_digest.as_str()));
+                assert!(seen[3].path.ends_with(layer_digest.as_str()));
+                assert_eq!(seen[3].range, Some((0, 10)));
+            }
+        }
+    }
+
+    #[test]
+    fn arm_index_matches_default_v7_and_distinguishes_v6() {
+        let v6 = image_descriptor(
+            b"arm v6",
+            serde_json::json!({"os": "linux", "architecture": "arm", "variant": "v6"}),
+        );
+        let v6_digest = sha256_digest(b"arm v6").unwrap();
+        let v7_digest = sha256_digest(b"arm v7").unwrap();
+        for v7 in [
+            serde_json::json!({"os": "linux", "architecture": "arm"}),
+            serde_json::json!({"os": "linux", "architecture": "arm", "variant": "v7"}),
+        ] {
+            let v7 = image_descriptor(b"arm v7", v7);
+            let index = image_index(&[v6.clone(), v7.clone()]);
+            for (request, expected) in [
+                ("linux/arm/v6", &v6_digest),
+                ("linux/arm", &v7_digest),
+                ("linux/arm/v7", &v7_digest),
+            ] {
+                let platform = OciPlatform::parse(request).unwrap();
+                let selected = select_platform_descriptor(&index, &platform).unwrap();
+                assert_eq!(&selected.digest, expected, "{request}");
+            }
+            let only_v7 = image_index(&[v7]);
+            let request_v6 = OciPlatform::parse("linux/arm/v6").unwrap();
+            assert!(select_platform_descriptor(&only_v7, &request_v6).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_arm64_index_can_verify_a_mirror_when_upstream_is_unreachable() {
+        let layer = b"arm64 layer";
+        let (child, layer_digest) = image_manifest(layer);
+        let child_digest = sha256_digest(&child).unwrap();
+        let index = image_index(&[image_descriptor(
+            &child,
+            serde_json::json!({"os": "linux", "architecture": "arm64"}),
+        )]);
+        let index_digest = sha256_digest(&index).unwrap();
         let transport = MockTransport::new([
+            MockStep::Error(RegistryTransportError::Timeout),
             response(200),
             index_response(index),
             manifest_response(child),
@@ -2769,14 +2868,31 @@ mod tests {
                     .body(layer.to_vec()),
             ),
         ]);
-        let opts = options(Some(image("registry.example/team/app:v1")))
-            .with_platform(OciPlatform::parse("linux/arm64/v8").unwrap());
-        let report = diagnose_registry(&transport, opts).await.unwrap();
-        assert_eq!(report.manifest.status, ManifestCheckStatus::Verified);
-        assert_eq!(report.manifest.kind, Some(ManifestKind::Index));
-        assert_eq!(report.manifest.child_digest, Some(child_digest.clone()));
-        assert_eq!(transport.seen().len(), 4);
-        assert!(transport.seen()[2].path.ends_with(child_digest.as_str()));
+        let report = diagnose_registry(
+            &transport,
+            options(Some(image(&format!(
+                "registry.example/team/app@{index_digest}"
+            ))))
+            .with_platform(OciPlatform::parse("linux/arm64/v8").unwrap())
+            .with_mirrors(vec![endpoint("mirror.example")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.api.status, ApiCheckStatus::TimedOut);
+        assert_eq!(report.mirrors[0].status, MirrorCheckStatus::Equivalent);
+        assert_eq!(report.mirrors[0].digest, Some(index_digest));
+        assert_eq!(
+            report.mirrors[0].blob_range.status,
+            BlobRangeStatus::Supported
+        );
+        assert_eq!(report.recommended_mirror_order, [0]);
+        let seen = transport.seen();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[3].origin, "https://mirror.example");
+        assert!(seen[3].path.ends_with(child_digest.as_str()));
+        assert!(seen[4].path.ends_with(layer_digest.as_str()));
+        assert_eq!(seen[4].range, Some((0, 10)));
     }
 
     #[tokio::test]
@@ -2861,6 +2977,34 @@ mod tests {
             ManifestCheckStatus::PlatformNotFound
         );
         assert_eq!(transport.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn implicit_and_explicit_arm64_default_candidates_are_ambiguous() {
+        let index = image_index(&[
+            image_descriptor(
+                b"implicit child",
+                serde_json::json!({"os": "linux", "architecture": "arm64"}),
+            ),
+            image_descriptor(
+                b"explicit child",
+                serde_json::json!({"os": "linux", "architecture": "arm64", "variant": "v8"}),
+            ),
+        ]);
+        for request in ["linux/arm64", "linux/arm64/v8"] {
+            let transport = MockTransport::new([response(200), index_response(index.clone())]);
+            let opts = options(Some(image("registry.example/team/app:v1")))
+                .with_platform(OciPlatform::parse(request).unwrap());
+            let report = diagnose_registry(&transport, opts).await.unwrap();
+            assert_eq!(report.status, RegistryDiagnosticStatus::Unsupported);
+            assert_eq!(
+                report.manifest.status,
+                ManifestCheckStatus::PlatformNotFound
+            );
+            assert_eq!(report.manifest.child_digest, None);
+            assert_eq!(report.blob_range.status, BlobRangeStatus::NotTested);
+            assert_eq!(transport.seen().len(), 2);
+        }
     }
 
     #[tokio::test]

@@ -111,9 +111,19 @@ redirect，API body 8 KiB、匿名 token 64 KiB、manifest 2 MiB、通用 body 4
 16 KiB。Offline 模式在构造 transport 前失败。
 
 指定 image 时，对允许的 OCI/Docker manifest 精确字节计算 SHA-256，并校验显式 digest、
-已有 `Docker-Content-Digest` 和所选 child descriptor 的 digest/size。Index 必须对请求平台
-恰好选中一个 descriptor。最小 layer 接受精确有界 `Range` 采样；小 layer 被完整采样时
-还会校验 digest。不会拉取或保存完整 image。
+已有 `Docker-Content-Digest` 和所选 child descriptor 的 digest/size。OCI image index
+与 Docker manifest list 共用选择逻辑。比较时，请求和 descriptor 上省略的 `arm64` variant
+都按 `v8` 处理，省略的 `arm` variant 都按 `v7` 处理。其余 variant 精确匹配。ARM 默认值仅用于
+匹配子清单。报告使用解析后的请求平台，并保留解析后 `variant` 的值及其有无：`requested_platform`
+始终是解析后的请求平台；`manifest.selected_platform` 只在上游索引选中子清单后填入。例如输入
+`linux/aarch64/v8` 时，`architecture` 为 `arm64`、`variant` 为 `v8`；解析后没有 `variant` 时
+JSON 省略该字段。归一后必须恰好匹配一条描述符。同一索引中省略 variant 与显式默认 variant 的两条
+描述符如果同时匹配，也会导致选择失败。上游索引选择失败时，`manifest.status` 为
+`platform-not-found`。固定摘要由镜像源直接检查时，采用同一选择规则，失败时该镜像源的
+`mirrors[].status` 为 `invalid-response`；这条路径只回填 `mirrors[]`，不会填写顶层
+`manifest.selected_platform`。
+最小 layer 接受精确有界 `Range` 采样；小 layer 被完整采样时还会校验 digest。不会拉取或
+保存完整 image。
 
 `RegistryDiagnosticReport` schema 2 序列化类型化 API、manifest、Range、每个 mirror 的
 总耗时/排名和推荐顺序，以及安全 origin、请求 image/platform、digest、字节数与请求数。
