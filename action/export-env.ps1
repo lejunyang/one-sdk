@@ -23,8 +23,13 @@ if ($env:PATH -ne $originalPath) {
         throw "osdk activation did not preserve the original PATH suffix"
     }
     $managedPath = $env:PATH.Substring(0, $env:PATH.Length - $suffix.Length)
-    foreach ($directory in $managedPath.Split([IO.Path]::PathSeparator, [StringSplitOptions]::RemoveEmptyEntries)) {
-        Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory -Encoding utf8
+    $managedDirectories = @($managedPath.Split([IO.Path]::PathSeparator, [StringSplitOptions]::RemoveEmptyEntries))
+    # The runner appends each GITHUB_PATH line to a prepend list and then prepends
+    # that list in reverse to PATH. Write the activated directories in reverse so
+    # the highest-priority directory still comes first in later steps -- otherwise
+    # a tool's own bin directory can shadow the shim that selects its version.
+    for ($i = $managedDirectories.Count - 1; $i -ge 0; $i--) {
+        Add-Content -LiteralPath $env:GITHUB_PATH -Value $managedDirectories[$i] -Encoding utf8
     }
 }
 

@@ -41,6 +41,10 @@ job 会把已存在的 tag 当成版本未递增并拒绝继续。具体发布�
 4. 执行 `osdk deps --frozen --no-install-tools`；
 5. 把项目选中的工具、runtime 变量和包管理器缓存变量导出给后续 steps。
 
+导出后的 PATH 与直接激活保持相同的工具优先级：后续 step 先命中 osdk 的 shim 和受管目录，
+再回退到工具自带的目录。所以项目固定的版本在后续命令里同样生效，例如单独安装的 npm 不会
+被 Node 自带的 npm 顶替。
+
 CI 默认使用 `--no-install-tools` 是刻意的：包管理器应来自已审阅的项目工具配置或 lock。
 如果希望依赖 provider 自行获取缺少的包管理器，设置
 `allow-deps-tool-install: true`。

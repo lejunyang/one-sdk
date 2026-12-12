@@ -11,7 +11,9 @@ steps:
 
 生产 workflow 应将 Action 固定到 Release tag 或完整 commit SHA。默认会安装并校验 osdk、
 恢复 osdk 的 data/cache、执行 `osdk install --no-deps` 和
-`osdk deps --frozen --no-install-tools`，再把项目工具环境导出给后续 step。
+`osdk deps --frozen --no-install-tools`，再把项目工具环境导出给后续 step。导出的 PATH
+保持与直接激活相同的工具优先级：后续 step 先命中 osdk shim 和受管目录，再回退到工具自带
+目录，因此项目固定的版本（例如单独安装的 npm）不会被 Node 自带的版本顶替。
 
 Release tag 是 `one-sdk` 仓库自己的 `vX.Y.Z` Git tag，同时固定 `action.yml` 和 Release
 产物。仓库的 `publish.yml` 在发布成功后自动创建它；不要预先手工创建同名 tag。仓库内测试

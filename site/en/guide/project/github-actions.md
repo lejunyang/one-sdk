@@ -51,6 +51,12 @@ The default setup performs these steps:
 5. export the selected tools, runtime variables, and package-manager cache
    variables to later workflow steps.
 
+The exported PATH keeps the same tool priority as a direct activation: later
+steps hit osdk's shims and managed directories first, then fall back to
+directories bundled with a tool. A project-pinned version therefore also wins in
+subsequent commands; a separately installed npm is not replaced by the npm
+bundled with Node.
+
 `--no-install-tools` is deliberate in CI: the package manager must come from the
 reviewed project tool configuration or lock. Set `allow-deps-tool-install: true`
 when a dependency provider should be allowed to acquire it.
