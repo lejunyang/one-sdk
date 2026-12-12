@@ -62,6 +62,27 @@ SJTU is deliberately excluded: `mirror.sjtu.edu.cn` refuses connections and
 `mirrors.sjtug.sjtu.edu.cn` 404s for anaconda paths, so listing it would only
 spend a probe timeout before failing over.
 
+### Native channel configuration
+
+Conda's system, user, and environment files are loaded in order, with `CONDARC`
+last. Later `channel_alias` values replace earlier ones. `custom_channels` merges
+by channel name, with later values winning for duplicate keys. File `channels`
+does not select tools; only alias/default/custom activates native routing.
+Default lists merge and deduplicate with later entries first. Environment values
+then override scalars and merge lists/maps. `CONDA_CHANNELS` alone does not
+activate native routing; once active it selects channels below tool options.
+Named channels fall back to `https://conda.anaconda.org` only when they are absent
+from `custom_channels` and no `channel_alias` is configured. YAML fragments are
+filename-sorted.
+Related merge directives warn without blocking; unrelated keys and quoted text
+are ignored. Advanced routing such as migrations still fails explicitly.
+Tests inject search roots and environment to isolate system configuration.
+
+Resolved native channel URLs go into a single solve, bypassing built-in source
+probes. Downloads use the URLs from that solve without mirror rewriting. With
+no native declaration, shard-aware metadata fallback and ranked artifact
+mirrors still apply.
+
 ## Install identity when a prefix is N packages
 
 The dynamic install contract is written around one downloaded artifact and wants
@@ -82,6 +103,12 @@ Because the digest is knowable only after solving, every path that needs the
 prefix *without* solving (`bin_paths`, `uninstall`, the shim) recovers it from
 the inventory instead. An ambiguous match is an error rather than a guess:
 guessing wrong would run a different build than the one requested.
+
+## Source-aware reuse
+
+An explicit pin filters persisted solved-channel provenance before reuse. The returned
+tool version carries the selected closure digest so later shim selection and lock writing
+keep the exact prefix after a source switch. Old prefixes without provenance are revalidated.
 
 ## Why finalize_artifact_install is not reused
 

@@ -49,6 +49,22 @@ rattler 会回落到整个 subdir 的 `repodata.json`（win-64 是 268 MB，zst 
 SJTU 被刻意排除：`mirror.sjtu.edu.cn` 拒绝连接，`mirrors.sjtug.sjtu.edu.cn` 对
 anaconda 路径 404，留着只会白等一次探测超时。
 
+### 原生频道配置
+
+系统、用户和环境的 Conda 配置按顺序加载，`CONDARC` 优先级最高。
+`channel_alias` 后读覆盖，`custom_channels` 按频道名合并，重名键后读覆盖。
+文件 `channels` 不参与工具选源；只有 alias/default/custom 启用原生路由。
+`default_channels` 合并列表，后读条目优先并去重。环境层再覆盖标量、合并列表与映射；
+仅有 `CONDA_CHANNELS` 不启用原生路由，启用后它选择频道，工具选项优先。
+普通频道未在 `custom_channels` 中定义且未配置 `channel_alias` 时，才会回退到
+`https://conda.anaconda.org`。支持按文件名排序的 `condarc.d` YAML。
+相关键的合并指令告警但不阻断；无关键和引号内的文本不视为指令。
+频道迁移等高级路由仍明确报错。测试注入搜索根和环境以隔离系统配置。
+
+原生配置把所选频道解析成绝对 URL，一起送入一次求解，不对内置源做探测。
+归档下载沿用这次求解得到的 URL，省略跨镜像重映射。没有原生配置时，
+repodata 仍按原来的分片优先级回退，归档仍按原先的源顺序下载。
+
 ## 安装身份：一个 prefix 由 N 个包构成
 
 动态安装契约是围绕"一个下载的制品"设计的，要求 `artifact-file` 与
@@ -64,7 +80,8 @@ anaconda 路径 404，留着只会白等一次探测超时。
 
 由于摘要只有求解后才知道，所有"不求解就要拿到 prefix"的路径——`bin_paths`、
 `uninstall`、shim——都改为从 inventory 反查已安装身份。匹配到多个时报错而不是
-猜一个：猜错就会运行到另一个 build。
+猜一个：猜错就会运行到另一个 build。明确 pin 时先按已保存的求解频道筛选，
+返回的工具版本携带选中闭包摘要，避免换源后多份同版本 prefix 在后续 shim 或锁写入中混淆。
 
 ## 为什么不复用 finalize_artifact_install
 

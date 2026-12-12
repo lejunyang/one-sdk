@@ -56,6 +56,10 @@ Go command 工具有更严格的边界：存在 custom source 时只对这些 cu
 版本查询按 first-index 顺序，安装器接收相同 default/extra 集合；项目和 explicit 索引不参与。未配置原生源时才探测实际
 project 页面，并把结果注入 uv/pip 的 default index。
 
+## 已安装工具的明确选源
+
+动态安装的快速复用先核对本次 pin 或 `--source` 的来源。Cargo 比较精确 sparse index。项目内的合成 npm 安装核对 registry，并将选定 registry 计入安装身份。全局 npm 安装用自己的 registry 预检规则，沿用原有安装身份。Conda 保存求解频道清单并按源基础地址核对。显式 pin 或 `--source` 的 Go 工具比较安装身份中的 `proxy` 与选定源。来源缺失或不同会进入正常解析与安装，同源可离线复用。新源失败保留旧安装，不清除其完成标记。
+
 ## 项目 registry 启动前预检
 
 registry planner 在 [`package_registry.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/package_registry.rs)，调用点是 [`package_sources::apply`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/package_sources.rs)。它只处理明确 allow-list 中可能拉取 npm 包的命令，并先识别 manager family；Yarn major 无法可靠确定时保守透传。

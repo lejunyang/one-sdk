@@ -65,6 +65,33 @@ Channel names must be plain names (`conda-forge`, `nvidia`, `bioconda`). URLs,
 path traversal, and names containing whitespace are rejected, because the
 channel name becomes part of a download URL.
 
+## Use your Conda channels
+
+osdk reads Conda configuration from `CONDARC`, `~/.condarc`,
+`~/.config/conda/condarc`, and other Conda locations. `channel_alias` supplies
+the base URL for a named channel, `custom_channels` can override the base per
+channel, and `default_channels` defines the channels in `defaults`. When
+`default_channels` is set and no channels are selected, osdk uses `defaults`.
+Only `channel_alias`, `default_channels`, or `custom_channels` activates native
+routing. File `channels` does not change tool installation: a file containing
+only `channels: [defaults]` retains conda-forge and the original mirrors.
+Named channels fall back to `https://conda.anaconda.org` only when they are absent
+from `custom_channels` and no `channel_alias` is configured.
+`CONDA_CHANNEL_ALIAS`, `CONDA_DEFAULT_CHANNELS`, and `CONDA_CUSTOM_CHANNELS`
+override files. Once native routing is active, comma-separated `CONDA_CHANNELS`
+selects channels; the tool's `channels` option wins. Default channel lists merge
+and deduplicate with environment and later file entries first; maps merge by name.
+Unsupported related `#!final` / `#!top` / `#!bottom` directives warn and use
+normal precedence. Directives on unrelated settings do not affect installation.
+
+Version lookup, dependency solving, and package downloads use these channels
+exclusively. Use anonymous HTTP(S) URLs. URLs with credentials and unsupported
+settings such as `custom_multichannels` stop the operation with a warning.
+To override, add a custom source with `osdk source add conda:<package>` and
+select it with `--source <id>` or `osdk source pin conda:<package> <id>`.
+Built-in and custom pins override native routing; `source list` remains manageable
+regardless of native configuration. Unpin restores native routing.
+
 ## Mirrors
 
 osdk ships anaconda.org upstream plus three mirrors (TUNA, BFSU, NJU), managed
@@ -93,7 +120,9 @@ each solved package URL is rebased across the ranked sources with per-candidate
 download and SHA-256 verification.
 
 If you explicitly `osdk source pin` a mirror, osdk respects that choice and
-downloads the full repodata from it.
+downloads the full repodata from it. An installed version is reused only when its
+recorded channels match the selected source. Switching sources installs a new prefix;
+missing old provenance is revalidated, and a failed switch leaves the old prefix intact.
 
 ## Versions
 

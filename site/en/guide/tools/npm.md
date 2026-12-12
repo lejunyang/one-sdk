@@ -413,7 +413,12 @@ generation, not by these fingerprinted install roots.
 
 ## Sources and shared storage
 
-Dynamic npm version metadata uses the normal npm source selection across
+`osdk install npm:<package>`, `osdk exec --tool npm:<package>`, and synthetic
+project `osdk lock` use the registry declared in the user's npmrc. Version
+lookup, graph generation, and unlocked installation use that registry alone.
+The installer receives empty user and global npm configuration. If anonymous
+access fails, add a custom `[sources]` entry and select it with `--source <id>`.
+With no registry in npmrc, version metadata uses normal source selection across
 npmmirror and npmjs. This is distinct from the `[registries.npm]` preflight used
 before a managed native npm or pnpm process starts. Project delegates retain the
 documented explicit registry precedence. Global delegates run with isolated
@@ -484,7 +489,19 @@ activation safety checks, see [npm tool implementation](../../internals/npm-tool
 
 Isolated global npm/pnpm installs preserve `NODE_EXTRA_CA_CERTS` as an absolute file path. The additional trust roots do not disable TLS verification or import user npmrc files. Other custom TLS overrides remain subject to isolation checks; registry probes still require trusted HTTPS connections.
 
-Project-isolated native npm installs also preserve NODE_EXTRA_CA_CERTS, resolving it before changing to the staging directory. Other ambient npm configuration remains isolated.
+Project-isolated native npm installs also preserve NODE_EXTRA_CA_CERTS, resolving it before changing to the staging directory.
+Synthetic projects read only the user's default `registry`, including `etc/npmrc`
+under `NPM_CONFIG_PREFIX`, `npm_config_prefix` or `PREFIX`; explicit `GLOBALCONFIG`
+takes precedence over prefix discovery. Scope-only, proxy, cafile,
+strict-ssl and corresponding environment settings keep the original tool sources and
+do not block installation. Registry exports from npm scripts or `osdk exec npm` are
+not new user declarations. `[settings.precedence] npm="osdk"` with `[registries.npm] default`
+overrides the native default; offline skips native preflight. An explicitly selected
+default that cannot be used anonymously fails with an osdk configuration alternative.
+`osdk source pin npm:<package> <id>` or `--source <id>` overrides native routing with
+one explicit built-in/custom source. `source list` always shows manageable osdk sources;
+unpin restores native selection. If switching to a pinned registry fails, the previous
+installation remains intact.
 
 `osdk exec --tool npm:... -- <command>` resolves the published command name from
 the selected install inventory, even when its target has a different filename

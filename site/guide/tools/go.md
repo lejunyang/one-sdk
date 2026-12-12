@@ -173,6 +173,14 @@ stringer -help
 因此，身份完全匹配的既有完整安装可以离线校验并复用；即使共享 Go cache 恰好含有部分
 依赖，也不支持全新离线构建或修复。
 
+固定 `go:<module>` 的源后，普通安装仍直接复用同源、版本及 runtime 匹配的完整安装，
+无需重新查询 proxy。`osdk --offline install go:<module>@latest` 也可从已有安装选择版本，
+无需 proxy metadata 缓存。已有高版本由其他 Go runtime 构建时，会复用当前 runtime
+对应的最高匹配版本。同一 runtime 已有 1.9.0 和 1.10.0 时，`latest` 选择 1.10.0。
+精确请求与锁回放只接受指定版本。换成不同源时会重新解析并安装。
+项目锁回放仍要求 proxy 与 module root 匹配；本机只有其他来源或 module 的同版本安装时，
+在线按锁安装，离线报缺少匹配安装。
+
 ## 生命周期命令
 
 ```bash

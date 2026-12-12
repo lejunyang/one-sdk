@@ -424,6 +424,10 @@ registry routing remains unsupported for this isolated path. To pick the registr
 global installs yourself, set `[registries.npm] default` with
 `[settings.precedence] npm = "osdk"` in your user configuration.
 
+Isolated `osdk install npm:<package>` also uses the registry in your npmrc
+anonymously for lookup and installation. Add a custom osdk source if the
+registry requires a login.
+
 Prefix a package with `npm:` to distinguish it from the npm package manager. In
 a Node project, `use` adds the package to the nearest `package.json`, keeps an
 existing dependency section (or defaults to `devDependencies`), and makes its
@@ -640,7 +644,17 @@ for a cold offline build. Registry versions are recorded as `version-only`, full
 Git revisions as `immutable-revision`, and Git HEAD/tags/branches as
 `floating-ref`.
 
+Registry installs use the anonymous sparse replacement in your Cargo home when
+configured. Set an osdk source explicitly if that registry requires login.
+
 Guide: [Cargo developer tools](site/en/guide/tools/cargo.md)
+
+## Scenario: install from a company Conda channel
+
+If your Conda configuration declares company channels, `osdk install conda:<package>`
+uses those channels for lookup and installation. Channels declared in user and environment
+configuration are combined, keeping your company channels available.
+See [Conda tools](site/en/guide/tools/conda.md).
 
 ## Scenario: install a Go command package
 
@@ -662,7 +676,12 @@ chooses and records one Go proxy, invokes the exact managed `go` once with a
 staged `GOBIN`, and keeps module/build caches under its cache root. The compact
 schema-4 lock records the proxy, module root, and exact Go runtime—not the
 transitive module graph—so an exact completed install can be reused offline,
-but a cold offline build cannot.
+but a cold offline build cannot. Pinning a Go tool source still reuses a complete
+matching install; `osdk --offline install go:<module>@latest` can select it without
+cached proxy metadata. When installed versions use different Go runtimes, it picks
+the newest version compatible with the selected runtime: 1.10.0 takes precedence
+over 1.9.0 when both match. Exact lock replay keeps
+the locked version.
 
 Online `osdk install` checks that the current Go proxy and privacy settings match
 the lock even when the tool is already installed.
@@ -670,6 +689,14 @@ the lock even when the tool is already installed.
 Go tool installs honor `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` (including lowercase forms).
 
 Guide: [Go developer tools](site/en/guide/tools/go.md)
+
+## Scenario: install a GitHub Release with a token
+
+`osdk install github:owner/repo` bypasses built-in mirrors when
+`OSDK_GITHUB_TOKEN`, `GITHUB_TOKEN`, or `GH_TOKEN` is set. Explicit custom relays
+and catalog/artifact hosts remain usable without receiving the token. An explicit
+`github` source pin keeps release lookup and downloads on official routes. See
+[GitHub Releases](site/en/guide/tools/github-releases.md).
 
 ## Scenario: work in each language ecosystem
 
@@ -971,7 +998,10 @@ Guide: [Agent skills](site/en/guide/ai/skills.md)
 ## Scenario: control sources, offline use, and trust
 
 Let osdk rank available sources, pin a preferred mirror, add a trusted internal
-source, or override the source for one command:
+source, or override the source for one command. Cargo, Conda, isolated project npm
+tools, and Go tools with an explicit pin or `--source` check the source before
+reusing an installed version. Switching sources
+installs from the selected source. A failed switch preserves the old installation.
 
 ```bash
 osdk source list node

@@ -95,11 +95,15 @@ HTTP catalog 在线时以摘要缓存，offline 从缓存读取；本地文件�
 
 ## GitHub 访问、回退与 token
 
-token 优先级是 `OSDK_GITHUB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`。Authorization
-只发给精确的 `api.github.com`，绝不转发给代理。Releases API 最多读 10 页、每页
-100 条。匿名限流时可从公开 Atom feed 和 expanded-assets HTML 尽力发现近期公开
-release；不能替代完整历史。
+令牌优先级是 `OSDK_GITHUB_TOKEN`、`GITHUB_TOKEN`、`GH_TOKEN`。设置令牌时，
+Release 默认绕过内置镜像，走 GitHub 直连。显式自定义 `[sources]` relay 仍按配置访问，
+远程静态 catalog 及制品也可位于非 GitHub 地址。显式 `--source github` 或持久 pin 到
+`github` 时，Release 查询与下载只使用官方路由，不向已配置 relay 回退。
+显式选择自定义 relay 时只使用该 relay。旧锁中的 gh-proxy GitHub 地址先还原，再按当前
+relay 下载；普通非 GitHub 制品地址保持原值。Authorization 仅发给官方 HTTPS API
+`api.github.com`，不会发送给 relay、catalog 或其他制品主机。
+GitHub Enterprise 的自定义 API 地址目前未支持。
 
-内置 `github` 与 `ghproxy` source 会一致覆盖 API、release asset、Raw/Gist、
-checksum/signature 文件和 attestation bundle，并按排序失败转移。代理前会先规范化为
-官方 URL，确保 pin、缓存和身份不随代理形式漂移。
+匿名请求仍使用 `github`、`ghproxy` 等来源并可按排序回退。Releases API 最多读
+10 页、每页 100 条。匿名限流时可从公开 Atom feed 和 expanded-assets HTML 尽力
+发现近期公开 release。

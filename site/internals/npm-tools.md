@@ -141,7 +141,7 @@ lock。`npm install --global` 不会写 lockfile，因此该作用域不会记�
 动态 npm backend 复用 npm CLI backend 的 artifact sources：默认候选为 npmmirror 和
 npmjs 官方 Registry。它们经过通用 [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs)：
 
-1. pin 优先，并保留其余来源作为失败回退；
+1. 合成项目安装设置了 pin 时，仅使用选定源；
 2. `ordered` 按 priority；
 3. 默认 `auto` 并发探测，吞吐优先、TTFB 为次要因子；
 4. 探测结果按 `cache_ttl` 复用，`--refresh-sources` 强制刷新。
@@ -166,6 +166,15 @@ osdk 自己发起的 npm metadata 请求和 source probe 会使用显式 `Source
 的提示。scope、URL 内凭据、自定义 TLS/代理、不可读配置和受管 Node npmrc 的认证仍拒绝。普通 `plan` 的原生透传行为不变。`package_registry.rs` 的 Registry
 preflight 针对用户随后运行的
 npm/pnpm/Yarn/Bun/Deno 命令，每次调用独立判断，不能与这里的 TTL cache 等同。
+
+合成项目只解析原生默认 registry。仅 scope、代理、TLS 设置不改变工具源，仍沿用
+原有 `[sources]`；真实默认源必须可匿名使用。离线跳过原生预检，`precedence.npm=osdk`
+使用 `[registries.npm] default`。共享进程适配器标记注入的 registry；合成安装忽略匹配的
+osdk 标记值和 npm 生命周期导出的 registry（Windows 上忽略 `npm_config_registry`
+和 `NPM_CONFIG_REGISTRY` 两种拼写），然后重新读取用户原生配置。
+版本查询、精确 integrity、锁图与安装子进程仍使用同一选定源。
+默认全局配置路径与普通 npm 预检共用：显式 `GLOBALCONFIG` 优先，否则读取
+`NPM_CONFIG_PREFIX`、`npm_config_prefix` 或 `PREFIX` 下的 `etc/npmrc`，只提取默认 registry。
 
 ## 构建脚本策略与结构化配置
 

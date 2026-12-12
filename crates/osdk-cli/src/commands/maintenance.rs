@@ -418,7 +418,19 @@ pub fn env(app: &App, format: crate::cli::EnvFormat) -> Result<()> {
     use crate::cli::EnvFormat;
     use osdk_core::activate::Shell;
     let cwd = std::env::current_dir()?;
-    let delta = project_environment(app, &cwd)?;
+    let mut delta = project_environment(app, &cwd)?;
+    if delta.set_vars.contains_key("CARGO_HOME") {
+        if let Some(home) =
+            osdk_core::backend::cargo_package::user_cargo_home_override(&app.ctx, |key| {
+                std::env::var_os(key)
+            })
+        {
+            delta.set_vars.insert(
+                "OSDK_ORIG_CARGO_HOME".into(),
+                home.to_string_lossy().into_owned(),
+            );
+        }
+    }
     let shell = match format {
         EnvFormat::Bash => Some(Shell::Bash),
         EnvFormat::Zsh => Some(Shell::Zsh),

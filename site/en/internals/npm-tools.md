@@ -184,7 +184,7 @@ The dynamic npm backend reuses the npm CLI backend's artifact sources, which are
 npmmirror and the official npmjs registry by default. They pass through the
 common [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs):
 
-1. a pin comes first, with the other sources retained for failure fallback;
+1. an explicit pin is the sole candidate for a synthetic project install;
 2. `ordered` follows priority;
 3. the default `auto` mode probes concurrently and ranks throughput first, with
    time to first byte as the secondary factor;
@@ -222,6 +222,16 @@ The normal `plan` retains native pass-through behavior.
 Registry preflight in `package_registry.rs`
 applies to npm/pnpm/Yarn/Bun/Deno commands that users run later, evaluates each
 invocation independently, and must not be described as using this TTL cache.
+
+Synthetic projects parse only the native default registry. Scope-only, proxy and
+TLS settings retain the original tool `[sources]`; a real default must be anonymously
+usable. Offline skips native preflight; `precedence.npm=osdk` uses `[registries.npm] default`.
+The shared process adapter marks injected registry values. Synthetic installs ignore
+matching osdk values and npm lifecycle registry exports (both
+`npm_config_registry` and `NPM_CONFIG_REGISTRY` on Windows), then reread user configuration. Metadata, integrity, lock graphs and the installer use one source.
+Global config discovery is shared with normal npm preflight: explicit `GLOBALCONFIG`
+wins; otherwise `NPM_CONFIG_PREFIX`, `npm_config_prefix` or `PREFIX` selects
+`etc/npmrc`. Synthetic preflight extracts only its default registry.
 
 ## Build-script policy and structured configuration
 

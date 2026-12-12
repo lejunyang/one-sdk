@@ -163,7 +163,17 @@ impl GithubBackend {
             owner: self.owner.clone(),
             repo: self.repo.clone(),
             policy,
-            sources: sources.to_vec(),
+            sources: if http::github_token().is_some() {
+                // Explicit relays remain usable; built-in proxies do not receive
+                // private repository paths and token attachment stays host-bound.
+                sources
+                    .iter()
+                    .filter(|source| source.kind == crate::source::SourceKind::Custom)
+                    .cloned()
+                    .collect()
+            } else {
+                sources.to_vec()
+            },
         })
     }
 
@@ -171,7 +181,7 @@ impl GithubBackend {
         let mut releases = Vec::new();
         for page in 1..=10 {
             let api = self.releases_api(page);
-            let urls = http::github_url_candidates(sources, &api);
+            let urls = http::github_release_url_candidates(sources, &api)?;
             let page_releases: Vec<GhRelease> =
                 http::get_cached_github_json_from_urls(ctx, &api, &urls).await?;
             let done = page_releases.len() < 100;
@@ -217,7 +227,7 @@ impl GithubBackend {
         let mut rate_limit_error = None;
         for tag in &tags {
             let api = self.release_api(tag)?;
-            let urls = http::github_url_candidates(sources, &api);
+            let urls = http::github_release_url_candidates(sources, &api)?;
             match http::get_cached_github_json_from_urls(ctx, &api, &urls).await {
                 Ok(release) => return Ok(release),
                 Err(error) if ctx.config.settings.offline => {
@@ -297,7 +307,7 @@ impl GithubBackend {
 
     async fn public_releases(&self, ctx: &Ctx, sources: &[Source]) -> Result<Vec<GhRelease>> {
         let canonical = self.releases_atom();
-        let urls = http::github_url_candidates(sources, &canonical);
+        let urls = http::github_release_url_candidates(sources, &canonical)?;
         let atom = http::get_cached_text_from_urls(ctx, &canonical, &urls, |text| {
             !parse_release_tags(text, &self.owner, &self.repo).is_empty()
         })
@@ -321,7 +331,7 @@ impl GithubBackend {
         tag: &str,
     ) -> Result<Vec<GhAsset>> {
         let canonical = self.expanded_assets(tag)?;
-        let urls = http::github_url_candidates(sources, &canonical);
+        let urls = http::github_release_url_candidates(sources, &canonical)?;
         let html = http::get_cached_text_from_urls(ctx, &canonical, &urls, |text| {
             !parse_release_assets(text, &self.owner, &self.repo, tag).is_empty()
         })
@@ -503,7 +513,7 @@ impl GithubBackend {
                 .map(pipeline::parse_checksum)
                 .transpose()?;
             return Ok(SelectedArtifact {
-                urls: http::github_url_candidates(sources, &artifact.url),
+                urls: http::github_release_url_candidates(sources, &artifact.url)?,
                 asset: GhAsset {
                     name: artifact.file_name,
                     browser_download_url: artifact.url,
@@ -548,7 +558,7 @@ impl GithubBackend {
             };
 
         let asset = select_asset(self, &assets, &tv.version, ctx, rules)?;
-        let urls = http::github_url_candidates(sources, &asset.browser_download_url);
+        let urls = http::github_release_url_candidates(sources, &asset.browser_download_url)?;
         let mut checksum = static_checksums
             .get(&asset.name)
             .map(|value| pipeline::parse_checksum(value))
@@ -617,6 +627,24 @@ impl Backend for GithubBackend {
     fn probe_url(&self, _ctx: &Ctx, _source: &Source) -> Option<String> {
         // Probing the API is rate-limited; skip (selection falls back to order).
         None
+    }
+
+    #[cfg(feature = "install")]
+    fn restrict_sources(&self, ctx: &Ctx, sources: Vec<Source>) -> Result<Vec<Source>> {
+        if http::github_token().is_some() {
+            if let Some(pin) = ctx
+                .config
+                .tool_sources(self.id())
+                .and_then(|cfg| cfg.pin.as_deref())
+            {
+                return sources
+                    .into_iter()
+                    .find(|source| source.id == pin)
+                    .map(|source| vec![source])
+                    .ok_or_else(|| Error::config(format!("unknown GitHub source `{pin}`")));
+            }
+        }
+        Ok(sources)
     }
 
     #[cfg(feature = "install")]
@@ -1975,6 +2003,47 @@ mod tests {
     }
 
     #[test]
+    fn github_token_pin_selects_one_api_and_download_transport() {
+        const NAME: &str =
+            "backend::github::tests::github_token_pin_selects_one_api_and_download_transport";
+        if std::env::var_os("OSDK_TEST_GITHUB_SOURCE_PIN").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+                .env("OSDK_TEST_GITHUB_SOURCE_PIN", "1")
+                .env("OSDK_GITHUB_TOKEN", "fixture-token")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(temp.path());
+        let backend = GithubBackend::from_id("github:fixture-owner/fixture-repo").unwrap();
+        let mut relay = Source::mirror("relay", "https://relay.example.test/download/", 1)
+            .with_index("https://relay.example.test/api/");
+        relay.kind = crate::source::SourceKind::Custom;
+        let api = "https://api.github.com/repos/fixture-owner/fixture-repo/releases";
+        let asset =
+            "https://github.com/fixture-owner/fixture-repo/releases/download/v1/fixture-tool";
+        for (pin, expected_api, expected_asset) in [
+            ("github", api.to_string(), asset.to_string()),
+            ("relay", "https://relay.example.test/api/repos/fixture-owner/fixture-repo/releases".into(), "https://relay.example.test/download/fixture-owner/fixture-repo/releases/download/v1/fixture-tool".into()),
+        ] {
+            ctx.config.sources.per_tool.insert(backend.id().into(), crate::config::ToolSources { pin: Some(pin.into()), custom: vec![relay.clone()], ..Default::default() });
+            let sources = backend.restrict_sources(&ctx, crate::source::select::effective_sources(&ctx, &backend)).unwrap();
+            assert_eq!(sources.len(),1); assert_eq!(sources[0].id,pin);
+            assert_eq!(http::github_release_url_candidates(&sources,api).unwrap(), vec![expected_api]);
+            assert_eq!(http::github_release_url_candidates(&sources,asset).unwrap(), vec![expected_asset]);
+        }
+    }
+
+    #[test]
     fn explicit_asset_rules_require_exactly_one_match_and_render_targets() {
         let temp = tempfile::tempdir().unwrap();
         let ctx = test_ctx(temp.path());
@@ -2350,6 +2419,22 @@ mod tests {
         let versions = backend.list_remote_versions(&ctx).await.unwrap();
         assert!(versions.iter().any(|version| version.version == "2.0.0"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn attestation_preserves_custom_routes_without_builtin_proxy() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(temp.path());
+        ctx.config.settings.attestations = crate::config::AttestationPolicy::Required;
+        let backend = GithubBackend::from_id("github:fixture/tool").unwrap();
+        let custom = Source {
+            kind: crate::source::SourceKind::Custom,
+            ..Source::mirror("corp", "https://relay.example.test/", 0)
+        };
+        let attestation = backend
+            .attestation(&ctx, std::slice::from_ref(&custom))
+            .unwrap();
+        assert_eq!(attestation.sources[0].id, custom.id);
     }
 
     #[tokio::test]

@@ -21,8 +21,18 @@ osdk source pin node tuna
 osdk source unpin node
 ```
 
+`cargo:`、`conda:`、`npm:` 的 `list`/`pin` 可管理所有有效 osdk 源，即使原生配置不受支持。
+持久 pin 和一次性 `--source`（内置或自定义）优先于原生配置；这三类工具只使用显式
+选定源。取消 pin 恢复原生选源。`test` 与安装使用同一有效候选与缓存指纹。
+Cargo、Conda、合成项目 npm 工具，以及显式 pin 或 `--source` 的 Go 工具，已有同版本时也核对来源。同源快速复用，换源重新安装，旧记录缺少来源时重新验证。
+切换失败保留原安装。
+
 `go:` 的原生安装继承 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 及其小写形式；
-这些传输代理不改变已选择的 `GOPROXY` 模块来源。
+这些传输代理不改变已选择的 `GOPROXY` 模块来源。固定 Go 工具源后，同源的完整安装仍
+可直接复用；`osdk --offline install go:<module>@latest` 无需 metadata cache。
+已有多个版本绑定不同 Go runtime 时，只在当前 runtime 兼容的候选中按版本号选择最高版本；
+精确请求与锁回放仍只接受指定版本。不同源不复用，仍需重新解析安装。项目锁回放保留锁中的 proxy/module 绑定；
+只有异源或异 module 的同版本安装时，在线按锁安装，离线报缺少匹配安装。
 
 特殊源名：`self`（自升级）和 `go-modules`（GOPROXY）。只有明确设置
 `--forward-credentials` 才向自定义端点发送 provider 凭据。持久格式见
@@ -44,8 +54,8 @@ Node 会合并所有可达版本 index；经典 CPython 会合并同一 release 
 `SHA256SUMS`；Java 会逐个查询 Foojay-compatible source 及其 checksum detail。这样
 “通用探测正常但目标版本 metadata 缺失”也会继续后备源。
 
-`npm:<package>` 的未锁定安装和 `osdk lock` graph-only 阶段会逐 source 重建隔离项目；
-后者固定禁用脚本，所以可安全回退。已有原生 lock 的 frozen 重放不会切换来源。
+`npm:<package>` 的未锁定安装和 `osdk lock` graph-only 阶段会逐候选源重建隔离项目。明确
+选源时只有一个候选。graph-only 固定禁用脚本。已有原生 lock 的 frozen 重放按锁定来源执行。
 
 `pypi:` 没有原生索引时，忽略独立的 .netrc/NETRC/keyring 凭据配置，继续走默认源或显式 registries.python.urls。
 

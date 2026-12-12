@@ -402,6 +402,9 @@ osdk uninstall --global 'npm:@antfu/ni@0.21.12'
 用户 npmrc 里的 `registry`（包括公司内网源）照原地址使用，不换成公共源；源要求登录时安装会失败并说明原因。
 该隔离路径仍不支持 scope 路由。要给全局安装单独指定源，在用户配置里写 `[registries.npm] default` 并设 `[settings.precedence] npm = "osdk"`。
 
+`osdk install npm:<包名>` 的项目隔离安装也会匿名使用 npmrc 里的 registry
+查版本和安装。源要求登录时，可显式指定 osdk 自定义源。
+
 直接调用托管 npm、未加载 shell 激活时，也默认使用共享目录。升级后运行一次
 `osdk reshim` 可更新已有 Node/npm 安装的默认值；仍支持显式覆盖 npm prefix。
 
@@ -555,7 +558,16 @@ osdk use \
 全新离线构建所需的完整 source graph。Registry 版本记录为 `version-only`，完整 Git
 revision 记录为 `immutable-revision`，Git HEAD/tag/branch 则记录为 `floating-ref`。
 
+安装 Registry crate 时，osdk 会使用 Cargo home 中配置的匿名 sparse 替换源。
+源要求登录时，请显式指定 osdk 自定义源。
+
 指南：[Cargo 开发工具](site/guide/tools/cargo.md)
+
+## 场景：从公司 Conda 频道安装
+
+在 Conda 配置里指定公司频道后，`osdk install conda:<包名>` 会用这些频道查版本和安装。
+用户与环境配置里声明的频道会合并，公司频道不会被后读的列表丢弃。
+详见 [Conda 工具](site/guide/tools/conda.md)。
 
 ## 场景：安装 Go command package
 
@@ -573,13 +585,23 @@ gopls version
 拒绝开启 cgo。osdk 会选择并记录一个 Go proxy，以 staged `GOBIN` 只调用一次精确受管
 `go`，module/build cache 留在 osdk cache 根中。紧凑的 schema 4 lock 记录 proxy、module
 root 与精确 Go runtime，不记录传递 module graph；因此可离线复用精确匹配的完整安装，
-但不能进行全新离线构建。
+但不能进行全新离线构建。固定 Go 工具源后仍可复用来源匹配的完整安装；
+`osdk --offline install go:<module>@latest` 可直接选择它，无需缓存的 proxy metadata。
+已有版本分别使用不同 Go runtime 时，选择与当前 runtime 匹配的最高版本；同样匹配时，1.10.0 优先于 1.9.0。精确锁回放仍使用锁定版本。
 
 在线运行 `osdk install` 时，即使 Go 工具已经安装，也会核对当前代理及私有模块设置是否与锁文件一致。
 
 Go 工具安装保留 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`（含小写形式）。
 
 指南：[Go 开发工具](site/guide/tools/go.md)
+
+## 场景：带令牌安装 GitHub Release
+
+设置 `OSDK_GITHUB_TOKEN`、`GITHUB_TOKEN` 或 `GH_TOKEN` 时，
+`osdk install github:owner/repo` 默认绕过内置镜像。
+显式自定义 relay、catalog 与制品地址仍可访问，不会收到 GitHub 令牌。
+明确选择 `github` 官方源时，Release 查询与下载只走官方路由。
+详见 [GitHub Release](site/guide/tools/github-releases.md)。
 
 ## 场景：使用各语言生态
 
@@ -847,7 +869,8 @@ osdk skills remove web-design-guidelines
 
 ## 场景：控制下载源、离线与安全策略
 
-让 osdk 排序可用下载源、固定首选镜像、添加可信内网源，或只为一条命令覆盖来源：
+让 osdk 排序可用下载源、固定首选镜像、添加可信内网源，或只为一条命令覆盖来源。
+Cargo、Conda、项目内隔离安装的 npm 工具，以及显式 pin 或 `--source` 的 Go 工具，在复用同版本前会核对来源。换源会从选定源安装，失败保留旧安装。
 
 ```bash
 osdk source list node

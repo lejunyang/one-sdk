@@ -27,8 +27,14 @@ use crate::source::Source;
 use crate::tool::{InstallIdentity, InstallScope};
 use crate::version::{ToolVersion, VersionInfo};
 
+#[cfg(feature = "install")]
+mod channel_config;
+#[cfg(feature = "install")]
+use channel_config::NativeChannels;
+
 /// The channel used when a definition does not name one.
 pub const DEFAULT_CHANNEL: &str = "conda-forge";
+const CHANNEL_RECEIPT: &str = ".osdk-conda-channels.json";
 
 /// Upstream channel host. Mirrors below serve the same layout under a prefix.
 const UPSTREAM_BASE: &str = "https://conda.anaconda.org";
@@ -262,10 +268,11 @@ fn conda_installed_locator(
     backend_id: &str,
     tv: &ToolVersion,
 ) -> Result<Option<InstallLocator>> {
-    match select_installed_identity(&ctx.dirs, ctx.platform, backend_id, tv)? {
-        Some(identity) => InstallLocator::new(&ctx.dirs, identity).map(Some),
-        None => Ok(None),
-    }
+    select_installed_identity_with(&ctx.dirs, ctx.platform, backend_id, tv, |root| {
+        conda_source_matches(ctx, backend_id, root)
+    })?
+    .map(|identity| InstallLocator::new(&ctx.dirs, identity))
+    .transpose()
 }
 
 /// The install identity of the prefix currently satisfying this request.
@@ -295,6 +302,16 @@ fn select_installed_identity(
     backend_id: &str,
     tv: &ToolVersion,
 ) -> Result<Option<InstallIdentity>> {
+    select_installed_identity_with(dirs, platform, backend_id, tv, |_| true)
+}
+
+fn select_installed_identity_with(
+    dirs: &Dirs,
+    platform: Platform,
+    backend_id: &str,
+    tv: &ToolVersion,
+    source_matches: impl Fn(&Path) -> bool,
+) -> Result<Option<InstallIdentity>> {
     let expected_options = crate::backend::dynamic::identity_options(backend_id, &tv.options)?;
     // Scan only this tool's own subtree: the filter below already requires
     // `identity.tool == backend_id`, so walking every other tool's installs
@@ -312,7 +329,12 @@ fn select_installed_identity(
             && identity.version == tv.version
             && identity.platform == platform.to_string()
             && identity.scope == InstallScope::Isolated
+            && source_matches(&install.install_root)
             && identity.material_options == expected_options
+            && tv
+                .options
+                .get(crate::pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION)
+                .is_none_or(|digest| identity.materials.get("artifact-checksum") == Some(digest))
     });
     let Some(first) = candidates.next() else {
         return Ok(None);
@@ -324,6 +346,37 @@ fn select_installed_identity(
         )));
     }
     Ok(Some(first.manifest.identity))
+}
+
+fn conda_source_matches(ctx: &Ctx, backend: &str, root: &Path) -> bool {
+    let Some(pin) = ctx
+        .config
+        .tool_sources(backend)
+        .and_then(|cfg| cfg.pin.as_deref())
+    else {
+        return true;
+    };
+    let Some(backend) = CondaBackend::from_id(backend) else {
+        return false;
+    };
+    let sources = crate::source::select::effective_sources(ctx, &backend);
+    let Some(source) = sources.iter().find(|source| source.id == pin) else {
+        return false;
+    };
+    conda_channel_receipt_matches(root, source)
+}
+
+fn conda_channel_receipt_matches(root: &Path, source: &Source) -> bool {
+    let Ok(bytes) = std::fs::read(root.join(CHANNEL_RECEIPT)) else {
+        return false;
+    };
+    let Ok(channels) = serde_json::from_slice::<Vec<String>>(&bytes) else {
+        return false;
+    };
+    !channels.is_empty()
+        && channels
+            .iter()
+            .all(|channel| crate::source::url_is_under_base(channel, &source.download_url))
 }
 
 /// The prefix root for an installed version, or the legacy flat path.
@@ -899,6 +952,12 @@ pub struct CondaBackend {
     package: String,
 }
 
+#[cfg(feature = "install")]
+struct ChannelRoutes {
+    metadata: Vec<(Option<String>, Vec<String>)>,
+    artifact_mirrors: Vec<Source>,
+}
+
 impl CondaBackend {
     pub fn from_id(id: &str) -> Option<Self> {
         let id = crate::tool::canonical_dynamic_id(id).ok()?;
@@ -976,46 +1035,73 @@ impl CondaBackend {
         bases
     }
 
-    /// metadata from.
-    ///
-    /// Pointing the alias at one base is what makes mirroring work for every
-    /// channel at once: plain names such as `conda-forge` and `nvidia` resolve
-    /// beneath it, so a single choice covers a multi-channel solve without
-    /// rewriting each channel individually.
-    ///
-    /// Source order here is *not* the generic latency ranking. The probe
-    /// measures round-trip time to one small file, which would pick a nearby
-    /// mirror and then pay 445 MB of whole-subdir `repodata.json` for it; the
-    /// sharded index upstream costs 1.6 MB for the same answer. So an
-    /// explicitly pinned or user-configured source is honoured, and otherwise
-    /// the sharded source is preferred, with the ranked list kept as failover.
-    ///
-    /// The gateway caches under osdk's own cache dir rather than `~/.conda`,
-    /// so this never disturbs a conda installation the user also runs.
     #[cfg(feature = "install")]
-    fn gateway_for_base(
+    fn source_policy(
+        &self,
         ctx: &Ctx,
-        base: &str,
-    ) -> Result<(
-        rattler_repodata_gateway::Gateway,
-        rattler_conda_types::ChannelConfig,
-    )> {
-        use rattler_conda_types::ChannelConfig;
-        use rattler_repodata_gateway::Gateway;
+        candidates: Vec<Source>,
+    ) -> Result<(Vec<Source>, Option<NativeChannels>)> {
+        let native = NativeChannels::load();
+        if native.as_ref().is_ok_and(Option::is_none) {
+            return Ok((candidates, None));
+        }
+        if let Some(pin) = ctx
+            .config
+            .tool_sources(self.id())
+            .and_then(|cfg| cfg.pin.as_deref())
+        {
+            if let Some(source) = candidates.iter().find(|source| source.id == pin) {
+                return Ok((vec![source.clone()], None));
+            }
+        }
+        Ok((candidates, native?))
+    }
 
-        let alias = url::Url::parse(&format!("{base}/")).map_err(|error| {
-            Error::config(format!("invalid conda channel base `{base}`: {error}"))
-        })?;
+    #[cfg(feature = "install")]
+    async fn channel_routes(
+        &self,
+        ctx: &Ctx,
+        options: &BTreeMap<String, String>,
+    ) -> Result<ChannelRoutes> {
+        let candidates = crate::source::select::effective_sources(ctx, self);
+        let (candidates, native) = self.source_policy(ctx, candidates)?;
+        if let Some(native) = native {
+            let explicit = options
+                .get("channels")
+                .map(|channels| parse_channels(channels))
+                .transpose()?;
+            let urls = native.urls(explicit.as_deref())?;
+            return Ok(ChannelRoutes {
+                metadata: vec![(None, urls.into_iter().map(String::from).collect())],
+                artifact_mirrors: Vec::new(),
+            });
+        }
 
-        let channel_config = ChannelConfig {
-            channel_alias: alias,
-            root_dir: ctx.dirs.cache.join("conda"),
-        };
-        let gateway = Gateway::builder()
+        let sources =
+            crate::source::select::ranked_source_candidates(ctx, self, candidates).await?;
+        let names = self
+            .channels(options)?
+            .into_iter()
+            .map(|channel| channel.name)
+            .collect::<Vec<_>>();
+        let metadata = self
+            .metadata_bases(ctx, &sources)
+            .into_iter()
+            .map(|base| (Some(base), names.clone()))
+            .collect();
+        Ok(ChannelRoutes {
+            metadata,
+            artifact_mirrors: sources,
+        })
+    }
+
+    #[cfg(feature = "install")]
+    fn gateway(ctx: &Ctx) -> rattler_repodata_gateway::Gateway {
+        rattler_repodata_gateway::Gateway::builder()
             .with_cache_dir(ctx.dirs.cache.join("conda").join("repodata"))
+            .with_client(ctx.client.clone())
             .with_channel_config(rattler_repodata_gateway::ChannelConfig::default())
-            .finish();
-        Ok((gateway, channel_config))
+            .finish()
     }
 
     #[cfg(feature = "install")]
@@ -1057,10 +1143,10 @@ impl CondaBackend {
     async fn materialize(
         &self,
         ctx: &Ctx,
+        sources: &[Source],
         records: &[rattler_conda_types::RepoDataRecord],
         prefix: &std::path::Path,
     ) -> Result<()> {
-        let sources = crate::source::select::ranked_source_list(ctx, self).await?;
         let scratch = prefix.join(".osdk-download");
         std::fs::create_dir_all(&scratch).map_err(|error| Error::io(&scratch, error))?;
         // Which direct dependencies are components of the requested package.
@@ -1096,7 +1182,7 @@ impl CondaBackend {
                      install unverified bytes"
                 ))
             })?;
-            let urls = Self::artifact_urls(&sources, &record.url);
+            let urls = Self::artifact_urls(sources, &record.url);
             download_verified_conda_artifact(ctx, &urls, &archive, file_name, &hex::encode(digest))
                 .await?;
 
@@ -1173,6 +1259,7 @@ impl CondaBackend {
         &self,
         ctx: &Ctx,
         tv: &ToolVersion,
+        routes: &ChannelRoutes,
     ) -> Result<Vec<rattler_conda_types::RepoDataRecord>> {
         use rattler_conda_types::{MatchSpec, ParseStrictness};
         use rattler_solve::{resolvo::Solver, SolverImpl as _, SolverTask};
@@ -1212,13 +1299,11 @@ impl CondaBackend {
         .map(rattler_conda_types::GenericVirtualPackage::from)
         .collect::<Vec<_>>();
 
-        let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-        let bases = self.metadata_bases(ctx, &sources);
+        let gateway = Self::gateway(ctx);
         let mut last_error = None;
-        for (index, base) in bases.iter().enumerate() {
+        for (index, (base, channels)) in routes.metadata.iter().enumerate() {
             let result = async {
-                let (gateway, channel_config) = Self::gateway_for_base(ctx, base)?;
-                let channels = self.resolved_channels(&tv.options, &channel_config)?;
+                let channels = self.resolved_channels(ctx, base.as_deref(), channels)?;
                 // Recursive: the whole closure is needed, not just the root
                 // match. Every spec has to be queried, not only the main one.
                 let available = gateway
@@ -1248,9 +1333,9 @@ impl CondaBackend {
                 Ok(records) => return Ok(records),
                 Err(error) => {
                     tracing::warn!(
-                        source = %base,
+                        source = %base.as_deref().unwrap_or("condarc"),
                         attempt = index + 1,
-                        total = bases.len(),
+                        total = routes.metadata.len(),
                         error = %error,
                         "conda metadata source failed; trying the next source"
                     );
@@ -1260,7 +1345,7 @@ impl CondaBackend {
         }
         Err(last_error.unwrap_or_else(|| Error::NoUsableSource {
             tool: self.id.clone(),
-            tried: bases.len(),
+            tried: routes.metadata.len(),
         }))
     }
 
@@ -1268,19 +1353,26 @@ impl CondaBackend {
     #[cfg(feature = "install")]
     fn resolved_channels(
         &self,
-        options: &BTreeMap<String, String>,
-        channel_config: &rattler_conda_types::ChannelConfig,
+        ctx: &Ctx,
+        base: Option<&str>,
+        channels: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Vec<rattler_conda_types::Channel>> {
-        use rattler_conda_types::Channel;
+        use rattler_conda_types::{Channel, ChannelConfig};
 
-        self.channels(options)?
-            .iter()
+        let base = base.unwrap_or(UPSTREAM_BASE);
+        let channel_alias = url::Url::parse(&format!("{base}/")).map_err(|error| {
+            Error::config(format!("invalid conda channel base `{base}`: {error}"))
+        })?;
+        let config = ChannelConfig {
+            channel_alias,
+            root_dir: ctx.dirs.cache.join("conda"),
+        };
+        channels
+            .into_iter()
             .map(|channel| {
-                Channel::from_str(channel.name(), channel_config).map_err(|error| {
-                    Error::config(format!(
-                        "invalid conda channel `{}`: {error}",
-                        channel.name()
-                    ))
+                let channel = channel.as_ref();
+                Channel::from_str(channel, &config).map_err(|error| {
+                    Error::config(format!("invalid conda channel `{channel}`: {error}"))
                 })
             })
             .collect()
@@ -1305,6 +1397,74 @@ impl CondaBackend {
             Error::other(format!("unsupported conda subdir `{subdir}`: {error}"))
         })?;
         Ok(vec![native, rattler_conda_types::Platform::NoArch])
+    }
+
+    #[cfg(feature = "install")]
+    async fn versions_from_channels(
+        &self,
+        ctx: &Ctx,
+        options: &BTreeMap<String, String>,
+    ) -> Result<Vec<VersionInfo>> {
+        use rattler_conda_types::{MatchSpec, PackageName, ParseStrictness};
+        use std::str::FromStr as _;
+
+        let platforms = Self::query_platforms(ctx)?;
+        let name = PackageName::from_str(&self.package)
+            .map_err(|error| Error::config(format!("invalid conda package name: {error}")))?;
+        let spec = MatchSpec::from_str(name.as_normalized(), ParseStrictness::Lenient)
+            .map_err(|error| Error::config(format!("invalid conda match spec: {error}")))?;
+        let routes = self.channel_routes(ctx, options).await?;
+        let gateway = Self::gateway(ctx);
+        let mut last_error = None;
+        for (index, (base, channels)) in routes.metadata.iter().enumerate() {
+            // Listing asks only for records for the root package.
+            let result = async {
+                let channels = self.resolved_channels(ctx, base.as_deref(), channels)?;
+                gateway
+                    .query(channels, platforms.clone(), [spec.clone()])
+                    .recursive(false)
+                    .await
+                    .map_err(|error| Error::other(format!("conda repodata query failed: {error}")))
+            }
+            .await;
+            let label = base.as_deref().unwrap_or("condarc");
+            match result {
+                Ok(records) => {
+                    let mut versions = std::collections::BTreeSet::new();
+                    for repo in records.iter() {
+                        for record in repo.iter() {
+                            versions.insert(record.package_record.version.version().clone());
+                        }
+                    }
+                    if versions.is_empty() {
+                        last_error = Some(Error::other(format!(
+                            "no conda package `{}` found at {label}",
+                            self.package
+                        )));
+                        continue;
+                    }
+                    return Ok(versions
+                        .into_iter()
+                        .map(|version| VersionInfo {
+                            stable: is_stable_version(&version),
+                            version: version.to_string(),
+                            lts: None,
+                        })
+                        .collect());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        source = %label, attempt = index + 1, total = routes.metadata.len(), error = %error,
+                        "conda metadata source failed"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::NoUsableSource {
+            tool: self.id.clone(),
+            tried: routes.metadata.len(),
+        }))
     }
 }
 
@@ -1375,6 +1535,9 @@ impl Backend for CondaBackend {
     }
 
     fn probe_url(&self, ctx: &Ctx, source: &Source) -> Option<String> {
+        if source.kind == crate::source::SourceKind::Mirror && source.id.starts_with("condarc-") {
+            return source.index_url.clone();
+        }
         // `noarch/repodata.json.zst` exists on every mirror that carries the
         // channel at all, so a probe that fetches it measures the path an
         // install actually uses rather than the host's front page.
@@ -1386,84 +1549,62 @@ impl Backend for CondaBackend {
     }
 
     #[cfg(feature = "install")]
-    async fn list_remote_versions(&self, ctx: &Ctx) -> Result<Vec<VersionInfo>> {
-        use rattler_conda_types::{MatchSpec, PackageName, ParseStrictness};
-        use std::str::FromStr as _;
-
-        let platforms = Self::query_platforms(ctx)?;
-
-        let name = PackageName::from_str(&self.package)
-            .map_err(|error| Error::config(format!("invalid conda package name: {error}")))?;
-        let spec = MatchSpec::from_str(name.as_normalized(), ParseStrictness::Lenient)
-            .map_err(|error| Error::config(format!("invalid conda match spec: {error}")))?;
-
-        let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-        let bases = self.metadata_bases(ctx, &sources);
-        let mut last_error = None;
-        for (index, base) in bases.iter().enumerate() {
-            let result = async {
-                let (gateway, channel_config) = Self::gateway_for_base(ctx, base)?;
-                let channels = self.resolved_channels(&BTreeMap::new(), &channel_config)?;
-                // Listing deliberately does not recurse: the user asked which
-                // versions exist, not what their dependencies would drag in.
-                gateway
-                    .query(channels, platforms.clone(), [spec.clone()])
-                    .recursive(false)
-                    .await
-                    .map_err(|error| Error::other(format!("conda repodata query failed: {error}")))
-            }
-            .await;
-            match result {
-                Ok(records) => {
-                    // Sorting and prerelease detection use conda's own ordering.
-                    let mut versions: Vec<rattler_conda_types::Version> = Vec::new();
-                    for repo in records.iter() {
-                        for record in repo.iter() {
-                            let version = record.package_record.version.version().clone();
-                            if !versions.contains(&version) {
-                                versions.push(version);
-                            }
-                        }
-                    }
-                    if versions.is_empty() {
-                        last_error = Some(Error::other(format!(
-                            "no conda package `{}` found at {base}",
-                            self.package
-                        )));
-                        continue;
-                    }
-                    versions.sort();
-                    return Ok(versions
-                        .into_iter()
-                        .map(|version| VersionInfo {
-                            stable: is_stable_version(&version),
-                            version: version.to_string(),
-                            lts: None,
-                        })
-                        .collect());
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        source = %base,
-                        attempt = index + 1,
-                        total = bases.len(),
-                        error = %error,
-                        "conda metadata source failed; trying the next source"
-                    );
-                    last_error = Some(error);
-                }
-            }
+    fn restrict_sources(&self, ctx: &Ctx, sources: Vec<Source>) -> Result<Vec<Source>> {
+        let (sources, native) = self.source_policy(ctx, sources)?;
+        if let Some(native) = native {
+            return Ok(native
+                .urls(None)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, url)| {
+                    let probe = crate::http::join_url(url.as_str(), "noarch/repodata.json");
+                    Source::mirror(&format!("condarc-{}", index + 1), url.as_str(), 0)
+                        .with_index(&probe)
+                })
+                .collect());
         }
-        Err(last_error.unwrap_or_else(|| Error::NoUsableSource {
-            tool: self.id.clone(),
-            tried: bases.len(),
-        }))
+        Ok(sources)
+    }
+
+    #[cfg(feature = "install")]
+    async fn list_remote_versions(&self, ctx: &Ctx) -> Result<Vec<VersionInfo>> {
+        self.versions_from_channels(ctx, &BTreeMap::new()).await
+    }
+
+    #[cfg(feature = "install")]
+    async fn resolve_version(
+        &self,
+        ctx: &Ctx,
+        req: &crate::version::ToolRequest,
+    ) -> Result<ToolVersion> {
+        use crate::version::{select_version, VersionSpec};
+        let version = match &req.spec {
+            VersionSpec::Exact(version) => version.clone(),
+            spec => {
+                let versions = self.versions_from_channels(ctx, &req.options).await?;
+                select_version(spec, &versions)
+                    .map(|chosen| chosen.version.clone())
+                    .ok_or_else(|| Error::VersionResolve {
+                        tool: self.id.clone(),
+                        spec: spec.to_string(),
+                        hint: Some(crate::version::no_match_hint(
+                            spec,
+                            &versions,
+                            crate::config::PrereleasePolicy::Allow,
+                        )),
+                    })?
+            }
+        };
+        let mut resolved = ToolVersion::new(self.id(), version);
+        resolved.options = req.options.clone();
+        Ok(resolved)
     }
 
     #[cfg(feature = "install")]
     async fn install_inner(&self, ctx: &InstallCtx<'_>, tv: &ToolVersion) -> Result<()> {
         let ctx = ctx.ctx;
-        let records = self.solve(ctx, tv).await?;
+        let routes = self.channel_routes(ctx, &tv.options).await?;
+        let records = self.solve(ctx, tv, &routes).await?;
 
         // The install root is fingerprinted by the solved closure, so two
         // different builds of the same version coexist instead of clobbering
@@ -1484,7 +1625,21 @@ impl Backend for CondaBackend {
         }
         std::fs::create_dir_all(&staging).map_err(|error| Error::io(&staging, error))?;
 
-        let result = self.materialize(ctx, &records, &staging).await;
+        let result = async {
+            self.materialize(ctx, &routes.artifact_mirrors, &records, &staging)
+                .await?;
+            let channels = records
+                .iter()
+                .map(|record| record.channel.clone())
+                .collect::<std::collections::BTreeSet<_>>();
+            std::fs::write(
+                staging.join(CHANNEL_RECEIPT),
+                serde_json::to_vec(&channels)?,
+            )
+            .map_err(|error| Error::io(staging.join(CHANNEL_RECEIPT), error))?;
+            Ok(())
+        }
+        .await;
         if result.is_err() {
             let _ = std::fs::remove_dir_all(&staging);
             return result;
@@ -1502,6 +1657,18 @@ impl Backend for CondaBackend {
         // receipt are what let `osdk exec` resolve this prefix at all; the
         // completion marker alone is not enough for a dynamic namespace.
         finalize_conda_install(&locator)
+    }
+
+    #[cfg(feature = "install")]
+    fn install_matches_source(
+        &self,
+        _ctx: &Ctx,
+        _tv: &ToolVersion,
+        root: &Path,
+        _identity: &InstallIdentity,
+        source: &Source,
+    ) -> Result<bool> {
+        Ok(conda_channel_receipt_matches(root, source))
     }
 
     #[cfg(feature = "install")]
@@ -1615,6 +1782,15 @@ impl Backend for CondaBackend {
         Ok(crate::backend::bin_names_in_dirs(&self.bin_paths(ctx, tv)?))
     }
 
+    fn dynamic_install_identity(
+        &self,
+        ctx: &Ctx,
+        tv: &ToolVersion,
+    ) -> Result<Option<InstallIdentity>> {
+        conda_installed_locator(ctx, self.id(), tv)
+            .map(|locator| locator.map(|locator| locator.identity().clone()))
+    }
+
     /// Validate a prefix the shim is about to expose.
     ///
     /// This does not delegate to the shared artifact validator, which rejects
@@ -1634,6 +1810,7 @@ impl Backend for CondaBackend {
         if identity.scope != InstallScope::Isolated
             || !install_root.join(".osdk-complete").is_file()
             || !DynamicToolManifest::manifest_path(install_root).is_file()
+            || !conda_source_matches(ctx, self.id(), install_root)
         {
             return Ok(false);
         }
@@ -1659,6 +1836,7 @@ mod tests {
     use std::sync::Arc;
 
     fn test_ctx(root: &Path) -> Ctx {
+        channel_config::confine_config(root);
         let dirs = Dirs::resolve_from(|key| match key {
             "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
             "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),
@@ -1889,7 +2067,10 @@ mod tests {
         let locator = conda_install_locator(&ctx, requested, &tv, &records).unwrap();
         let prefix = locator.install_root().to_path_buf();
         std::fs::create_dir_all(&prefix).unwrap();
-        backend.materialize(&ctx, &records, &prefix).await.unwrap();
+        backend
+            .materialize(&ctx, &[], &records, &prefix)
+            .await
+            .unwrap();
         server.join().unwrap();
         (records, locator)
     }
@@ -4107,6 +4288,34 @@ mod tests {
     /// Mirrors must rank behind upstream. `Source::official` uses priority 0
     /// and lower wins, so a mirror with a *smaller* number would quietly
     /// become the metadata source and drag in whole-subdir repodata.
+    #[test]
+    fn explicit_source_reuse_requires_matching_conda_channels() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = Source::official("anaconda", UPSTREAM_BASE);
+        assert!(!conda_channel_receipt_matches(temp.path(), &source));
+        for (channels, expected) in [
+            (vec![format!("{UPSTREAM_BASE}/conda-forge/")], true),
+            (vec![format!("{UPSTREAM_BASE}.evil/conda-forge/")], false),
+            (
+                vec![
+                    format!("{UPSTREAM_BASE}/conda-forge/"),
+                    "https://private.example.test/channel/".into(),
+                ],
+                false,
+            ),
+        ] {
+            std::fs::write(
+                temp.path().join(CHANNEL_RECEIPT),
+                serde_json::to_vec(&channels).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                conda_channel_receipt_matches(temp.path(), &source),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn mirrors_rank_behind_upstream() {
         let backend = CondaBackend::from_id("conda:ruff").unwrap();

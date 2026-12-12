@@ -57,6 +57,28 @@ prefix 并存，互不覆盖。
 频道名只接受普通名字（`conda-forge`、`nvidia`、`bioconda`）。URL、路径穿越和
 带空格的名字会被拒绝，因为频道名会成为下载 URL 的一部分。
 
+## 使用 Conda 自定义频道
+
+osdk 读取 `CONDARC`、`~/.condarc`、`~/.config/conda/condarc` 等 Conda 配置。
+`channel_alias` 为普通频道名提供基础地址，`custom_channels` 可为指定频道配置
+专用基础地址，`default_channels` 定义 `defaults` 下的频道。配置了
+`default_channels` 而未选择频道时，会用 `defaults`。只有 `channel_alias`、
+`default_channels` 或 `custom_channels` 才启用原生来源；文件里的 `channels` 不改变
+osdk 工具安装，只有 `channels: [defaults]` 时仍使用 conda-forge 与原来的镜像。
+普通频道未在 `custom_channels` 中定义且未配置 `channel_alias` 时，才会回退到
+`https://conda.anaconda.org`。
+`CONDA_CHANNEL_ALIAS`、`CONDA_DEFAULT_CHANNELS`、`CONDA_CUSTOM_CHANNELS` 的优先级高于文件；
+原生来源启用后，`CONDA_CHANNELS`（逗号分隔）选择频道，工具的 `channels` 选项优先。
+`default_channels` 列表合并去重，环境条目与后读文件优先；映射按频道名覆盖。
+不支持的相关 `#!final` / `#!top` / `#!bottom` 指令会告警并采用普通优先级，
+无关设置上的指令不影响安装。
+
+版本查询、依赖求解和包下载都使用这个配置，失败时不会尝试 osdk 的公共镜像。
+请使用匿名 HTTP(S) 地址。遇到带凭据的 URL、`custom_multichannels` 等
+不支持的配置时，osdk 会提示并停止。也可以用 `osdk source add conda:<包名>`
+添加自定义源，再用 `--source <id>` 或 `osdk source pin conda:<包名> <id>` 选择它。
+内置与自定义 pin 都优先于原生配置；`source list` 不受原生配置限制，取消 pin 恢复原生来源。
+
 ## 镜像与加速
 
 osdk 内置 anaconda.org 上游和三个国内镜像（TUNA、BFSU、NJU），用常规的
@@ -83,7 +105,8 @@ CEP-16 分片索引（sharded repodata），镜像只有整个 subdir 的 `repod
 SHA-256 校验失败时逐源回退。
 
 如果你显式 `osdk source pin` 了某个镜像，osdk 会尊重你的选择，老实从镜像下载
-全量 repodata。
+全量 repodata。同一版本已经安装时，仍会核对它的频道来源；换源会安装新的 prefix，
+同源可快速复用。旧安装缺少来源记录时会重新验证，切换失败保留旧 prefix。
 
 ## 版本
 

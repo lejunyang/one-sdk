@@ -331,7 +331,11 @@ activation、shim 分发、`where`、`uninstall` 与 `reshim` 都从活动请求
 
 ## Source 与共享存储
 
-动态 npm 版本 metadata 使用常规 npm source 选择，在 npmmirror 与 npmjs 之间选择。
+`osdk install npm:<包名>`、`osdk exec --tool npm:<包名>` 与合成项目的 `osdk lock`
+都会使用用户 npmrc 声明的 `registry`。版本查询、生成依赖图及未锁定安装只访问
+该源，仍使用空的用户和全局 npm 配置。源不可匿名访问时，添加 `[sources]`
+自定义源后用 `--source <id>` 显式选择。未配置 npmrc registry 时，版本 metadata
+仍用常规 npm source 选择，包括 npmmirror 和 npmjs。
 它与受管原生 npm 或 pnpm 进程启动前执行的 `[registries.npm]` 预检不同。项目委托保留
 文档约定的显式 Registry 优先级；全局委托在 osdk 控制的前缀中匿名安装。
 用户 npmrc 或环境变量中仅存在认证信息（例如 npmjs 登录 token）不会阻止安装公共包，
@@ -386,7 +390,16 @@ lifecycle 操作，`osdk.lock` schema 4 保存与 schema 3 兼容的 npm 选项�
 
 隔离的全局 npm/pnpm 安装会保留 `NODE_EXTRA_CA_CERTS`，并将相对文件路径解析为绝对路径。附加信任根不会关闭 TLS 校验，也不会导入用户 npmrc。其他 TLS 覆盖设置仍受隔离检查约束；registry 探测仍必须通过可信 HTTPS 连接。
 
-项目隔离的原生 npm 安装同样保留 NODE_EXTRA_CA_CERTS，并在切换到临时项目目录之前解析其文件路径；其他环境 npm 配置仍保持隔离。
+项目隔离的原生 npm 安装同样保留 NODE_EXTRA_CA_CERTS，并在切换到临时项目目录之前解析其文件路径。
+合成项目只读取用户默认 `registry`，包括 `NPM_CONFIG_PREFIX`、`npm_config_prefix`
+或 `PREFIX` 下的 `etc/npmrc`；显式 `GLOBALCONFIG` 优先于 prefix 查找。
+只有 scope、proxy、cafile、strict-ssl 或相应环境设置
+不会阻断安装，仍沿用原来的工具源。npm 脚本和 `osdk exec npm` 导出的 registry 不被当作
+新的用户配置。`[settings.precedence] npm="osdk"` 配合 `[registries.npm] default` 可覆盖
+原生默认源；离线跳过原生源预检。无法匿名使用的显式默认源会报错并给出 osdk 配置出口。
+`osdk source pin npm:<包名> <id>` 或 `--source <id>` 的显式内置/自定义源优先于原生配置，
+只使用该源。`source list` 始终展示可管理的 osdk 源，取消 pin 恢复原生选择。
+切换到固定源失败时，保留原来的安装。
 
 `osdk exec --tool npm:... -- <命令>` 按所选安装清单中的公开命令名解析目标，
 即使实际文件名不同（例如 `prettier.cjs`）也能执行。显式可执行文件路径保持不变。

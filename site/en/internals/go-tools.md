@@ -120,6 +120,26 @@ no-replace rename. An adjacent metadata seal binds the published metadata.
 Reuse, activation, shims, `where`, listing, and uninstall all revalidate this
 same identity, receipt, seal, binary content, and managed Go dependency.
 
+For fast reuse with an explicit source pin, the Go backend compares the installation
+identity's `proxy` with the selected source using the same canonical URL contract.
+Native installs do not rely on an archive artifact receipt. Only matching sources
+participate in local version selection, including offline `latest` without cached
+metadata.
+Requests without a resolved proxy and module root do not construct an exact
+installation identity, so a default source cannot override an existing install's origin.
+The CLI keeps a separate request copy for each candidate and borrows its proxy
+or module root only when that material is missing. It checks each candidate’s scope,
+Go runtime dependencies, and complete materials before sorting compatible versions
+in ascending version order and passing them to the version selector. Version 1.10.0
+follows 1.9.0 regardless of installation-directory order. The selected version
+retains its candidate and independent options, and the directory and manifest are
+revalidated. A higher version built with another runtime therefore
+cannot hide a compatible lower version; exact selectors still match only their
+specified version. Lock replay preserves its
+proxy, module root, and replay class, rejecting same-version installs from another
+source or module. Reused versions retain the selected installation materials so
+locks written by `use` remain consistent with the installed tool.
+
 ## Lock schema 4
 
 Native-source locks store the portable `native` marker, never a machine's policy fingerprint. Legacy `native:<sha256>` values remain readable. Online replay keeps the module and exact version while using the current native settings, or osdk's source candidates when no native settings exist.

@@ -211,6 +211,18 @@ Consequently, a complete installation with the exact matching identity can be
 validated and reused offline. A cold offline build or repair is unsupported,
 even when the shared Go caches happen to contain some dependencies.
 
+After pinning a `go:<module>` source, ordinary installation still reuses a complete
+install with a matching source, version, and runtime without querying the proxy
+again. `osdk --offline install go:<module>@latest` can also select an existing
+install without cached proxy metadata. If a newer installed version was built
+with another Go runtime, it reuses the highest version compatible with the selected
+runtime. When 1.9.0 and 1.10.0 both match that runtime, `latest` selects 1.10.0.
+Exact requests and lock replay accept only the specified version. Changing
+the source requires fresh resolution and installation.
+Project lock replay still requires the recorded proxy and module root. If only a
+same-version install from another source or module exists, online replay installs
+the locked identity and offline replay reports the missing matching installation.
+
 ## Lifecycle commands
 
 ```bash

@@ -37,6 +37,27 @@ identity.
 
 ## Resolution and exact Rust binding
 
+Source selection first checks the user's Cargo home for crates.io replacement.
+An eligible native sparse index enters selection as the only candidate. Online
+resolution checks its `config.json` for `auth-required`. The provider receives
+the selected index in a private Cargo config, leaving the original config and
+credentials in place. Explicit built-in/custom pins override native routing; absent
+native configuration retains main's pin/fallback order. Source list/pin manage
+candidates; installation and refresh apply native restrictions. Rust commands use the
+managed `data/cargo` or `cache/pkg/cargo` home. Shell activation and exec child processes
+carry the caller's original home so nested osdk invocations can resolve its registry.
+Exec also publishes the `_PRESENT` and `_SET` capture markers so an interactive
+shell hook in the child retains the caller's value. One-shot `osdk env` exports
+also carry the original Cargo home, without publishing hook `_PRESENT`, `_SET`
+or restore state.
+Source.registry and registries.index use the same sparse validation; known public
+git mirrors warn and retain defaults. Locked replay first validates the canonical index.
+The exact crates.io and rsproxy sparse URLs remain portable across local default mirrors,
+including offline reuse. Unknown/private indexes require matching native/osdk candidates,
+otherwise replay asks for configuration or relocking. Public recognition shares the
+provider's exact URL allowlist; anonymous access, host similarity and prefixes are not identities.
+Nonstandard indexes use a source build to keep private crate names out of asset discovery.
+
 Registry resolution asks the normal ranked-source selector for Cargo metadata.
 Every candidate computes the crate-name shard path in its standard sparse index
 and reads newline-delimited JSON records; neither crates.io nor rsproxy needs a
