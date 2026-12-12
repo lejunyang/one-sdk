@@ -178,6 +178,12 @@ exit /b 23
         } else {
             Join-Path $env:ProgramFiles "Git\bin\bash.exe"
         }
+        # Git's bin wrapper may prepend directories to the test PATH. Use
+        # the MSYS shell itself when both entry points are installed.
+        $msysBash = Join-Path (Split-Path -Parent $bashPath) '..\usr\bin\bash.exe'
+        if (Test-Path -LiteralPath $msysBash -PathType Leaf) {
+            $bashPath = (Resolve-Path -LiteralPath $msysBash).Path
+        }
         Assert-True (Test-Path -LiteralPath $bashPath -PathType Leaf) "Git Bash is unavailable"
         Invoke-Stage "Git Bash shim contract" {
             $stdout = Join-Path $root "git-bash.stdout"
@@ -201,6 +207,7 @@ exit /b 23
             $shims = Join-Path $data "shims"
             $childProgram = @'
 set -eu
+trap 'printf "exec handoff failed at line %s, PATH=%s\n" "$LINENO" "$PATH" >&2' ERR
 # The fixture paths are absolute drive paths. Use Bash builtins so this also
 # runs with Git installations that omit cygpath.
 msys_path() {
@@ -220,11 +227,15 @@ esac
 test "$PATH" = "$left:$shim:$right"
 test "$(command -v node)" = "$shim/node"
 '@
+            # Windows command-line quoting changes Bash backslashes in -c
+            # programs. Keep the script bytes independent of argv and Git EOL.
+            $bashScript = Join-Path $root 'exec-handoff.sh'
+            [IO.File]::WriteAllText($bashScript, $childProgram.Replace("`r`n", "`n"))
             $savedPath = $env:PATH
             try {
                 $env:PATH = "$left;$shims;$right"
                 foreach ($action in 'deactivate', 'refresh') {
-                    $childArgs = @('--noprofile', '--norc', '-c', $childProgram, 'test',
+                    $childArgs = @('--noprofile', '--norc', $bashScript,
                         $osdk, $outside, $shims, $left, $right, $action)
                     & $osdk --offline exec --no-deps -- $bashPath @childArgs
                     Assert-True ($LASTEXITCODE -eq 0) "Git Bash $action did not restore the inherited PATH"
@@ -236,7 +247,7 @@ test "$(command -v node)" = "$shim/node"
         }
 
         Invoke-Stage "Git Bash activation hands its inserted segment to PowerShell" {
-            & (Join-Path $PSScriptRoot 'test-git-bash-powershell-handoff.ps1') -Osdk $osdk -Shim $sourceShim -Bash $bashPath
+            & (Join-Path $PSScriptRoot 'test-git-bash-powershell-handoff.ps1') -Osdk $osdk -Shim $sourceShim -Bash $bashPath -ParentDirectory $root
         }
 
         $originalPath = $env:PATH

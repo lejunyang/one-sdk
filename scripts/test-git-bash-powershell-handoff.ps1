@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Osdk,
     [Parameter(Mandatory)][string]$Shim,
-    [Parameter(Mandatory)][string]$Bash
+    [Parameter(Mandatory)][string]$Bash,
+    [string]$ParentDirectory = [IO.Path]::GetTempPath()
 )
 
 # Git Bash records the PATH segment it inserted as an MSYS colon-separated
@@ -13,7 +14,9 @@ Set-StrictMode -Version Latest
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'PowerShell 7 required' }
 $bashPath = (Resolve-Path -LiteralPath $Bash).Path
 $pwsh = (Get-Process -Id $PID).Path
-$root = Join-Path ([IO.Path]::GetTempPath()) ('osdk-git-bash-handoff-' + [Guid]::NewGuid().ToString('N'))
+# The parent smoke test points TEMP at its >260-character state directory.
+# Keep the scripts and cmd launchers alongside that directory.
+$root = Join-Path $ParentDirectory ('osdk-git-bash-handoff-' + [Guid]::NewGuid().ToString('N'))
 $original = @{}
 $names = @('HOME', 'USERPROFILE', 'OSDK_TASK', 'OSDK_TASK_NAME', 'OSDK_TASK_ROOT', 'OSDK_OFFLINE',
     'OSDK_MANAGED_ENV', 'OSDK_TRUSTED_CONFIG_PATHS', 'OSDK_DATA_DIR', 'OSDK_CONFIG_DIR',
@@ -167,6 +170,7 @@ Write-Output "GIT_BASH_POWERSHELL_HANDOFF_OK scenario=$Scenario mode=$Mode"
     # with Git installations that omit cygpath.
     $program = @'
 set -eu
+trap 'printf "PowerShell handoff failed at line %s, PATH=%s\n" "$LINENO" "$PATH" >&2' ERR
 msys_path() {
     local value=${1//\\//} drive=${1:0:1}
     printf '/%s%s' "${drive,,}" "${value:2}"
@@ -191,6 +195,8 @@ hash -r
 test "$(command -v go)" = "$shims/go"
 "$pwsh" -NoProfile -NonInteractive -File "$child" -Osdk "$cli" -Mode "$mode" -Scenario "$scenario" -ProjectA "$a" -ProjectB "$b" -Shims "$shims_win" -GoBin "$gobin_win" -Left "$left_win" -Middle "$middle_win" -Right "$right_win"
 '@
+    $bashScript = Join-Path $root 'handoff.sh'
+    [IO.File]::WriteAllText($bashScript, $program.Replace("`r`n", "`n"))
     $savedPath = $env:PATH
     try {
         foreach ($scenario in 'inserted-segment', 'deleted-directory') {
@@ -200,7 +206,7 @@ test "$(command -v go)" = "$shims/go"
                 "$left;$shims;$right"
             }
             foreach ($mode in 'deactivate', 'refresh') {
-                $output = (& $bashPath --noprofile --norc -c $program 'handoff' $osdkPath $pwsh $child $mode $projectA $projectB $shims $goBin $left $middle $right $scenario 2>&1 | Out-String)
+                $output = (& $bashPath --noprofile --norc $bashScript $osdkPath $pwsh $child $mode $projectA $projectB $shims $goBin $left $middle $right $scenario 2>&1 | Out-String)
                 $code = $LASTEXITCODE
                 Write-Output $output.TrimEnd()
                 # The child reports its own result: a PowerShell that starts but
