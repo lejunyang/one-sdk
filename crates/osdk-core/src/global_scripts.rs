@@ -3201,7 +3201,7 @@ mod tests {
             GlobalRequestedPolicy::from_receipt(" packages: @scope/a, ,b "),
             GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()])
         );
-        for raw in ["", "packages: ,", "future-policy"] {
+        for raw in ["", "packages:", "packages: ,", "future-policy"] {
             assert_eq!(
                 GlobalRequestedPolicy::from_receipt(raw),
                 GlobalRequestedPolicy::Unknown(format!(
@@ -3210,32 +3210,6 @@ mod tests {
                 ))
             );
         }
-    }
-
-    #[test]
-    fn requested_policy_reads_recorded_receipt_values() {
-        assert_eq!(
-            GlobalRequestedPolicy::from_receipt("deny"),
-            GlobalRequestedPolicy::Deny
-        );
-        assert_eq!(
-            GlobalRequestedPolicy::from_receipt("allow-all"),
-            GlobalRequestedPolicy::AllowAll
-        );
-        assert_eq!(
-            GlobalRequestedPolicy::from_receipt("packages:@scope/a,b"),
-            GlobalRequestedPolicy::Packages(vec!["@scope/a".into(), "b".into()])
-        );
-        // A policy this build does not understand must stay unknown rather than
-        // be treated as deny or allow.
-        assert!(matches!(
-            GlobalRequestedPolicy::from_receipt("future-policy"),
-            GlobalRequestedPolicy::Unknown(_)
-        ));
-        assert!(matches!(
-            GlobalRequestedPolicy::from_receipt("packages:"),
-            GlobalRequestedPolicy::Unknown(_)
-        ));
     }
 
     fn osdk_policy(requested: GlobalRequestedPolicy) -> OsdkInstallPolicy {
