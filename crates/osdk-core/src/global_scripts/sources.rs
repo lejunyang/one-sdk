@@ -100,7 +100,6 @@ impl SourceCapture {
             GlobalPackageScope::from_invocation(&context.invocation)
         };
         let mut affected: BTreeSet<String> = capture.requests.keys().cloned().collect();
-        let manager = manager_key(context);
         // Hash files outside the state lock. Read old sources from the same
         // snapshot we invalidate, so a concurrent writer cannot be rolled back.
         for root in package_roots(&context.layout) {
@@ -115,6 +114,9 @@ impl SourceCapture {
             affected.insert(root.install_key);
         }
         change_state(context, |state| {
+            // The lock creates the prefix on a first install. Only then does
+            // canonicalization yield the same path as the post-install read.
+            let manager = manager_key(context);
             for key in affected {
                 if let Some((binding, source)) = capture.previous.get_mut(&key) {
                     *source = state
@@ -673,6 +675,28 @@ mod tests {
         )
         .unwrap();
     }
+    #[test]
+    fn first_capture_records_the_created_prefix_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fixture.tgz");
+        std::fs::write(&path, tarball()).unwrap();
+        let mut context = context(temp.path(), &path.display().to_string(), "real");
+        // A redundant component makes the difference visible on Unix too.
+        std::fs::create_dir(temp.path().join("parent")).unwrap();
+        context.layout = GlobalPackageLayout::NpmPrefix {
+            prefix: temp.path().join("parent/../prefix"),
+        };
+        assert!(!context.layout.root().exists());
+        let capture = SourceCapture::begin(&context).unwrap();
+        assert_eq!(
+            read_state(&context).entries["real"].manager,
+            manager_key(&context)
+        );
+        let package = install(&context, "real");
+        capture.finish(0);
+        assert!(recorded_source(&context, &package).is_some());
+    }
+
     #[test]
     fn file_source_survives_without_npm_lock_and_uses_the_source_matcher() {
         for correct in [true, false] {
