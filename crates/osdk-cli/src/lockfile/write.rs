@@ -467,12 +467,43 @@ pub fn merge_deps(path: &Path, provider: &str, record: DepsRecord<'_>) -> Result
 
 /// A path relative to the lock's directory, with `/` separators.
 ///
-/// Falls back to the normalized absolute path when the target is not under the
-/// lock -- recording something wrong would be worse than recording something
-/// verbose, and a path outside the project is a real (if unusual) configuration.
+/// An ancestor such as a workspace root lock is expressed with `..` segments
+/// (`../../package-lock.json`), not an absolute path: the lock is committed and
+/// read from another checkout, where an absolute path names a machine that may
+/// not exist. Only a target that shares no root with the lock -- a different
+/// Windows drive, or a relative path mixed with an absolute one -- keeps its
+/// normalized absolute spelling.
 pub(crate) fn relative_to_lock(lock_dir: &Path, target: &Path) -> String {
-    let relative = target.strip_prefix(lock_dir).unwrap_or(target);
-    relative.to_string_lossy().replace('\\', "/")
+    match relative_between(lock_dir, target) {
+        Some(relative) => relative.to_string_lossy().replace('\\', "/"),
+        None => target.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+/// Compute `target` relative to `base`, walking up with `..` for ancestors.
+///
+/// Both arguments are local paths produced by this machine, so `Path`'s own
+/// component rules are the right ones here. Returns `None` when the two do not
+/// share a root, where a relative spelling cannot be formed.
+fn relative_between(base: &Path, target: &Path) -> Option<PathBuf> {
+    let base: Vec<_> = base.components().collect();
+    let target: Vec<_> = target.components().collect();
+    let common = base
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    let mut relative = PathBuf::new();
+    for _ in common..base.len() {
+        relative.push("..");
+    }
+    for component in &target[common..] {
+        relative.push(component.as_os_str());
+    }
+    Some(relative)
 }
 
 pub fn merge_model(path: &Path, manifest: &osdk_core::model::SnapshotManifest) -> Result<()> {

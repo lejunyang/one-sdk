@@ -69,6 +69,9 @@ pub enum FindingKind {
         store_version: &'static str,
         reason: String,
     },
+    /// A workspace link resolves somewhere other than the target the lock
+    /// recorded.
+    LinkTargetMismatch { recorded: String, actual: String },
 }
 
 impl Finding {
@@ -104,6 +107,10 @@ impl Finding {
                 reason,
             } => format!(
                 "cannot read pnpm {store_version} store index {}: {reason}",
+                self.path
+            ),
+            FindingKind::LinkTargetMismatch { recorded, actual } => format!(
+                "{} resolves to {actual} but was locked to {recorded}",
                 self.path
             ),
         }
@@ -170,7 +177,7 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
     let lock_text = match std::fs::read_to_string(&lock) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(receipt_missing("pnpm-lock.yaml"))
+            return Ok(receipt_missing("pnpm-lock.yaml"));
         }
         Err(error) => return Err(Error::io(&lock, error)),
     };
@@ -514,42 +521,337 @@ fn verify_npm(project_root: &Path) -> Result<Report> {
             continue;
         }
         report.checked += 1;
-        let directory = project_root.join(to_native(relative));
-        if !directory.is_dir() {
-            report.findings.push(Finding {
-                path: normalize(relative),
-                kind: FindingKind::Missing,
-            });
-            continue;
-        }
-        let Some(recorded) = entry.get("version").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let manifest = directory.join("package.json");
-        let Ok(manifest_text) = std::fs::read_to_string(&manifest) else {
-            report.findings.push(Finding {
-                path: normalize(&format!("{relative}/package.json")),
-                kind: FindingKind::Missing,
-            });
-            continue;
-        };
-        let installed: serde_json::Value = serde_json::from_str(&manifest_text)
-            .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
-        let actual = installed
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if actual != recorded {
-            report.findings.push(Finding {
-                path: normalize(relative),
-                kind: FindingKind::VersionMismatch {
-                    recorded: recorded.to_string(),
-                    actual: actual.to_string(),
-                },
-            });
+        if let Some(finding) = check_npm_entry(project_root, relative, entry)? {
+            report.findings.push(finding);
         }
     }
     Ok(report)
+}
+
+/// Check one receipt/lock entry against the package directory on disk.
+///
+/// Shared by the whole-tree [`verify_npm`] and the member check: both need the
+/// same path/version predicate, and a second copy would be the one that rots.
+/// `relative` is a `/`-separated lock key, so it is converted rather than
+/// parsed. A `link` entry (a workspace member) has no `version`; its target
+/// directory is the artifact, so the link on disk must resolve to it.
+fn check_npm_entry(
+    project_root: &Path,
+    relative: &str,
+    entry: &serde_json::Value,
+) -> Result<Option<Finding>> {
+    let directory = project_root.join(to_native(relative));
+    if !directory.is_dir() {
+        return Ok(Some(Finding {
+            path: normalize(relative),
+            kind: FindingKind::Missing,
+        }));
+    }
+    if entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+        // A link is installed as a symlink/junction to the workspace package.
+        // `is_dir` above follows it, so a broken link already reports Missing.
+        // The recorded target must exist, and the link must resolve to it: one
+        // repointed at another member is still a directory whose recorded
+        // target exists, so only the destination tells it apart. Canonicalizing
+        // follows symlinks and junctions alike, so the comparison does not
+        // depend on which one npm created or on how the link spells its target.
+        if let Some(target) = entry.get("resolved").and_then(serde_json::Value::as_str) {
+            let expected = project_root.join(to_native(target));
+            if !expected.is_dir() {
+                return Ok(Some(Finding {
+                    path: normalize(relative),
+                    kind: FindingKind::Missing,
+                }));
+            }
+            let expected = canonicalize(&expected)?;
+            let actual = canonicalize(&directory)?;
+            if actual != expected {
+                let root = canonicalize(project_root)?;
+                return Ok(Some(Finding {
+                    path: normalize(relative),
+                    kind: FindingKind::LinkTargetMismatch {
+                        recorded: normalize(target),
+                        actual: relative_to(&actual, &root),
+                    },
+                }));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(recorded) = entry.get("version").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let manifest = directory.join("package.json");
+    let Ok(manifest_text) = std::fs::read_to_string(&manifest) else {
+        return Ok(Some(Finding {
+            path: normalize(&format!("{relative}/package.json")),
+            kind: FindingKind::Missing,
+        }));
+    };
+    let installed: serde_json::Value = serde_json::from_str(&manifest_text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
+    let actual = installed
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if actual != recorded {
+        return Ok(Some(Finding {
+            path: normalize(relative),
+            kind: FindingKind::VersionMismatch {
+                recorded: recorded.to_string(),
+                actual: actual.to_string(),
+            },
+        }));
+    }
+    Ok(None)
+}
+
+/// Check a workspace member's declared dependencies against the shared tree.
+///
+/// [`verify_npm`] reads the receipt, which only lists what the last install put
+/// down. When the freshness cache is gone -- a moved checkout, a pruned cache --
+/// that cannot prove a member's packages are present: an earlier install of a
+/// sibling may have replaced them, and the receipt then describes the sibling.
+///
+/// `native_lock` is the *current* workspace lock the CLI resolved for this
+/// member. It says where npm should have put each dependency: Node resolves a
+/// name from the member directory upward, so the expected install key is the
+/// first `<dir>/node_modules/<name>` present in the lock. Requiring that exact
+/// key -- not any same-named directory -- is what tells two members that depend
+/// on different versions of the same package apart: a nested
+/// `packages/z-one/node_modules/shared` is not satisfied by a hoisted
+/// `node_modules/shared` that holds the sibling's version.
+///
+/// The chain checked for each dependency is lock key -> receipt entry at that
+/// key -> package on disk, reusing [`check_npm_entry`] for the last step. For a
+/// package the receipt must carry the lock's version; for a workspace link,
+/// which has none, it must carry the lock's target.
+/// `omit_dev` mirrors the npm setting that leaves `devDependencies` out of the
+/// tree on purpose.
+pub fn verify_npm_member_dependencies(
+    member_root: &Path,
+    owner_root: &Path,
+    native_lock: Option<&Path>,
+    omit_dev: bool,
+) -> Result<Report> {
+    let manifest = member_root.join("package.json");
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Report::default()),
+        Err(error) => return Err(Error::io(&manifest, error)),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
+
+    let mut expected: Vec<String> = Vec::new();
+    let mut sections = vec!["dependencies"];
+    if !omit_dev {
+        sections.push("devDependencies");
+    }
+    for section in sections {
+        if let Some(deps) = parsed.get(section).and_then(serde_json::Value::as_object) {
+            for name in deps.keys() {
+                if !expected.iter().any(|existing| existing == name) {
+                    expected.push(name.clone());
+                }
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Ok(Report::default());
+    }
+    expected.sort();
+
+    // Without the current lock there is no install location to check against.
+    // Say so rather than falling back to "a same-named directory exists", which
+    // is the vacuous pass this check exists to remove.
+    let Some(native_lock) = native_lock else {
+        return Ok(receipt_missing("package-lock.json"));
+    };
+    let lock_text = match std::fs::read_to_string(native_lock) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(receipt_missing(&normalize(&native_lock.to_string_lossy())));
+        }
+        Err(error) => return Err(Error::io(native_lock, error)),
+    };
+    let lock: serde_json::Value = serde_json::from_str(&lock_text)
+        .map_err(|error| Error::config(format!("{}: {error}", native_lock.display())))?;
+    let Some(lock_packages) = lock.get("packages").and_then(serde_json::Value::as_object) else {
+        return Ok(receipt_missing(&normalize(&native_lock.to_string_lossy())));
+    };
+
+    // The receipt is npm's own record of the last install. Absent, `verify_npm`
+    // already reports it; here every expected key then fails to match.
+    let receipt = owner_root.join("node_modules").join(".package-lock.json");
+    let receipt_packages: BTreeMap<String, serde_json::Value> =
+        match std::fs::read_to_string(&receipt) {
+            Ok(text) => {
+                let parsed: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|error| Error::config(format!("{}: {error}", receipt.display())))?;
+                parsed
+                    .get("packages")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|packages| {
+                        packages
+                            .iter()
+                            .map(|(key, entry)| (key.clone(), entry.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(Error::io(&receipt, error)),
+        };
+
+    let member_relative = relative_between(owner_root, member_root);
+    let mut report = Report::default();
+    for name in expected {
+        report.checked += 1;
+        let Some(key) = resolve_npm_install_key(lock_packages, &member_relative, &name) else {
+            // The current lock does not place this dependency anywhere the
+            // member could resolve it. Name the hoisted location as the
+            // expected one; there is no lock key to quote.
+            report.findings.push(Finding {
+                path: format!("node_modules/{name}"),
+                kind: FindingKind::Missing,
+            });
+            continue;
+        };
+        let lock_entry = &lock_packages[&key];
+        let Some(receipt_entry) = receipt_packages.get(&key) else {
+            // The last install did not put this member's copy down; a sibling
+            // install replaced the shared tree.
+            report.findings.push(Finding {
+                path: key,
+                kind: FindingKind::Missing,
+            });
+            continue;
+        };
+        // The receipt is what was installed; the lock is what should be.
+        if lock_entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+            // A workspace link has no version to compare. Its target is the
+            // record instead: the last install must have linked the same member
+            // the current lock names.
+            let locked = lock_entry
+                .get("resolved")
+                .and_then(serde_json::Value::as_str);
+            let installed = (receipt_entry
+                .get("link")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
+            .then(|| {
+                receipt_entry
+                    .get("resolved")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten();
+            match installed {
+                Some(installed) if Some(installed) == locked => {}
+                Some(installed) => {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::LinkTargetMismatch {
+                            recorded: locked.unwrap_or_default().to_string(),
+                            actual: installed.to_string(),
+                        },
+                    });
+                    continue;
+                }
+                // The last install put something other than a link here, so the
+                // member's link is not installed.
+                None => {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::Missing,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            // A different version means the shared tree came from another lock.
+            let locked = lock_entry
+                .get("version")
+                .and_then(serde_json::Value::as_str);
+            let installed = receipt_entry
+                .get("version")
+                .and_then(serde_json::Value::as_str);
+            if let (Some(locked), Some(installed)) = (locked, installed) {
+                if locked != installed {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::VersionMismatch {
+                            recorded: locked.to_string(),
+                            actual: installed.to_string(),
+                        },
+                    });
+                    continue;
+                }
+            }
+        }
+        // The lock entry is the one to check the disk against: it says where the
+        // dependency should resolve, and the comparison above has already
+        // required the receipt to agree with it.
+        if let Some(finding) = check_npm_entry(owner_root, &key, lock_entry)? {
+            report.findings.push(finding);
+        }
+    }
+    Ok(report)
+}
+
+fn canonicalize(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|error| Error::io(path, error))
+}
+
+/// A canonical path, relative to `base` when it lies inside it.
+///
+/// Both arguments are canonical paths from this machine, so `Path` is safe here.
+/// The result is `/`-separated so the finding reads the same on every platform.
+fn relative_to(path: &Path, base: &Path) -> String {
+    let shown = path.strip_prefix(base).unwrap_or(path);
+    normalize(&shown.to_string_lossy())
+}
+
+/// The member's directory relative to the ownership root, `/`-separated.
+///
+/// Both paths come from this machine (the CLI canonicalizes them), so `Path`
+/// components are safe here. The result feeds npm lock keys, which are always
+/// `/`-separated.
+fn relative_between(owner_root: &Path, member_root: &Path) -> String {
+    member_root
+        .strip_prefix(owner_root)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// The lock key Node would resolve `name` to from inside the member directory.
+///
+/// Node walks `<dir>/node_modules` for the member and each ancestor up to the
+/// ownership root. The first of those keys present in the lock is where npm
+/// placed the copy this member loads.
+fn resolve_npm_install_key(
+    packages: &serde_json::Map<String, serde_json::Value>,
+    member_relative: &str,
+    name: &str,
+) -> Option<String> {
+    let mut base = member_relative;
+    loop {
+        let key = if base.is_empty() {
+            format!("node_modules/{name}")
+        } else {
+            format!("{base}/node_modules/{name}")
+        };
+        if packages.contains_key(&key) {
+            return Some(key);
+        }
+        if base.is_empty() {
+            return None;
+        }
+        base = match base.rfind('/') {
+            Some(index) => &base[..index],
+            None => "",
+        };
+    }
 }
 
 /// Verify a Python environment against every `dist-info/RECORD` in it.
@@ -572,7 +874,7 @@ pub fn verify_python(project_root: &Path, venv: Option<&str>) -> Result<Report> 
                     path: normalize(venv),
                     kind: FindingKind::ReceiptMissing,
                 }],
-            })
+            });
         }
     };
 
@@ -656,17 +958,32 @@ pub fn verify_native_lock(
     relative_path: &str,
     recorded_sha256: &str,
 ) -> Result<Option<Finding>> {
-    let path = project_root.join(to_native(relative_path));
+    let path = resolve_native_lock_path(project_root, relative_path);
+    verify_native_lock_at(&path, relative_path, recorded_sha256)
+}
+
+/// L1 against an already resolved lock path.
+///
+/// Split from [`verify_native_lock`] so a caller that knows the *current*
+/// effective lock -- such as an npm workspace member re-anchoring an old
+/// absolute record -- can verify that file while still reporting the recorded
+/// spelling. `display` is what the finding names; it does not have to be the
+/// path that was read.
+pub fn verify_native_lock_at(
+    path: &Path,
+    display: &str,
+    recorded_sha256: &str,
+) -> Result<Option<Finding>> {
     if !path.is_file() {
         return Ok(Some(Finding {
-            path: normalize(relative_path),
+            path: normalize(display),
             kind: FindingKind::Missing,
         }));
     }
-    let actual = super::file_sha256(&path)?;
+    let actual = super::file_sha256(path)?;
     if !actual.eq_ignore_ascii_case(recorded_sha256) {
         return Ok(Some(Finding {
-            path: normalize(relative_path),
+            path: normalize(display),
             kind: FindingKind::DigestMismatch {
                 algorithm: "sha256",
                 recorded: recorded_sha256.to_string(),
@@ -675,6 +992,35 @@ pub fn verify_native_lock(
         }));
     }
     Ok(None)
+}
+
+/// Resolve the native lock path recorded in `osdk.lock`.
+///
+/// The writer stores a path relative to the lock when the lock sits beside it,
+/// and a `/`-normalized absolute path otherwise. The absolute case is real: an
+/// npm workspace member takes the root `package-lock.json` outside its own
+/// directory, so the lock records that root. Absolute paths must be used as-is --
+/// `to_native` drops the leading separator, and joining the result onto the
+/// project root then reports a present lock as missing.
+pub fn resolve_native_lock_path(project_root: &Path, recorded: &str) -> PathBuf {
+    if is_absolute_recorded_path(recorded) {
+        let native = recorded.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+        PathBuf::from(native)
+    } else {
+        project_root.join(to_native(recorded))
+    }
+}
+
+/// Whether a `/`-normalized recorded path is absolute on either platform.
+///
+/// Deliberately not host-gated: a lockfile written on one platform can be read
+/// on the other, and the shape -- a leading separator, a drive letter, or a UNC
+/// prefix -- decides without relying on the host's `Path::is_absolute`.
+pub fn is_absolute_recorded_path(recorded: &str) -> bool {
+    let bytes = recorded.as_bytes();
+    recorded.starts_with('/')
+        || recorded.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
 }
 
 /// Locate `site-packages` under a virtual environment.
@@ -891,6 +1237,289 @@ mod tests {
         );
     }
 
+    /// Without cached scope evidence the receipt only describes the last
+    /// install, so a member whose sibling replaced the tree must be judged by
+    /// its own declared dependencies.
+    #[test]
+    fn a_member_without_cached_evidence_is_checked_against_its_own_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        let two = owner.join("packages/two");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"is-odd":"3.0.1"}}"#,
+        );
+        write(
+            &two.join("package.json"),
+            r#"{"dependencies":{"left-pad":"1.3.0"}}"#,
+        );
+        // The shared tree holds only `two`'s dependency, as after `two` was
+        // installed last.
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/is-odd":{"version":"3.0.1"},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/left-pad/package.json"),
+            r#"{"name":"left-pad","version":"1.3.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&two, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "node_modules/is-odd".into(),
+                kind: FindingKind::Missing
+            }]
+        );
+
+        // Present on disk but absent from the receipt is still not evidence
+        // that this member's install put it there.
+        write(
+            &owner.join("node_modules/is-odd/package.json"),
+            r#"{"name":"is-odd","version":"3.0.1"}"#,
+        );
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    }
+
+    #[test]
+    fn member_dev_dependencies_follow_the_omit_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"devDependencies":{"is-odd":"3.0.1"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/is-odd":{"version":"3.0.1"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{}}}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        // Omitted on purpose: absence is expected, not a failure.
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), true).unwrap();
+        assert_eq!(report.checked, 0);
+        assert!(report.is_clean(), "{:?}", report.findings);
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "node_modules/is-odd".into(),
+                kind: FindingKind::Missing
+            }]
+        );
+    }
+
+    #[test]
+    fn a_nested_member_dependency_matches_its_receipt_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"nested":"1.0.0"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"packages/one/node_modules/nested":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"packages/one/node_modules/nested":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &one.join("node_modules/nested/package.json"),
+            r#"{"name":"nested","version":"1.0.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+    }
+
+    /// Two members can depend on the same name at different versions. The lock
+    /// keeps a separate copy for the nested member; a hoisted sibling copy at
+    /// the root is not that member's dependency, and the receipt after the
+    /// sibling installed no longer lists the nested one.
+    #[test]
+    fn same_named_dependencies_resolve_to_their_own_lock_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let a_two = owner.join("packages/a-two");
+        let z_one = owner.join("packages/z-one");
+        write(
+            &a_two.join("package.json"),
+            r#"{"dependencies":{"shared":"1.0.0"}}"#,
+        );
+        write(
+            &z_one.join("package.json"),
+            r#"{"dependencies":{"shared":"2.0.0"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/shared":{"version":"1.0.0"},"packages/z-one/node_modules/shared":{"version":"2.0.0"}}}"#,
+        );
+        // `a-two` installed last: only its hoisted copy remains in the receipt.
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"node_modules/shared":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/shared/package.json"),
+            r#"{"name":"shared","version":"1.0.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&a_two, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "a-two: {:?}", report.findings);
+
+        let report = verify_npm_member_dependencies(&z_one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "packages/z-one/node_modules/shared".into(),
+                kind: FindingKind::Missing
+            }],
+            "z-one must fail on its own nested copy, not pass on the sibling's"
+        );
+    }
+
+    /// A workspace dependency is installed as a link, and a link has no
+    /// `version` for the lock and the receipt to agree on. Its target is the
+    /// artifact: the receipt must record the lock's target, and the link on disk
+    /// must resolve to it. A link repointed at another member satisfies both of
+    /// the older checks -- the path is a directory and the recorded target
+    /// exists -- so only comparing destinations tells it apart.
+    ///
+    /// The link is a real one (a symlink, or a junction on Windows) rather than
+    /// a stand-in, because the predicate under test is what the link resolves to.
+    #[test]
+    fn a_workspace_link_must_resolve_to_its_locked_target() {
+        use crate::store::dirlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let consumer = owner.join("packages/consumer");
+        write(
+            &consumer.join("package.json"),
+            r#"{"name":"consumer","dependencies":{"shared":"1.0.0"}}"#,
+        );
+        for member in ["right", "wrong"] {
+            write(
+                &owner.join(format!("packages/{member}/package.json")),
+                &format!(r#"{{"name":"{member}","version":"1.0.0"}}"#),
+            );
+        }
+        let link_entry = r#"{"resolved":"packages/right","link":true}"#;
+        write(
+            &owner.join("package-lock.json"),
+            &format!(
+                r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/shared":{link_entry},"packages/right":{{}},"packages/wrong":{{}}}}}}"#
+            ),
+        );
+        let receipt = owner.join("node_modules/.package-lock.json");
+        write(
+            &receipt,
+            &format!(r#"{{"packages":{{"":{{}},"node_modules/shared":{link_entry}}}}}"#),
+        );
+        let link = owner.join("node_modules/shared");
+        let right = owner.join("packages/right");
+        let wrong = owner.join("packages/wrong");
+        dirlink::create(&right, &link).unwrap();
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+
+        // The link now points at another member that exists. The lock and the
+        // receipt are untouched, so only reading the link can notice.
+        dirlink::retarget(&wrong, &link).unwrap();
+        let mismatch = Finding {
+            path: "node_modules/shared".into(),
+            kind: FindingKind::LinkTargetMismatch {
+                recorded: "packages/right".into(),
+                actual: "packages/wrong".into(),
+            },
+        };
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+        let described = report.findings[0].describe();
+        assert!(
+            described.contains("packages/right") && described.contains("packages/wrong"),
+            "{described}"
+        );
+        // The whole-tree check reads the receipt, which records the same target.
+        let report = verify_node(&owner).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+
+        // The link is correct again, but the receipt -- what the last install
+        // put down -- names another member.
+        dirlink::retarget(&right, &link).unwrap();
+        write(
+            &receipt,
+            r#"{"packages":{"":{},"node_modules/shared":{"resolved":"packages/wrong","link":true}}}"#,
+        );
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+
+        // A link replaced by a real directory is not the locked artifact either.
+        write(
+            &receipt,
+            &format!(r#"{{"packages":{{"":{{}},"node_modules/shared":{link_entry}}}}}"#),
+        );
+        dirlink::remove(&link).unwrap();
+        write(&link.join("package.json"), r#"{"name":"shared"}"#);
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert!(
+            matches!(
+                report.findings.as_slice(),
+                [Finding {
+                    kind: FindingKind::LinkTargetMismatch { recorded, actual },
+                    ..
+                }] if recorded == "packages/right" && actual == "node_modules/shared"
+            ),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    /// Without a current lock there is no install location to check, so the
+    /// member check reports a missing receipt instead of a vacuous pass.
+    #[test]
+    fn a_member_without_a_current_lock_is_not_reported_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"is-odd":"3.0.1"}}"#,
+        );
+
+        let report = verify_npm_member_dependencies(&one, &owner, None, false).unwrap();
+        assert!(!report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, FindingKind::ReceiptMissing);
+    }
+
     /// L1: the native lockfile's digest is compared against what was recorded.
     #[test]
     fn a_replaced_native_lock_is_found() {
@@ -930,6 +1559,56 @@ mod tests {
                 .kind,
             FindingKind::Missing
         ));
+    }
+
+    /// A lock recorded outside the project root is verified where it lives.
+    ///
+    /// An npm workspace member records the root `package-lock.json`, which is
+    /// absolute in `osdk.lock`. Treating it as relative reported a present lock
+    /// as missing and made `--verify` fail on a correct install.
+    #[test]
+    fn an_absolute_recorded_native_lock_is_verified_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project/workspaces/config");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = temp.path().join("project/package-lock.json");
+        std::fs::write(&lock, "{\"lockfileVersion\":3}\n").unwrap();
+        let digest = super::super::file_sha256(&lock).unwrap();
+        let recorded = lock.to_string_lossy().replace('\\', "/");
+
+        assert!(verify_native_lock(&root, &recorded, &digest)
+            .unwrap()
+            .is_none());
+        assert!(verify_native_lock(&root, &recorded, &digest.to_uppercase())
+            .unwrap()
+            .is_none());
+
+        std::fs::write(&lock, "{\"lockfileVersion\":2}\n").unwrap();
+        let finding = verify_native_lock(&root, &recorded, &digest)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(finding.kind, FindingKind::DigestMismatch { .. }));
+
+        std::fs::remove_file(&lock).unwrap();
+        assert!(matches!(
+            verify_native_lock(&root, &recorded, &digest)
+                .unwrap()
+                .unwrap()
+                .kind,
+            FindingKind::Missing
+        ));
+    }
+
+    /// The recorded shape alone decides absoluteness, without the host path API.
+    #[test]
+    fn recorded_paths_are_classified_without_the_host() {
+        assert!(is_absolute_recorded_path("/tmp/project/package-lock.json"));
+        assert!(is_absolute_recorded_path("C:/project/package-lock.json"));
+        assert!(is_absolute_recorded_path(
+            "\\\\server\\share\\package-lock.json"
+        ));
+        assert!(!is_absolute_recorded_path("package-lock.json"));
+        assert!(!is_absolute_recorded_path("../package-lock.json"));
     }
 
     /// Receipt paths are `/`-separated wherever they were written, and both

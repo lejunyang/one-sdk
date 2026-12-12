@@ -186,6 +186,14 @@ say) is set aside and shown as a note instead of refusing the whole workspace.
 For the same reason, a member that declares nothing belongs to the workspace's
 installer rather than counting as ambiguous when several providers are enabled.
 
+An npm native workspace member is different: it is not folded into a shared
+installation. It still runs in the member directory with the member's scope, and
+only takes the root `package-lock.json` (or `npm-shrinkwrap.json`) of the nearest
+ancestor that lists it under `workspaces` as the lock that governs a frozen
+install. A member with its own lock keeps it. The ancestor search stops at the
+directory holding the effective `osdk.toml`; when the root lock is above that
+directory, declare the member in the workspace root's configuration instead.
+
 A manifest that will not parse is also an error rather than a skip. Walking
 silently past a broken `package.json` would install the wrong project's
 dependencies, or none, and report success.
@@ -199,6 +207,23 @@ it took effect:
   yarn berry `--immutable`, yarn classic and bun `--frozen-lockfile`).
 - No lockfile → a plain install, plus a `warning:` line saying a lockfile will be
   created.
+
+An npm workspace member uses the root lock of the nearest ancestor that lists it
+under `workspaces`, even when it has no `package-lock.json` of its own. `npm ci`
+still runs in the member directory with the member's scope, not the whole
+workspace. If the root lock is removed, the frozen check fails and names both the
+member directory and the root it searched. A subdirectory that no ancestor lists
+under `workspaces` does not borrow an ancestor lock. The search only looks inside
+the effective configuration directory and its descendants; to use a root lock
+above it, declare the member in the workspace root's configuration. Selecting
+several members of one root installs them with a single `npm ci` carrying
+`--workspace=<member>` for each, keeping only the selected range. Members share
+the root `node_modules`, so installing another member marks the previous one
+stale and selecting it again reinstalls. That single command can only carry one
+set of settings, so the selected members must agree on build-script permission,
+environment, sources, tool versions (including native files such as `.nvmrc`)
+and timeout; a mismatch is an error asking for identical settings, never one
+member's build scripts or runtime applied to another.
 
 **Why this cannot be delegated**: `yarn@1.22.19` and `bun` exit 0 and install
 normally with no lockfile at all, and `yarn@1` silently accepts berry's
@@ -552,7 +577,7 @@ Explicit inheritance: a child `osdk.toml` can set `extends = "../../osdk.toml"`.
 Migration: explicit `sources`/`outputs` paths now belong to their declaring config file, including root declarations for sub-projects; prefix them with the project path where needed (for example `sources = ["apps/api/package.json"]`). Built-in default paths still belong to the detected project. `sources = []` removes default inputs and cannot establish freshness; shared pnpm and uv installs retain mandatory membership and lock inputs. Child tool options and source settings apply during automatic tool preparation; shared workspaces require one consistent effective tool context.
 
 Bare `depends` names order providers in the same project or shared workspace; use `//path:provider` for a different installation unit. Selection does not implicitly enable omitted dependencies. Shared member package-manager version conflicts fail.
-Run the opt-in real-project smoke with `osdk run deps-monorepo-live`, or `python scripts/test-deps-monorepo.py --bin target/debug/osdk`. It uses temporary state and small npm/Python packages; it checks actual artifacts, shared coverage, member changes, inheritance, auto/disable and locked/offline failure paths. A discovered child may explicitly replace an inherited `disable` list with `[]`.
+Run the opt-in real-project smoke with `osdk run deps-monorepo-live`, or `python scripts/test-deps-monorepo.py --bin target/debug/osdk`. The task entry first runs `deps-monorepo-selftest` (`--self-test`: it proves the success gate, the timeout record and the process-tree cleanup go red on bad samples), then the live run. Every run writes per-command receipts to a temporary directory; pass `--record-dir <dir>` to keep them. It uses temporary state and small npm/Python packages; it checks actual artifacts, shared coverage, member changes, inheritance, auto/disable and locked/offline failure paths. A discovered child may explicitly replace an inherited `disable` list with `[]`.
 
 ## Package sources and native precedence
 

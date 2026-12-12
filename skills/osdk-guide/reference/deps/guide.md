@@ -47,6 +47,32 @@ Cargo 从有效的 `HOME`（Windows 上是 `USERPROFILE`）下的 `.cargo` 读�
 Rust 尚未安装时，本地锁可以用于暂定预览。实际调用若允许安装工具，osdk 会先准备 Rust，
 再用该工具链确认生效的锁。
 共享 rustup 代理使用 osdk 选中的链接工具链执行冻结拉取，无需设置 rustup 默认工具链。
+
+npm 工作区成员在锁的归属上同理，但安装范围不扩大：成员没有自己的
+`package-lock.json` 时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
+根锁（`package-lock.json` 或 `npm-shrinkwrap.json`）。`npm ci` 仍在成员目录执行，只装
+这个成员的范围，不会扩成整个工作区。判定在规划期静态解析祖先清单，不起进程，
+`--dry-run` 与 `--no-install-tools` 结论一致；`workspaces` 支持数组和 `{ "packages": [...] }`，
+`!` 为排除，搜索上界是配置 `osdk.toml` 所在目录。成员自己带锁时用自己的锁；没被任何
+祖先 `workspaces` 声明的子目录不借用祖先锁；祖先清单解析失败时报错并指出文件。根锁被
+移走后冻结检查报错并写出成员目录与查过的根。`node_modules` 产物和 `--verify` 的收据按
+归属根查找，`osdk.lock` 记成员 manifest 加根锁的路径、kind 和 sha256，不写 workspace coverage。
+同一次选中同一根下的多个成员时合并成一条带 `--workspace=<成员>` 的 `npm ci`，只保留所选范围；
+成功状态按归属根记录这一轮实际安装的成员、各自的输入指纹和执行配置，三者都一致才算最新；
+根安装只记 `.`，不会复活成员的旧指纹，缺指纹或没有这轮证据的旧缓存按过期处理（根项目
+也一样，升级后第一次在根目录运行会重装一次）。执行配置包含 npm 实际生效的
+omit 策略（继承的 `NODE_ENV`、`npm_config_omit`/`production`/`include`/`only` 叠加 `[deps].env`
+和 `.npmrc`，按 npm 的覆盖顺序得出是否省略 `devDependencies`；用户级 `.npmrc` 的位置也按这份
+有效环境解析，`[deps].env` 的 `npm_config_userconfig`/`HOME` 会覆盖继承值，相对路径按 npm
+子进程的工作目录解析），所以设置或取消
+`NODE_ENV=production` 都会重装，不会把省略了开发依赖的旧树当成最新。`--verify` 在缓存缺失（如
+项目搬迁）时按当前锁把成员依赖解析到它自己的安装位置（从成员目录向上取第一个
+`<目录>/node_modules/<名字>`），再对照收据版本和磁盘产物，不再只信根收据；同名不同版本的
+两个成员因此各查各的位置。合并后的命令
+仍按 `depends` 调度，等所有被选成员的外部前置步骤跑完才执行。合并命令只有一套设置，所以
+同组成员必须配置相同的构建脚本权限、环境、源/工具、解析后的工具版本（如 `.nvmrc`
+指定的 Node）、`dir` 与超时；冲突时报错要求统一配置，不会把某个成员的构建脚本权限或
+运行时套用到其他成员。
 `--no-install-tools` 仍禁止获取工具。
 
 `osdk deps pnpm --verify` 用于 pnpm 9（v3 store）和 pnpm 10（v10 store）的只读逐文件校验。
@@ -86,7 +112,7 @@ pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式�
 
 deps 命令自己注入所需工具的受管包缓存变量（如 pnpm 的 store、npm cache），默认保留用户已设的值，不依赖 shell 是否已激活；在 IDE、CI 或未激活的 shell 里运行结果与激活后一致。
 
-可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证；使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
+可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证。任务入口会先跑 `deps-monorepo-selftest`（即 `--self-test`：确认成功判定、超时记录和进程树清理在坏样本上会变红），再执行主跑；主跑默认把逐命令回执写进临时目录，加 `--record-dir <目录>` 可以保留它们。使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
 
 
 显式配置 `tool_order=["system"]` 可使用受支持的已有 PATH/home 工具；默认不启用。显式版本及托管锁/frozen 仍保持权威。参见[system 配置、适配器和限制](../configuration/settings.md#system-执行来源)。

@@ -1,21 +1,49 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 fn run(root: &Path, cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_osdk"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osdk"));
+    command
         .args(args)
         .current_dir(cwd)
         .env("OSDK_CONFIG_DIR", root.join("state/config"))
         .env("OSDK_DATA_DIR", root.join("state/data"))
         .env("OSDK_CACHE_DIR", root.join("state/cache"))
         .env("OSDK_INSTALL_DIR", root.join("state/installs"))
-        .env("OSDK_STORE_DIR", root.join("state/store"))
-        .output()
-        .unwrap()
+        .env("OSDK_STORE_DIR", root.join("state/store"));
+    // The npm install policy reads these from the process environment. Clear any
+    // inherited value so a developer's exported NODE_ENV cannot change what a
+    // fixture install or verify decides.
+    for name in [
+        "NODE_ENV",
+        "npm_config_omit",
+        "NPM_CONFIG_OMIT",
+        "npm_config_production",
+        "NPM_CONFIG_PRODUCTION",
+        "npm_config_include",
+        "NPM_CONFIG_INCLUDE",
+        "npm_config_only",
+        "NPM_CONFIG_ONLY",
+        "npm_config_also",
+        "NPM_CONFIG_ALSO",
+        "npm_config_dev",
+        "NPM_CONFIG_DEV",
+        "npm_config_optional",
+        "NPM_CONFIG_OPTIONAL",
+    ] {
+        command.env_remove(name);
+    }
+    command.output().unwrap()
 }
 fn write(root: &Path, path: &str, text: &str) {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+fn sha256_file(path: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(std::fs::read(path).unwrap());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn native_test_cargo() -> PathBuf {
@@ -1284,6 +1312,602 @@ roots = [\"tools/deploy\"]
     );
 }
 #[test]
+fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        root,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+    );
+    write(
+        root,
+        "workspaces/config/package.json",
+        r#"{"name":"config"}"#,
+    );
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
+    );
+    let member = root.join("workspaces/config");
+    let output = run(
+        root,
+        &member,
+        &[
+            "deps",
+            "//workspaces/config:npm",
+            "--frozen",
+            "--no-install-tools",
+            "--dry-run",
+            "--explain",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("npm ci --ignore-scripts"),
+        "the root lock must select a frozen npm ci: {text}"
+    );
+    // The member keeps its own cwd and scope even though the root lock governs.
+    // Compare separators independent of the host: the plan prints a native path.
+    assert!(
+        text.lines()
+            .find(|line| line.starts_with("would run in"))
+            .map(|line| line.replace('\\', "/"))
+            .is_some_and(|line| line.contains("workspaces/config")),
+        "{text}"
+    );
+    assert!(
+        text.contains("npm workspace root:")
+            && text.contains("package-lock.json")
+            && text.contains("native lock:"),
+        "{text}"
+    );
+}
+
+#[test]
+fn npm_workspace_member_without_a_root_lock_fails_frozen_and_names_the_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        root,
+        "workspaces/config/package.json",
+        r#"{"name":"config"}"#,
+    );
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
+    );
+    let member = root.join("workspaces/config");
+    let output = run(
+        root,
+        &member,
+        &[
+            "deps",
+            "//workspaces/config:npm",
+            "--frozen",
+            "--no-install-tools",
+            "--dry-run",
+        ],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.replace('\\', "/").contains("workspaces/config"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("npm workspace root"),
+        "the error must name the searched workspace root: {stderr}"
+    );
+    assert!(!stderr.contains("would run in"), "{stderr}");
+}
+
+#[test]
+fn npm_undeclared_child_does_not_borrow_an_ancestor_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        root,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+    );
+    write(root, "tools/deploy/package.json", r#"{"name":"deploy"}"#);
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots = ['tools/deploy']\n[deps.npm]\n",
+    );
+    let output = run(
+        root,
+        &root.join("tools/deploy"),
+        &[
+            "deps",
+            "//tools/deploy:npm",
+            "--frozen",
+            "--no-install-tools",
+            "--dry-run",
+        ],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("npm workspace root"),
+        "an undeclared child must not claim the ancestor lock: {stderr}"
+    );
+}
+
+#[test]
+fn npm_workspace_member_verifies_against_the_root_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        root,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+    );
+    write(
+        root,
+        "workspaces/config/package.json",
+        r#"{"name":"config"}"#,
+    );
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
+    );
+    // The member's install is hoisted to the root, so the receipt and the
+    // package it records live beside the root lock, not the member manifest.
+    write(
+        root,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/foo":{"version":"1.0.0"}}}"#,
+    );
+    write(
+        root,
+        "node_modules/foo/package.json",
+        r#"{"name":"foo","version":"1.0.0"}"#,
+    );
+    // A real install records the root lock, which is outside the member's own
+    // directory, as an absolute path. `--verify` must resolve it in place rather
+    // than joining it onto the member and reporting the present lock as missing.
+    let root_lock = root.join("package-lock.json");
+    let member_manifest = root.join("workspaces/config/package.json");
+    let osdk_lock = format!(
+        "schema = 4\n\n[deps.npm]\ninstaller = \"npm\"\nmanifest = \"package.json\"\n\
+         manifest_sha256 = \"{}\"\nrun = \"npm ci --ignore-scripts\"\n\n\
+         [deps.npm.native_lock]\nkind = \"package-lock\"\npath = \"{}\"\nsha256 = \"{}\"\n",
+        sha256_file(&member_manifest),
+        root_lock.to_string_lossy().replace('\\', "/"),
+        sha256_file(&root_lock),
+    );
+    write(root, "workspaces/config/osdk.lock", &osdk_lock);
+    let output = run(
+        root,
+        &root.join("workspaces/config"),
+        &[
+            "deps",
+            "//workspaces/config:npm",
+            "--verify",
+            "--no-install-tools",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("1 entries verified"), "{text}");
+    assert!(
+        text.contains("L1") && text.contains("matches osdk.lock"),
+        "{text}"
+    );
+    assert!(!text.contains("is missing"), "{text}");
+    assert!(!text.contains("ReceiptMissing"), "{text}");
+}
+
+/// A member's recorded root lock follows the checkout: a relative record moves
+/// with the project, and a legacy absolute record is re-anchored to the current
+/// ownership root instead of the checkout it was installed in.
+///
+/// Both separator spellings are exercised on every platform: a lock written on
+/// one side can be read on the other, and a `\` must not be treated as an
+/// ordinary character on Unix.
+#[test]
+fn npm_workspace_member_verify_follows_a_moved_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write(
+        &repo,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        &repo,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+    );
+    write(
+        &repo,
+        "workspaces/config/package.json",
+        r#"{"name":"config"}"#,
+    );
+    write(
+        &repo,
+        "osdk.toml",
+        "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
+    );
+    write(
+        &repo,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/foo":{"version":"1.0.0"}}}"#,
+    );
+    write(
+        &repo,
+        "node_modules/foo/package.json",
+        r#"{"name":"foo","version":"1.0.0"}"#,
+    );
+    let root_lock = repo.join("package-lock.json");
+    let member_manifest = repo.join("workspaces/config/package.json");
+    let lock_sha = sha256_file(&root_lock);
+    let forward_absolute = root_lock.to_string_lossy().replace('\\', "/");
+    let back_absolute = forward_absolute.replace('/', "\\");
+
+    let spellings = [
+        ("relative-forward", "../../package-lock.json".to_string()),
+        ("relative-backslash", r"..\..\package-lock.json".to_string()),
+        ("absolute-forward", forward_absolute),
+        ("absolute-backslash", back_absolute),
+    ];
+    for (index, (label, recorded)) in spellings.into_iter().enumerate() {
+        // `recorded` is the spelling the lock actually holds; a backslash must
+        // be escaped only for the TOML literal that carries it.
+        let osdk_lock = format!(
+            "schema = 4\n\n[deps.npm]\ninstaller = \"npm\"\nmanifest = \"package.json\"\n\
+             manifest_sha256 = \"{}\"\nrun = \"npm ci --ignore-scripts\"\n\n\
+             [deps.npm.native_lock]\nkind = \"package-lock\"\npath = \"{}\"\nsha256 = \"{}\"\n",
+            sha256_file(&member_manifest),
+            recorded.replace('\\', "\\\\"),
+            lock_sha,
+        );
+        write(&repo, "workspaces/config/osdk.lock", &osdk_lock);
+
+        // The old checkout disappears. A relative record still names the root
+        // lock in the moved tree; a legacy absolute record names the vanished
+        // checkout and must be re-anchored to the one this verify resolves.
+        let moved = temp.path().join(format!("moved-{index}"));
+        std::fs::rename(&repo, &moved).unwrap();
+        assert!(!repo.exists(), "the old checkout must be gone");
+
+        let output = run(
+            &moved,
+            &moved.join("workspaces/config"),
+            &[
+                "deps",
+                "//workspaces/config:npm",
+                "--verify",
+                "--no-install-tools",
+            ],
+        );
+        assert!(output.status.success(), "{label}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("matches osdk.lock"), "{label}: {text}");
+
+        // A changed root lock in the new checkout must fail: the point is to
+        // verify the current tree, not to accept anything that exists.
+        let moved_lock = moved.join("package-lock.json");
+        std::fs::write(&moved_lock, "{\"lockfileVersion\":2,\"packages\":{}}\n").unwrap();
+        let output = run(
+            &moved,
+            &moved.join("workspaces/config"),
+            &[
+                "deps",
+                "//workspaces/config:npm",
+                "--verify",
+                "--no-install-tools",
+            ],
+        );
+        assert!(!output.status.success(), "{label}: {output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("has changed since it was installed"),
+            "{label}: {text}"
+        );
+
+        // Restore and move back for the next separator spelling.
+        std::fs::write(
+            &moved_lock,
+            r#"{"name":"root","lockfileVersion":3,"packages":{}}"#,
+        )
+        .unwrap();
+        std::fs::rename(&moved, &repo).unwrap();
+    }
+}
+
+/// A moved checkout has no scope cache keyed by the new absolute root, so
+/// `--verify` must fall back to the member's own declared dependencies. The
+/// receipt describes whichever member installed last, not every member.
+#[test]
+fn npm_workspace_member_verify_after_a_move_checks_the_members_own_dependencies() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write(
+        &repo,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["workspaces/*"]}"#,
+    );
+    write(
+        &repo,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{},"node_modules/is-odd":{"version":"3.0.1"},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+    );
+    write(
+        &repo,
+        "workspaces/one/package.json",
+        r#"{"name":"one","dependencies":{"is-odd":"3.0.1"}}"#,
+    );
+    write(
+        &repo,
+        "workspaces/two/package.json",
+        r#"{"name":"two","dependencies":{"left-pad":"1.3.0"}}"#,
+    );
+    write(
+        &repo,
+        "osdk.toml",
+        "[deps]\nroots = ['workspaces/one', 'workspaces/two']\n[deps.npm]\n",
+    );
+    // The shared tree was last installed for `two`; `one`'s dependency was
+    // replaced by that install and the receipt no longer lists it.
+    write(
+        &repo,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+    );
+    write(
+        &repo,
+        "node_modules/left-pad/package.json",
+        r#"{"name":"left-pad","version":"1.3.0"}"#,
+    );
+
+    let moved = temp.path().join("moved");
+    std::fs::rename(&repo, &moved).unwrap();
+    assert!(!repo.exists(), "the old checkout must be gone");
+
+    let output = run(
+        &moved,
+        &moved.join("workspaces/one"),
+        &[
+            "deps",
+            "//workspaces/one:npm",
+            "--verify",
+            "--no-install-tools",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "the removed member must fail verification: {output:?}"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("node_modules/is-odd is missing"),
+        "verify must name the missing dependency: {text}"
+    );
+
+    let output = run(
+        &moved,
+        &moved.join("workspaces/two"),
+        &[
+            "deps",
+            "//workspaces/two:npm",
+            "--verify",
+            "--no-install-tools",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the member the receipt describes must pass: {output:?}"
+    );
+}
+
+/// Two members depending on the same name at different versions are distinct
+/// install locations in the workspace lock. After a sibling install replaced the
+/// tree and the checkout moved, the nested member must fail on its own missing
+/// copy instead of passing because a same-named directory exists at the root.
+#[test]
+fn npm_workspace_member_verify_distinguishes_same_named_dependencies_after_a_move() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    write(
+        &repo,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &repo,
+        "package-lock.json",
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{},"node_modules/shared":{"version":"1.0.0"},"packages/z-one/node_modules/shared":{"version":"2.0.0"}}}"#,
+    );
+    write(
+        &repo,
+        "packages/a-two/package.json",
+        r#"{"name":"a-two","dependencies":{"shared":"1.0.0"}}"#,
+    );
+    write(
+        &repo,
+        "packages/z-one/package.json",
+        r#"{"name":"z-one","dependencies":{"shared":"2.0.0"}}"#,
+    );
+    write(
+        &repo,
+        "osdk.toml",
+        "[deps]\nroots = ['packages/a-two', 'packages/z-one']\n[deps.npm]\n",
+    );
+    // `a-two` installed last: the shared tree keeps its hoisted `shared@1.0.0`
+    // and no longer holds `z-one`'s nested `shared@2.0.0`.
+    write(
+        &repo,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/shared":{"version":"1.0.0"}}}"#,
+    );
+    write(
+        &repo,
+        "node_modules/shared/package.json",
+        r#"{"name":"shared","version":"1.0.0"}"#,
+    );
+
+    let moved = temp.path().join("moved");
+    std::fs::rename(&repo, &moved).unwrap();
+    assert!(!repo.exists(), "the old checkout must be gone");
+
+    let output = run(
+        &moved,
+        &moved.join("packages/z-one"),
+        &[
+            "deps",
+            "//packages/z-one:npm",
+            "--verify",
+            "--no-install-tools",
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "z-one's nested copy was replaced by the sibling's version: {output:?}"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("packages/z-one/node_modules/shared is missing"),
+        "verify must name z-one's own install location: {text}"
+    );
+
+    let output = run(
+        &moved,
+        &moved.join("packages/a-two"),
+        &[
+            "deps",
+            "//packages/a-two:npm",
+            "--verify",
+            "--no-install-tools",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the member whose version is installed must pass: {output:?}"
+    );
+}
+
+/// A workspace dependency is a link to a member. Repointed at another member
+/// that still exists, the link is a directory and the locked target exists, so
+/// `--verify` has to read where the link resolves to tell it apart.
+#[test]
+fn npm_workspace_member_verify_rejects_a_link_repointed_at_another_member() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    let link_entry = r#"{"resolved":"packages/right","link":true}"#;
+    write(
+        root,
+        "package-lock.json",
+        &format!(
+            r#"{{"name":"root","lockfileVersion":3,"packages":{{"":{{}},"node_modules/shared":{link_entry},"packages/right":{{"name":"right","version":"1.0.0"}},"packages/wrong":{{"name":"wrong","version":"1.0.0"}}}}}}"#
+        ),
+    );
+    write(
+        root,
+        "packages/consumer/package.json",
+        r#"{"name":"consumer","dependencies":{"shared":"1.0.0"}}"#,
+    );
+    write(
+        root,
+        "packages/right/package.json",
+        r#"{"name":"right","version":"1.0.0"}"#,
+    );
+    write(
+        root,
+        "packages/wrong/package.json",
+        r#"{"name":"wrong","version":"1.0.0"}"#,
+    );
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots = ['packages/consumer']\n[deps.npm]\n",
+    );
+    // The last install recorded the same target as the lock.
+    write(
+        root,
+        "node_modules/.package-lock.json",
+        &format!(
+            r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/shared":{link_entry}}}}}"#
+        ),
+    );
+    let link = root.join("node_modules/shared");
+    let right = root.join("packages/right");
+    let wrong = root.join("packages/wrong");
+    osdk_core::store::dirlink::create(&right, &link).unwrap();
+    let verify = || {
+        run(
+            root,
+            &root.join("packages/consumer"),
+            &[
+                "deps",
+                "//packages/consumer:npm",
+                "--verify",
+                "--no-install-tools",
+            ],
+        )
+    };
+
+    let output = verify();
+    assert!(
+        output.status.success(),
+        "the link the lock describes must pass: {output:?}"
+    );
+
+    osdk_core::store::dirlink::retarget(&wrong, &link).unwrap();
+    let output = verify();
+    assert!(
+        !output.status.success(),
+        "a link to another member must fail verification: {output:?}"
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(
+            "node_modules/shared resolves to packages/wrong but was locked to packages/right"
+        ),
+        "verify must name the expected and the actual target: {text}"
+    );
+
+    osdk_core::store::dirlink::retarget(&right, &link).unwrap();
+    let output = verify();
+    assert!(
+        output.status.success(),
+        "the restored link must pass again: {output:?}"
+    );
+}
+
+#[test]
 fn uv_workspace_plan_uses_all_packages_and_records_member_manifests() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1323,7 +1947,11 @@ fn explicit_inheritance_has_same_deps_options_and_commands_from_root_or_child() 
         "apps/api/package.json",
         r#"{"packageManager":"npm@11.0.0"}"#,
     );
-    write(root,"osdk.toml","[tools]\nnode='24.19.0'\n[deps]\nroots=['apps/*']\n[deps.npm]\noutputs=['node_modules']\nenv={A='1',B='1'}\n");
+    write(
+        root,
+        "osdk.toml",
+        "[tools]\nnode='24.19.0'\n[deps]\nroots=['apps/*']\n[deps.npm]\noutputs=['node_modules']\nenv={A='1',B='1'}\n",
+    );
     write(
         root,
         "apps/api/osdk.toml",
@@ -1379,7 +2007,11 @@ fn trusting_leaf_does_not_trust_inherited_executable_config() {
 fn inherited_tasks_keep_declaring_file_paths_in_root_and_child_calls() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write(root,"osdk.toml","[task]\nroots=['child']\n[tasks.shared]\nlua='write(\"marker\", \"done\"); return 0'\ndir='scripts'\n");
+    write(
+        root,
+        "osdk.toml",
+        "[task]\nroots=['child']\n[tasks.shared]\nlua='write(\"marker\", \"done\"); return 0'\ndir='scripts'\n",
+    );
     write(
         root,
         "child/osdk.toml",
@@ -1486,7 +2118,11 @@ fn execution_keeps_secrets_but_explain_lock_and_state_do_not_and_failure_is_not_
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(root, "input", "manifest");
-    write(root, "osdk.toml", "[deps.private]\nsources=['input']\noutputs=['received']\nenv={API_TOKEN='credential-sentinel-9382'}\nrun=['sh','-c','printf %s \"$API_TOKEN\" > received; echo call >> calls']\n");
+    write(
+        root,
+        "osdk.toml",
+        "[deps.private]\nsources=['input']\noutputs=['received']\nenv={API_TOKEN='credential-sentinel-9382'}\nrun=['sh','-c','printf %s \"$API_TOKEN\" > received; echo call >> calls']\n",
+    );
     let invoke = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_osdk"))
             .args(args)
@@ -1549,7 +2185,11 @@ fn execution_keeps_secrets_but_explain_lock_and_state_do_not_and_failure_is_not_
 fn canonical_sources_inherit_replace_and_clear_and_unknown_fields_fail() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    write(root, "osdk.toml", "[registries.python]\ndefault='https://default.example/simple/'\nindexes=['https://first.example/simple/']\n[settings.precedence]\ntools='native'\npackages='osdk'\n");
+    write(
+        root,
+        "osdk.toml",
+        "[registries.python]\ndefault='https://default.example/simple/'\nindexes=['https://first.example/simple/']\n[settings.precedence]\ntools='native'\npackages='osdk'\n",
+    );
     write(
         root,
         "child/osdk.toml",
@@ -1635,7 +2275,15 @@ fn local_child_verification_reads_its_own_lock() {
             r#"{"lockfileVersion":3,"packages":{}}"#,
         );
     }
-    write(root, "a/osdk.lock", &format!("schema=4\n[deps.npm]\ninstaller='npm'\nmanifest='package.json'\nmanifest_sha256='{}'\nrun='npm install'\n[deps.npm.native_lock]\nkind='package-lock'\npath='package-lock.json'\nsha256='{}'\n", "00".repeat(32), "00".repeat(32)));
+    write(
+        root,
+        "a/osdk.lock",
+        &format!(
+            "schema=4\n[deps.npm]\ninstaller='npm'\nmanifest='package.json'\nmanifest_sha256='{}'\nrun='npm install'\n[deps.npm.native_lock]\nkind='package-lock'\npath='package-lock.json'\nsha256='{}'\n",
+            "00".repeat(32),
+            "00".repeat(32)
+        ),
+    );
     let output = run(root, root, &["deps", "--verify", "--filter", "a"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(

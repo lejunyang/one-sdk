@@ -233,9 +233,17 @@ run = "bun --bun run build"
 run = "jscpd --config .jscpd.json crates"
 description = "Copy-paste duplication guard (Rust jscpd), gated at the .jscpd.json threshold"
 
+[tasks.deps-monorepo-selftest]
+description = "Prove the deps monorepo live recorder and inventory comparison go red on known-bad samples"
+# The live check's receipts only mean something if its checks fail when they
+# should. This runs before every live run, so a regression in the success gate,
+# the timeout record or the process-tree cleanup turns the entry red by itself.
+depends = ["build"]
+run = "python scripts/test-deps-monorepo.py --self-test"
+
 [tasks.deps-monorepo-live]
 description = "Real small npm/pnpm/uv closures, workspaces, inheritance and failure paths (opt-in live check)"
-depends = ["build"]
+depends = ["build", "deps-monorepo-selftest"]
 run = "python scripts/test-deps-monorepo.py"
 
 [tasks.package-source-native]

@@ -173,7 +173,16 @@ def main():
         root = Path(tmp)
         home = root / 'home'
         home.mkdir()
-        env = {key: value for key, value in os.environ.items() if not key.upper().startswith(('NPM_', 'PNPM_', 'YARN_', 'BUN_', 'UV_', 'PIP_', 'OSDK_', 'XDG_'))}
+        # Strip the ecosystem's own settings so the native tool sees the fixture
+        # values only. Keep osdk's install/config locations: when the task entry
+        # runs this script through `osdk run`, the `bun` on PATH is osdk's shim
+        # and needs them to find the selected install. None of npm/pnpm/bun/uv
+        # read these, so the native behaviour under test is unchanged.
+        keep_osdk = ('OSDK_CONFIG_DIR', 'OSDK_DATA_DIR', 'OSDK_CACHE_DIR',
+                     'OSDK_STORE_DIR', 'OSDK_INSTALL_DIR')
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith(('NPM_', 'PNPM_', 'YARN_', 'BUN_', 'UV_', 'PIP_', 'XDG_'))
+               and (key in keep_osdk or not key.upper().startswith('OSDK_'))}
         env.update(HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home / '.config'), NPM_CONFIG_CACHE=str(root / 'npm-cache'), UV_CACHE_DIR=str(root / 'uv-cache'), UV_PYTHON_DOWNLOADS='never')
         requests = []
         package = io.BytesIO()
