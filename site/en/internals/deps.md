@@ -720,7 +720,8 @@ back to `.npmrc` or the default); only an explicit `.npmrc omit=` overrides the
 `NODE_ENV` default. The user `.npmrc` location comes from that same effective
 environment: a `npm_config_userconfig`, `HOME` or `USERPROFILE` declared in
 `[deps].env` replaces the inherited one, so execution, the ownership-root
-fingerprint and `--verify` read one config file. A relative path is resolved
+fingerprint and `--verify` read one config file. Windows treats `UserProfile`
+and `USERPROFILE` as the same variable. Unix distinguishes them. A relative path is resolved
 against the npm child's working directory (the member directory when a member
 is selected), so these checks read the file npm itself reads. Planning
 replaces a relative value with the absolute file it reaches from that

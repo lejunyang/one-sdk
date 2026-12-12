@@ -563,6 +563,7 @@ pnpm 成员其他安装器锁豁免）不变：祖先锁只进入规划期，不
 `.npmrc` 里显式的 `omit=` 才是能压过 `NODE_ENV` 默认值的覆写。用户级 `.npmrc` 的
 位置也取自这份有效环境：`[deps].env` 声明的 `npm_config_userconfig`、`HOME` 或
 `USERPROFILE` 会覆盖继承值，安装、归属根指纹和 `--verify` 因此读同一个配置文件。
+Windows 上 `UserProfile` 和 `USERPROFILE` 表示同一变量，Unix 则区分大小写。
 相对路径按 npm 子进程的工作目录解析（选中成员时是成员目录），读的就是 npm 实际读取
 的文件。规划时就把相对值换成它从该目录落到的绝对路径，之后的同组比较、指纹、`--verify`
 和实际执行都用这一个路径。否则继承的旧配置会让缺失的开发依赖在 `--verify` 里被当作

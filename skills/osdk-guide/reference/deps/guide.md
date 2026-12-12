@@ -63,7 +63,8 @@ npm 工作区成员在锁的归属上同理，但安装范围不扩大：成员�
 也一样，升级后第一次在根目录运行会重装一次）。执行配置包含 npm 实际生效的
 omit 策略（继承的 `NODE_ENV`、`npm_config_omit`/`production`/`include`/`only` 叠加 `[deps].env`
 和 `.npmrc`，按 npm 的覆盖顺序得出是否省略 `devDependencies`；用户级 `.npmrc` 的位置也按这份
-有效环境解析，`[deps].env` 的 `npm_config_userconfig`/`HOME` 会覆盖继承值，相对路径按 npm
+有效环境解析，`[deps].env` 的 `npm_config_userconfig`、`HOME` 或 `USERPROFILE` 会覆盖继承值。
+Windows 上 `UserProfile` 与 `USERPROFILE` 同名，Unix 上区分大小写。相对路径按 npm
 子进程的工作目录解析并换成绝对路径；同一次选中的多个成员写了同一个相对值却落到不同文件时，
 合并安装报错并点名这两个文件，落到同一文件则可以合并），所以设置或取消
 `NODE_ENV=production` 都会重装，不会把省略了开发依赖的旧树当成最新。`--verify` 在缓存缺失（如

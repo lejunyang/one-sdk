@@ -827,8 +827,8 @@ fn ensure_group_settings_match(
     Ok(())
 }
 
-/// npm config keys are case-insensitive even on Unix. Other keys retain
-/// their spelling because lifecycle scripts can read them directly.
+/// Match keys as the child sees them, including npm's case-insensitive
+/// config keys on Unix.
 fn grouped_environment(env: &BTreeMap<String, String>) -> BTreeMap<String, &str> {
     env.iter()
         .map(|(key, value)| (canonical_npm_key(key), value.as_str()))
@@ -2491,12 +2491,14 @@ fn effective_npm_environment(
     env
 }
 
-/// The key npm actually consults. `npm_config_*` is case-insensitive and
-/// lowercased by npm's loader; `NODE_ENV`, `HOME` and `USERPROFILE` keep their
-/// spelling because npm and the OS read those exactly.
+/// npm lowercases its config keys on every platform. Windows also treats
+/// other environment names case-insensitively, so a declared `UserProfile`
+/// must override an inherited `USERPROFILE` before anchoring its path.
 fn canonical_npm_key(key: &str) -> String {
     if key.to_ascii_lowercase().starts_with("npm_config_") {
         key.to_ascii_lowercase()
+    } else if cfg!(windows) {
+        key.to_ascii_uppercase()
     } else {
         key.to_string()
     }
@@ -3328,6 +3330,14 @@ mod tests {
         assert_eq!(env.get("npm_config_omit").map(String::as_str), Some(""));
         assert_eq!(env.get("HOME").map(String::as_str), Some("/declared/home"));
         assert!(!env.contains_key("UNRELATED"));
+
+        let declared = BTreeMap::from([("Node_Env".to_owned(), String::new())]);
+        let inherited = [("NODE_ENV".to_owned(), "production".to_owned())];
+        let env = super::effective_npm_environment(inherited.into_iter(), &declared);
+        assert_eq!(
+            env["NODE_ENV"],
+            if cfg!(windows) { "" } else { "production" }
+        );
     }
 
     /// The child's `npm ci` gets `plan.env` over the inherited environment. The

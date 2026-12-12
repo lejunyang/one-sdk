@@ -1460,6 +1460,41 @@ env = {NPM_CONFIG_USERCONFIG = "../../apps/./policy.npmrc"}
         assert!(stdout.contains("--workspace=apps/one"), "{stdout}");
         assert!(stdout.contains("--workspace=packages/two"), "{stdout}");
     }
+    // A mixed-case declaration names the real home variable only on Windows.
+    // Resolve it before grouping, even when both members use the same spelling.
+    for key in ["UserProfile", "Home"] {
+        let mut config = String::new();
+        for member in ["apps/one", "packages/two"] {
+            config.push_str(&format!(
+                "[deps.projects.'{member}'.npm]\nenv = {{ {key} = '../home' }}\n"
+            ));
+        }
+        write(root, "osdk.toml", &config);
+        for [one, two] in selections {
+            let output = run(
+                root,
+                root,
+                &["deps", one, two, "--dry-run", "--no-install-tools"],
+            );
+            if cfg!(windows) {
+                let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+                assert!(!output.status.success(), "{output:?}");
+                assert!(stderr.contains("npm config location"), "{stderr}");
+                assert!(
+                    stderr.contains("apps/home") && stderr.contains("packages/home"),
+                    "{stderr}"
+                );
+            } else {
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout)
+                        .matches("would run in")
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
     // An inherited relative value is as relative for npm as a declared one.
     // With nothing declared, each member still reads the file its own
     // directory reaches, so the group must refuse the same way.
