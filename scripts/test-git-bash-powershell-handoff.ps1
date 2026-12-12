@@ -26,7 +26,9 @@ $names = @('HOME', 'USERPROFILE', 'OSDK_TASK', 'OSDK_TASK_NAME', 'OSDK_TASK_ROOT
 $names += @(Get-ChildItem Env: | Where-Object Name -Like 'OSDK_ORIG_*' | ForEach-Object Name)
 foreach ($name in ($names | Select-Object -Unique)) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-    [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    # PowerShell can coerce $null to an empty string. Bash checks whether
+    # OSDK_ORIGINAL_PATH_SET exists, so even an empty marker restores PATH.
+    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
 }
 try {
     foreach ($kind in @('data', 'config', 'cache', 'store', 'install')) {
@@ -179,6 +181,7 @@ cli=$1; pwsh=$2; child=$3; mode=$4
 a=$5; b=$6; shims_win=$7; gobin_win=$8; left_win=$9; middle_win=${10}; right_win=${11}; scenario=${12}
 shims=$(msys_path "$shims_win"); gobin=$(msys_path "$gobin_win")
 left=$(msys_path "$left_win"); middle=$(msys_path "$middle_win"); right=$(msys_path "$right_win")
+test -z "${OSDK_ORIGINAL_PATH_SET+x}"
 cd "$a"
 eval "$("$cli" --offline activate bash)"
 if [ "$scenario" = deleted-directory ]; then
@@ -224,7 +227,11 @@ test "$(command -v go)" = "$shims/go"
 }
 finally {
     foreach ($name in $original.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+        if ($null -eq $original[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $original[$name], 'Process')
+        }
     }
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
