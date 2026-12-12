@@ -399,6 +399,18 @@ pub struct TaskEnv {
 }
 
 impl TaskEnv {
+    fn path(
+        &self,
+        ambient: &str,
+    ) -> std::result::Result<std::ffi::OsString, std::env::JoinPathsError> {
+        std::env::join_paths(
+            self.path_prepend
+                .iter()
+                .cloned()
+                .chain(std::env::split_paths(ambient)),
+        )
+    }
+
     /// Apply this environment plus the task's own vars to a command.
     ///
     /// Order matters: the activation delta goes on first, the task's `env` last,
@@ -417,13 +429,18 @@ impl TaskEnv {
         // Set even with nothing to prepend: `current_path` is the inherited
         // PATH without an outer activation's entries, which the child would
         // otherwise inherit.
-        let mut entries: Vec<PathBuf> = self.path_prepend.clone();
-        entries.extend(std::env::split_paths(current_path));
-        if let Ok(joined) = std::env::join_paths(entries) {
-            command.env("PATH", joined);
+        let path = self.path(current_path);
+        if let Ok(path) = &path {
+            command.env("PATH", path);
         }
         for (key, value) in &task.env {
             command.env(key, value);
+        }
+        let custom_path = task.env.keys().any(|key| super::is_path_key(key));
+        if custom_path {
+            crate::execution::clear_path_record(command);
+        } else if let Ok(path) = path {
+            crate::execution::apply_path_record(command, &path, self.path_prepend.len());
         }
         command.env(TASK_MARKER, "1");
         command.env(TASK_NAME_VAR, name);
@@ -555,10 +572,18 @@ impl Spawner for ProcessSpawner {
         }
         let arguments = self.arguments_for(task).cloned().unwrap_or_default();
         env.extend(arguments.env_vars());
-        let mut entries = self.env.path_prepend.clone();
-        entries.extend(std::env::split_paths(&self.base_path));
-        if let Ok(joined) = std::env::join_paths(entries) {
-            env.insert("PATH".into(), joined.to_string_lossy().to_string());
+        if let Ok(path) = self.env.path(&self.base_path) {
+            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+            crate::execution::clear_mapped_path_record(&mut env);
+            if let Some(record) =
+                crate::execution::path_prefix_record(&path, self.env.path_prepend.len())
+            {
+                env.extend(
+                    record
+                        .into_iter()
+                        .map(|(key, value)| (key.into(), value.to_string_lossy().into_owned())),
+                );
+            }
         }
         env.insert(TASK_MARKER.into(), "1".into());
         env.insert(TASK_NAME_VAR.into(), task.to_string());

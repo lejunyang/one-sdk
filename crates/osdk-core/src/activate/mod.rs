@@ -992,102 +992,169 @@ pub fn env_assignments(
     Ok(vars)
 }
 
-/// Replace the PATH entries the previous hook added, and nothing else.
-///
-/// The hook used to rebuild PATH from a copy captured at first activation
-/// (`OSDK_ORIGINAL_PATH`). Every later prompt then threw away whatever had
-/// changed since: a Python venv activated in the shell, a directory the user
-/// prepended, an entry an IDE added for the terminal it spawned. Only the
-/// entries osdk itself wrote are osdk's to replace, so they are recorded in
-/// `OSDK_ADDED_PATH` and the new set goes where the old one was -- a venv
-/// activated after osdk stays in front of osdk's Python. With nothing recorded
-/// (first activation) the new set is prepended.
-///
-/// An empty `paths` removes osdk's entries, which is also what deactivation
-/// does. A session activated by an older osdk is migrated by restoring its
-/// captured PATH once.
+/// Git Bash and other POSIX shells on Windows receive PATH in MSYS spelling,
+/// but a native child process leaves the insertion record in Windows spelling.
+fn render_native_path_record(shell: Shell) -> Option<String> {
+    use crate::execution::added_path_entries;
+
+    if !cfg!(windows)
+        || shell == Shell::Powershell
+        || std::env::var_os("OSDK_ORIGINAL_PATH_SET").is_some()
+    {
+        return None;
+    }
+    let added = std::env::var("OSDK_ADDED_PATH").ok()?;
+    if added.starts_with('/') {
+        return None;
+    }
+    let marker = std::env::var("OSDK_ADDED_PATH_MATCH").ok()?;
+    let entries = added_path_entries(added.as_ref());
+    let quoted_entries = entries
+        .iter()
+        .map(|entry| {
+            Some(shell_quote(
+                shell,
+                &posix_path(entry.to_str()?.trim_matches('"')),
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let added = shell_quote(shell, &added);
+    let marker = shell_quote(shell, &marker);
+    match shell {
+        Shell::Bash | Shell::Zsh => {
+            let replacement = quoted_entries.join(":");
+            Some(format!(
+                r#"    if [ "$_osdk_old" = {added} ] && [ "$_osdk_marker" = {marker} ]; then
+      _osdk_old={replacement}
+    fi"#
+            ))
+        }
+        Shell::Fish => {
+            let replacement = quoted_entries.join(" ");
+            Some(format!(
+                r#"  if test "$OSDK_ADDED_PATH" = {added}; and test "$OSDK_ADDED_PATH_MATCH" = {marker}
+    set old {replacement}
+  end"#
+            ))
+        }
+        Shell::Powershell => None,
+    }
+}
+
+/// Replace the contiguous PATH segment inserted by the previous hook.
+/// `OSDK_ADDED_PATH_MATCH` records its ordinal and the total number of
+/// matches. See `execution::ambient_path` for the native reader of this record.
 fn render_path_update(shell: Shell, paths: &[PathBuf], out: &mut String) {
+    let inherited = render_native_path_record(shell).unwrap_or_default();
+    let posix_paths = || {
+        paths
+            .iter()
+            .map(|path| posix_path(&path.display().to_string()))
+    };
     match shell {
         Shell::Fish => {
-            out.push_str(
-                "if set -q OSDK_ORIGINAL_PATH_SET\n  set -gx PATH $OSDK_ORIGINAL_PATH\n  set -e OSDK_ORIGINAL_PATH OSDK_ORIGINAL_PATH_SET; or true\nend\n",
-            );
-            out.push_str("set -l __osdk_new");
-            for path in paths {
+            out.push_str("begin\n  set -l __osdk_new");
+            for path in posix_paths() {
                 out.push(' ');
-                out.push_str(&shell_quote(shell, &path.display().to_string()));
+                out.push_str(&shell_quote(shell, &path));
             }
+            out.push('\n');
+            let comparison = if cfg!(windows) {
+                r#"      for value in comparable before segment
+        set $value (string lower -- (string replace -a -- '\\' / "$$value" | string collect) | string collect)
+      end"#
+            } else {
+                ""
+            };
             out.push_str(
-                "\nset -l __osdk_out\nset -l __osdk_put 0\nfor __osdk_p in $PATH\n  if test -n \"$__osdk_p\"; and set -q OSDK_ADDED_PATH; and contains -- $__osdk_p $OSDK_ADDED_PATH\n    if test $__osdk_put = 0\n      set __osdk_put 1\n      set -a __osdk_out $__osdk_new\n    end\n    continue\n  end\n  set -a __osdk_out $__osdk_p\nend\nif test $__osdk_put = 0\n  set __osdk_out $__osdk_new $__osdk_out\nend\nset -gx PATH $__osdk_out\nif set -q __osdk_new[1]\n  set -gx OSDK_ADDED_PATH $__osdk_new\nelse\n  set -e OSDK_ADDED_PATH; or true\nend\nset -e __osdk_new __osdk_out __osdk_put __osdk_p; or true\n",
+                &include_str!("path-update.fish")
+                    .replace("@@OSDK_PATH_COMPARE@@", comparison)
+                    .replace(
+                        "@@OSDK_PATH_RESTORE@@",
+                        include_str!("path-restore.fish").trim_end(),
+                    )
+                    .replace("@@OSDK_PATH_INHERITED@@", &inherited),
             );
         }
         Shell::Powershell => {
-            out.push_str(
-                "if (Test-Path Env:OSDK_ORIGINAL_PATH_SET) { $env:PATH = $env:OSDK_ORIGINAL_PATH; Remove-Item Env:OSDK_ORIGINAL_PATH,Env:OSDK_ORIGINAL_PATH_SET -ErrorAction SilentlyContinue }\n",
-            );
             let quoted = paths
                 .iter()
                 .map(|path| powershell_quote(&path.display().to_string()))
                 .collect::<Vec<_>>()
                 .join(",");
-            out.push_str(&format!("$osdkNewPath = [string[]]@({quoted})\n"));
-            out.push_str(concat!(
-                "$osdkSeparator = [IO.Path]::PathSeparator\n",
-                "$osdkOldPath = [string[]]@()\n",
-                "if (Test-Path Env:OSDK_ADDED_PATH) { $osdkOldPath = [string[]]@($env:OSDK_ADDED_PATH.Split($osdkSeparator) | Where-Object { $_ }) }\n",
-                "$osdkPathOut = [System.Collections.Generic.List[string]]::new()\n",
-                "$osdkPathPut = $false\n",
-                // Every entry of the user's PATH is kept exactly, empty ones
-                // included; only an empty PATH contributes none.
-                "foreach ($osdkPathEntry in $(if ($env:PATH) { $env:PATH.Split($osdkSeparator) } else { @() })) {\n",
-                "  if ($osdkPathEntry -and ($osdkOldPath -contains $osdkPathEntry)) {\n",
-                "    if (-not $osdkPathPut) { $osdkPathPut = $true; $osdkPathOut.AddRange($osdkNewPath) }\n",
-                "    continue\n",
-                "  }\n",
-                "  $osdkPathOut.Add($osdkPathEntry)\n",
-                "}\n",
-                "if (-not $osdkPathPut) { $osdkPathOut.InsertRange(0, $osdkNewPath) }\n",
-                "$env:PATH = $osdkPathOut -join $osdkSeparator\n",
-                "if ($osdkNewPath.Count) { $env:OSDK_ADDED_PATH = $osdkNewPath -join $osdkSeparator } else { Remove-Item Env:OSDK_ADDED_PATH -ErrorAction SilentlyContinue }\n",
-                "Remove-Variable osdkNewPath,osdkSeparator,osdkOldPath,osdkPathOut,osdkPathPut,osdkPathEntry -ErrorAction SilentlyContinue\n",
-            ));
+            out.push_str("& {\n");
+            out.push_str(include_str!("path-update.ps1"));
+            out.push_str(&format!("}} @({quoted})\n"));
         }
-        _ => {
-            out.push_str(
-                "if [ -n \"${OSDK_ORIGINAL_PATH_SET+x}\" ]; then export PATH=\"$OSDK_ORIGINAL_PATH\"; unset OSDK_ORIGINAL_PATH OSDK_ORIGINAL_PATH_SET; fi\n",
-            );
-            let joined = paths
-                .iter()
-                .map(|path| posix_path(&path.display().to_string()))
-                .collect::<Vec<_>>()
-                .join(":");
-            out.push_str(&format!("_osdk_new={}\n", shell_quote(shell, &joined)));
-            // The only per-shell difference: splitting PATH on ':' without
-            // pathname expansion.
-            if shell == Shell::Zsh {
-                out.push_str("_osdk_parts=(\"${(@s.:.)PATH}\")\n");
+        Shell::Bash | Shell::Zsh => {
+            let (options, split) = if shell == Shell::Bash {
+                // With IFS=: this splits only on colons. Disable globbing
+                // around the expansion so each field stays literal.
+                (
+                    "  local _osdk_shell_flags=$-",
+                    r#"        set -f
+        _osdk_entries=( $_osdk_compare )
+        case $_osdk_shell_flags in *f*) ;; *) set +f ;; esac"#,
+                )
             } else {
-                out.push_str("IFS=: read -r -a _osdk_parts <<< \"$PATH\"\n");
-            }
-            out.push_str(concat!(
-                "_osdk_old=\":${OSDK_ADDED_PATH-}:\"\n",
-                "_osdk_out=\n",
-                "_osdk_put=\n",
-                // Bash 3.2 treats an empty array as unset under nounset.
-                "for _osdk_p in ${_osdk_parts[@]+\"${_osdk_parts[@]}\"}; do\n",
-                "  if [ -n \"$_osdk_p\" ] && [ -n \"${OSDK_ADDED_PATH-}\" ]; then\n",
-                "    case \"$_osdk_old\" in\n",
-                "      *\":$_osdk_p:\"*)\n",
-                "        if [ -z \"$_osdk_put\" ]; then _osdk_put=1; [ -n \"$_osdk_new\" ] && _osdk_out=\"$_osdk_out:$_osdk_new\"; fi\n",
-                "        continue ;;\n",
-                "    esac\n",
-                "  fi\n",
-                "  _osdk_out=\"$_osdk_out:$_osdk_p\"\n",
-                "done\n",
-                "if [ -z \"$_osdk_put\" ] && [ -n \"$_osdk_new\" ]; then _osdk_out=\":$_osdk_new$_osdk_out\"; fi\n",
-                "export PATH=\"${_osdk_out#:}\"\n",
-                "if [ -n \"$_osdk_new\" ]; then export OSDK_ADDED_PATH=\"$_osdk_new\"; else unset OSDK_ADDED_PATH; fi\n",
-                "unset _osdk_new _osdk_parts _osdk_old _osdk_out _osdk_put _osdk_p\n",
+                (
+                    "  setopt localoptions ksharrays",
+                    r#"        _osdk_entries=("${(@s/:/)_osdk_compare}")"#,
+                )
+            };
+            let comparison = if cfg!(windows) {
+                match shell {
+                    Shell::Bash => {
+                        r#"    _osdk_compare=${_osdk_compare//\\//}
+    _osdk_compare=${_osdk_compare,,}
+    _osdk_needle=${_osdk_needle//\\//}
+    _osdk_needle=${_osdk_needle,,}"#
+                    }
+                    Shell::Zsh => {
+                        r#"    _osdk_compare=${_osdk_compare//\\//}
+    _osdk_compare=${(L)_osdk_compare}
+    _osdk_needle=${_osdk_needle//\\//}
+    _osdk_needle=${(L)_osdk_needle}"#
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                ""
+            };
+            let (move_entries, assign, remove_helpers) = if shell == Shell::Zsh {
+                out.push_str(include_str!("path-move.zsh"));
+                (
+                    r#"      if [[ ${(t)PATH} == *-unique-* || ${(t)path} == *-unique-* ]]; then
+        _osdk_move_unique_path
+      fi"#,
+                    // Assign via the tied array if only the scalar has -U.
+                    // The array can represent restored duplicates in that case.
+                    r#"    if [[ ${(t)PATH} == *-unique-* && ${(t)path} != *-unique-* ]]; then
+      _osdk_compare=$_osdk_path.
+      _osdk_entries=("${(@s/:/)_osdk_compare}")
+      path=("${_osdk_entries[@]:0:$(( ${#_osdk_entries[@]} - 1 ))}")
+    else
+      PATH="${_osdk_path%:}"
+    fi"#,
+                    " _osdk_move_unique_path",
+                )
+            } else {
+                ("", r#"    PATH="${_osdk_path%:}""#, "")
+            };
+            out.push_str(include_str!("path-restore.sh"));
+            out.push_str(
+                &include_str!("path-update.sh")
+                    .replace("@@OSDK_PATH_OPTIONS@@", options)
+                    .replace("@@OSDK_PATH_COMPARE@@", comparison)
+                    .replace("@@OSDK_PATH_SPLIT@@", split)
+                    .replace("@@OSDK_PATH_MOVE@@", move_entries)
+                    .replace("@@OSDK_PATH_ASSIGN@@", assign)
+                    .replace("@@OSDK_PATH_INHERITED@@", &inherited),
+            );
+            let joined = posix_paths().collect::<Vec<_>>().join(":");
+            out.push_str(&format!(
+                "_osdk_update_path {}\nunset -f _osdk_update_path _osdk_restore_moved_path{remove_helpers}\n",
+                shell_quote(shell, &joined)
             ));
         }
     }
@@ -1103,13 +1170,13 @@ fn render_path_update(shell: Shell, paths: &[PathBuf], out: &mut String) {
 /// error and every managed tool silently disappears from `$PATH`. See
 /// docs/bugs/005.
 ///
-/// This applies to `` only, and deliberately not to the managed variables
-/// (`CARGO_HOME`, `GOCACHE`, `JAVA_HOME`, ...). `` is parsed by the shell
+/// This applies to PATH only, and deliberately not to the managed variables
+/// (`CARGO_HOME`, `GOCACHE`, `JAVA_HOME`, ...). PATH is parsed by the shell
 /// itself, so it must speak the shell's dialect; those variables are read by
 /// native Windows executables (`cargo.exe`, `go.exe`, the JVM launcher), which
 /// understand `C:\dir` and not `/c/dir`. Converting them would break the very
 /// tools this function exists to make reachable.
-fn posix_path(path: &str) -> String {
+pub(crate) fn posix_path(path: &str) -> String {
     #[cfg(not(windows))]
     {
         path.to_string()
@@ -1345,7 +1412,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_literals_round_trip_through_pwsh() {
-        let Some(pwsh) = locate_pwsh() else {
+        let Some(mut pwsh) = test_shell(Shell::Powershell) else {
             eprintln!("skipping: no pwsh on PATH");
             return;
         };
@@ -1354,7 +1421,7 @@ mod tests {
             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write({})",
             powershell_quote(value)
         );
-        let output = std::process::Command::new(pwsh)
+        let output = pwsh
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .output()
             .expect("spawn pwsh");
@@ -1632,17 +1699,35 @@ mod tests {
     /// Skipped, not silently passed, when no `pwsh` is on PATH: a check that
     /// cannot run must not report success.
     #[test]
-    #[cfg(windows)]
     fn powershell_snippets_survive_strict_mode() {
-        let Some(pwsh) = locate_pwsh() else {
+        let Some(pwsh) = test_shell(Shell::Powershell) else {
             eprintln!("skipping: no pwsh on PATH to execute the rendered snippets");
             return;
         };
 
-        // A prompt function is deliberately absent here: that is the fresh-shell
-        // case, and it is the branch that reads the capture variable first.
+        // Each process starts with a user prompt and no captured prompt.
         let activation = activation_script(Shell::Powershell, "osdk");
         let deactivation = deactivation_script(Shell::Powershell);
+        let (shim, original_path) = if cfg!(windows) {
+            (
+                r"X:\osdk strict mode\shims",
+                r"X:\strict mode\before;Y:\strict mode\after",
+            )
+        } else {
+            (
+                "/osdk strict mode/shims",
+                "/strict mode/before:/strict mode/after",
+            )
+        };
+        let original_path = powershell_quote(original_path);
+        let hook = powershell_quote(&render_hook_env(
+            Shell::Powershell,
+            &EnvDelta {
+                path_prepend: vec![shim.into()],
+                set_vars: BTreeMap::new(),
+                unset_vars: Vec::new(),
+            },
+        ));
         for (label, snippet) in [
             ("activation", activation.clone()),
             ("deactivation", deactivation.clone()),
@@ -1654,18 +1739,34 @@ mod tests {
                 format!("{activation}\n{deactivation}"),
             ),
         ] {
+            let expected_path = if matches!(label, "activation" | "activation twice") {
+                format!(
+                    "{} + [IO.Path]::PathSeparator + $originalPath",
+                    powershell_quote(shim)
+                )
+            } else {
+                "$originalPath".into()
+            };
             let program = format!(
                 "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n\
-                 function global:prompt {{ 'probe> ' }}\n{snippet}\n\
+                 if (Test-Path Variable:IsWindows) {{ Remove-Variable -Name IsWindows -Force }}\n\
+                 if (Test-Path Variable:IsWindows) {{ throw 'IsWindows should be absent' }}\n\
+                 $originalPath = {original_path}\n$env:PATH = $originalPath\n\
+                 function osdk {{ {hook} }}\nfunction global:prompt {{ 'probe> ' }}\n{snippet}\n\
                  if (-not (prompt)) {{ throw 'prompt returned nothing' }}\n\
+                 if ($env:PATH -cne ({expected_path})) {{ throw 'activation PATH did not match' }}\n\
                  if ('{label}' -eq 'activation then deactivation' -and (Test-Path Function:global:Invoke-OsdkHook)) {{ throw 'global hook was not removed' }}\n\
                  Write-Output 'STRICT_MODE_OK'\n"
             );
-            let output = run_shell_script(
-                &mut std::process::Command::new(&pwsh),
-                Shell::Powershell,
-                &program,
-            );
+            let mut command = std::process::Command::new(pwsh.get_program());
+            command
+                // Start a fresh activation even inside a task or an activated shell.
+                .env_remove("OSDK_TASK")
+                .env_remove("OSDK_TASK_NAME")
+                .env_remove("OSDK_TASK_ROOT")
+                .env_remove("OSDK_MANAGED_ENV");
+            crate::execution::clear_path_record(&mut command);
+            let output = run_shell_script(&mut command, Shell::Powershell, &program);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -1674,45 +1775,143 @@ mod tests {
                  (status={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 output.status.code()
             );
+            eprintln!("verified {label} in PowerShell StrictMode without IsWindows");
         }
     }
 
-    /// Locate PowerShell 7 for [`powershell_snippets_survive_strict_mode`].
-    ///
-    /// Only `pwsh` counts. Windows PowerShell 5 differs in StrictMode details and
-    /// would make this check answer a question about a different interpreter than
-    /// the one the project's own scripts run under.
-    #[cfg(windows)]
-    fn locate_pwsh() -> Option<std::path::PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("pwsh.exe"))
-            .find(|candidate| candidate.is_file())
+    /// Git Bash records an MSYS colon-separated segment. MSYS converts PATH
+    /// when it launches a native child but passes that record through as is,
+    /// so PowerShell must read it the way `added_path_entries` does.
+    #[test]
+    fn powershell_withdraws_the_segment_recorded_by_git_bash() {
+        let Some(mut command) = test_shell(Shell::Powershell) else {
+            eprintln!("skipping: no pwsh on PATH to execute the rendered snippets");
+            return;
+        };
+        let shim = r"C:\osdk\shims";
+        let tool = r"C:\osdk\go\bin";
+        let original = r"C:\before;C:\osdk\shims;C:\after";
+        // The persistent shim stays where it was, behind the inserted segment.
+        let active = r"C:\osdk\shims;C:\osdk\go\bin;C:\before;C:\osdk\shims;C:\after";
+        let delta = |paths: &[&str]| EnvDelta {
+            path_prepend: paths.iter().map(PathBuf::from).collect(),
+            set_vars: BTreeMap::new(),
+            unset_vars: Vec::new(),
+        };
+        let hook = |paths: &[&str]| {
+            with_windows_path_separator(&render_hook_env(Shell::Powershell, &delta(paths)))
+        };
+        let temporary = tempfile::tempdir().unwrap();
+        let project_a = temporary.path().join("A");
+        let project_b = temporary.path().join("B");
+        std::fs::create_dir(&project_a).unwrap();
+        std::fs::create_dir(&project_b).unwrap();
+        let program = format!(
+            "Set-StrictMode -Version Latest\n\
+             $ErrorActionPreference = 'Stop'\n\
+             if (Test-Path Variable:IsWindows) {{ Remove-Variable -Name IsWindows -Force }}\n\
+             function global:osdk {{\n\
+             if ((Get-Location).Path -eq {}) {{\n{}\n}} else {{\n{}\n}}\n}}\n\
+             function global:prompt {{ 'probe> ' }}\n\
+             $env:PATH = '{}'\n\
+             $env:OSDK_ADDED_PATH = '/c/osdk/shims:/c/osdk/go/bin'\n\
+             $env:OSDK_ADDED_PATH_MATCH = '1/1'\n\
+             {}\n\
+             if ($env:PATH -cne '{}' -or (Test-Path Env:OSDK_ADDED_PATH) -or (Test-Path Env:OSDK_ADDED_PATH_MATCH)) {{ throw \"deactivate left $($env:PATH)\" }}\n\
+             Write-Output \"deactivated=$env:PATH\"\n\
+             {}\n\
+             if ($env:PATH -cne '{}') {{ throw \"second deactivate changed $($env:PATH)\" }}\n\
+             Write-Output \"deactivated-twice=$env:PATH\"\n\
+             $env:PATH = '{}'\n\
+             $env:OSDK_ADDED_PATH = '/c/osdk/shims:/c/osdk/go/bin'\n\
+             $env:OSDK_ADDED_PATH_MATCH = '1/1'\n\
+             Set-Location -LiteralPath {}\n\
+             {}\n\
+             Write-Output \"activated=$env:PATH|$env:OSDK_ADDED_PATH_MATCH|$env:OSDK_ADDED_PATH\"\n\
+             Set-Location -LiteralPath {}\n\
+             $null = prompt\n\
+             $null = prompt\n\
+             if ($env:PATH -cne '{}' -or (Test-Path Env:OSDK_ADDED_PATH) -or (Test-Path Env:OSDK_ADDED_PATH_MATCH)) {{ throw \"refresh left $($env:PATH)\" }}\n\
+             Write-Output \"refreshed=$env:PATH\"\n\
+             Write-Output 'GIT_BASH_HANDOFF_OK'\n",
+            powershell_quote(&project_a.display().to_string()),
+            hook(&[shim, tool]),
+            hook(&[]),
+            active,
+            with_windows_path_separator(&deactivation_script(Shell::Powershell)),
+            original,
+            with_windows_path_separator(&deactivation_script(Shell::Powershell)),
+            original,
+            active,
+            powershell_quote(&project_a.display().to_string()),
+            with_windows_path_separator(&activation_script(Shell::Powershell, "osdk")),
+            powershell_quote(&project_b.display().to_string()),
+            original,
+        );
+        let script_file = temporary.path().join("git-bash-handoff.ps1");
+        std::fs::write(&script_file, program).unwrap();
+        command
+            .args(["-NoProfile", "-NonInteractive", "-File"])
+            .arg(&script_file)
+            // Start a fresh activation even inside a task or an activated shell.
+            .env_remove("OSDK_TASK")
+            .env_remove("OSDK_TASK_NAME")
+            .env_remove("OSDK_TASK_ROOT")
+            .env_remove("OSDK_MANAGED_ENV");
+        crate::execution::clear_path_record(&mut command);
+        let output = command.output().expect("failed to spawn pwsh");
+        let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("GIT_BASH_HANDOFF_OK"),
+            "PowerShell did not take over the Git Bash segment (status={:?})\n\
+             stdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status.code()
+        );
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            [
+                "deactivated=C:\\before;C:\\osdk\\shims;C:\\after",
+                "deactivated-twice=C:\\before;C:\\osdk\\shims;C:\\after",
+                "activated=C:\\osdk\\shims;C:\\osdk\\go\\bin;C:\\before;C:\\osdk\\shims;C:\\after|1/1|C:\\osdk\\shims;C:\\osdk\\go\\bin",
+                "refreshed=C:\\before;C:\\osdk\\shims;C:\\after",
+                "GIT_BASH_HANDOFF_OK",
+            ],
+            "stderr:\n{stderr}"
+        );
     }
 
-    /// The PATH sequence a user actually produces, run in each real shell that
-    /// is available: activate, prepend a venv by hand, change project, then
-    /// deactivate. The hook used to rebuild PATH from a copy captured at the
-    /// first prompt, so the venv vanished at the next one; and a session left
-    /// by that older hook must still migrate cleanly.
+    /// The PowerShell snippets read the platform only through the PATH
+    /// separator, so another host can run their Windows branch verbatim.
+    fn with_windows_path_separator(snippet: &str) -> String {
+        if cfg!(windows) {
+            return snippet.to_string();
+        }
+        snippet.replace("[IO.Path]::PathSeparator", "';'")
+    }
+
+    /// Execute the same segment replacements under each shell's actual PATH
+    /// representation, including repeated entries and edits between prompts.
     #[test]
     fn hook_replaces_only_its_own_path_entries_in_real_shells() {
-        let (base, a1, a2, b1, user, legacy) = if cfg!(windows) {
+        let (left, shim, tool, next, user, tail, stale) = if cfg!(windows) {
             (
-                [r"X:\base\one", r"X:\base\two"],
-                r"X:\osdk\a1",
-                r"X:\osdk\a2",
-                r"X:\osdk\b1",
+                r"X:\base\left ' dir",
+                r"X:\osdk\shims",
+                r"X:\osdk\tool",
+                r"X:\osdk\next",
                 r"X:\venv\Scripts",
+                r"Y:\extra",
                 r"X:\old\entry",
             )
         } else {
             (
-                ["/base/one", "/base/two"],
-                "/osdk/a1",
-                "/osdk/a2",
-                "/osdk/b1",
+                "/base/left ' dir",
+                "/osdk/shims",
+                "/osdk/tool",
+                "/osdk/next",
                 "/venv/bin",
+                "/extra",
                 "/old/entry",
             )
         };
@@ -1721,18 +1920,23 @@ mod tests {
             set_vars: BTreeMap::new(),
             unset_vars: Vec::new(),
         };
+        let literal = if cfg!(windows) {
+            r"X:\literal\[go]$bin"
+        } else {
+            r"/literal/[go]*?\bin"
+        };
+        let temporary = tempfile::tempdir().unwrap();
         let mut ran = Vec::new();
         for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::Powershell] {
             let Some(mut command) = test_shell(shell) else {
                 eprintln!("skipping {shell:?}: not available");
                 continue;
             };
-            // POSIX shells on Windows (Git Bash) speak msys paths.
             let spell = |value: &str| {
-                if matches!(shell, Shell::Bash | Shell::Zsh) {
-                    posix_path(value)
-                } else {
+                if shell == Shell::Powershell {
                     value.to_string()
+                } else {
+                    posix_path(value)
                 }
             };
             let sep = if cfg!(windows) && shell == Shell::Powershell {
@@ -1740,90 +1944,262 @@ mod tests {
             } else {
                 ":"
             };
-            let join = |items: &[&str]| {
+            let as_path = |items: &[&str]| {
                 items
                     .iter()
                     .map(|item| spell(item))
                     .collect::<Vec<_>>()
                     .join(sep)
             };
-            let first = render_hook_env(shell, &delta(&[a1, a2]));
-            let second = render_hook_env(shell, &delta(&[b1]));
-            let undo = deactivation_script(shell);
-            let script = match shell {
-                Shell::Fish => format!(
-                    "function h1\n{first}\nend\nfunction h2\n{second}\nend\nfunction d\n{undo}\nend\n\
-                     set -gx PATH {b0} {b1x}\nh1\nset -gx PATH {user} $PATH\nh2\n\
-                     echo AFTER=(string join : $PATH)\nd\necho DEACT=(string join : $PATH)\n\
-                     set -gx OSDK_ORIGINAL_PATH {b0} {b1x}\nset -gx OSDK_ORIGINAL_PATH_SET 1\n\
-                     set -gx PATH {legacy} {b0} {b1x}\nh2\necho LEGACY=(string join : $PATH)\n",
-                    b0 = shell_quote(shell, base[0]),
-                    b1x = shell_quote(shell, base[1]),
-                    user = shell_quote(shell, user),
-                    legacy = shell_quote(shell, legacy),
-                ),
-                Shell::Powershell => format!(
-                    "Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n\
-                     function h1 {{\n{first}\n}}\nfunction h2 {{\n{second}\n}}\nfunction d {{\n{undo}\n}}\n\
-                     $env:PATH = {base_q}\nh1\n$env:PATH = {user_q} + [IO.Path]::PathSeparator + $env:PATH\nh2\n\
-                     Write-Output \"AFTER=$env:PATH\"\nd\nWrite-Output \"DEACT=$env:PATH\"\n\
-                     $env:OSDK_ORIGINAL_PATH = {base_q}\n$env:OSDK_ORIGINAL_PATH_SET = '1'\n\
-                     $env:PATH = {legacy_q} + [IO.Path]::PathSeparator + {base_q}\nh2\nWrite-Output \"LEGACY=$env:PATH\"\n",
-                    base_q = powershell_quote(&join(&base)),
-                    user_q = powershell_quote(user),
-                    legacy_q = powershell_quote(legacy),
-                ),
-                _ => format!(
-                    "h1() {{\n{first}\n}}\nh2() {{\n{second}\n}}\nd() {{\n{undo}\n}}\n\
-                     export PATH={base_q}\nh1\nPATH={user_q}:\"$PATH\"\nh2\n\
-                     printf 'AFTER=%s\\n' \"$PATH\"\nd\nprintf 'DEACT=%s\\n' \"$PATH\"\n\
-                     export OSDK_ORIGINAL_PATH={base_q}\nexport OSDK_ORIGINAL_PATH_SET=1\n\
-                     PATH={legacy_q}:{base_q}\nh2\nprintf 'LEGACY=%s\\n' \"$PATH\"\n",
-                    base_q = shell_quote(shell, &join(&base)),
-                    user_q = shell_quote(shell, &spell(user)),
-                    legacy_q = shell_quote(shell, &spell(legacy)),
-                ),
-            };
-            let output = run_shell_script(&mut command, shell, &script);
-            let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
-            let line = |key: &str| {
-                stdout
-                    .lines()
-                    .find_map(|line| line.strip_prefix(key))
-                    .unwrap_or_else(|| {
-                        panic!(
-                            "{shell:?} printed no {key}\nstdout:\n{stdout}\nstderr:\n{}",
-                            String::from_utf8_lossy(&output.stderr)
-                        )
-                    })
-                    .to_string()
-            };
-            // fish joins its list with ':' above whatever the platform.
-            let expect = |items: &[&str]| {
-                if shell == Shell::Fish {
-                    items.join(":")
-                } else {
-                    join(items)
+            let assign = |key: &str, items: &[&str]| match shell {
+                Shell::Fish => {
+                    let args = items
+                        .iter()
+                        .map(|item| shell_quote(shell, &spell(item)))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("set -gx {key} {args}\n")
                 }
+                Shell::Powershell => {
+                    format!("$env:{key} = {}\n", powershell_quote(&as_path(items)))
+                }
+                _ => format!("export {key}={}\n", shell_quote(shell, &as_path(items))),
             };
-            assert_eq!(
-                line("AFTER="),
-                expect(&[user, b1, base[0], base[1]]),
-                "{shell:?}"
+            let erase_marker = match shell {
+                Shell::Fish => "set -e OSDK_ADDED_PATH_MATCH\n",
+                Shell::Powershell => "Remove-Item Env:OSDK_ADDED_PATH_MATCH\n",
+                _ => "unset OSDK_ADDED_PATH_MATCH\n",
+            };
+            let mut script = String::new();
+            if shell == Shell::Powershell {
+                script
+                    .push_str("Set-StrictMode -Version Latest\n$ErrorActionPreference = 'Stop'\n");
+            }
+            for (name, body) in [
+                ("h1", render_hook_env(shell, &delta(&[shim, tool]))),
+                ("h2", render_hook_env(shell, &delta(&[next]))),
+                ("h0", render_hook_env(shell, &delta(&[]))),
+                ("overlap", render_hook_env(shell, &delta(&[shim, shim]))),
+                ("literal", render_hook_env(shell, &delta(&[literal]))),
+                ("d", deactivation_script(shell)),
+            ] {
+                script.push_str(&match shell {
+                    Shell::Fish => format!("function {name}\n{body}\nend\n"),
+                    Shell::Powershell => format!("function {name} {{\n{body}\n}}\n"),
+                    _ => format!("{name}() {{\n{body}\n}}\n"),
+                });
+            }
+            let mut expected = Vec::new();
+            let record = |script: &mut String,
+                          expected: &mut Vec<String>,
+                          name,
+                          items: &[&str],
+                          marker| {
+                script.push_str(&match shell {
+                    Shell::Fish => format!("printf '%s=%s|%s\\n' {name} (string join : -- $PATH | string collect) \"$OSDK_ADDED_PATH_MATCH\"\n"),
+                    Shell::Powershell => format!("Write-Output \"{name}=$env:PATH|$env:OSDK_ADDED_PATH_MATCH\"\n"),
+                    _ => format!("printf '%s=%s|%s\\n' {name} \"$PATH\" \"${{OSDK_ADDED_PATH_MATCH-}}\"\n"),
+                });
+                expected.push(format!("{name}={}|{marker}", as_path(items)));
+            };
+            // One existing full segment, two spare shims and an empty entry
+            // (which Fish represents as '.'), all interspersed.
+            let empty = if shell == Shell::Fish { "." } else { "" };
+            let original_shim = if cfg!(windows) {
+                let alternate = shim.to_ascii_uppercase().replace('\\', "/");
+                if shell == Shell::Powershell {
+                    format!("\"{alternate}\"")
+                } else {
+                    alternate
+                }
+            } else {
+                shim.to_string()
+            };
+            let original = [left, &original_shim, tool, empty, shim, next, shim, empty];
+            let active = [&[shim, tool][..], &original].concat();
+            let externally_edited = [&[user, next][..], &active, &[tail]].concat();
+            let refreshed = [&[user, next, next][..], &original, &[tail]].concat();
+            let restored = [&[user, next][..], &original, &[tail]].concat();
+            script.push_str(&assign("PATH", &original));
+            script.push_str("h1\n");
+            record(&mut script, &mut expected, "activated", &active, "1/2");
+            script.push_str("d\nd\n");
+            record(&mut script, &mut expected, "deactivated", &original, "");
+            script.push_str("h1\n");
+            script.push_str(&assign("PATH", &externally_edited));
+            script.push_str("h2\nh2\n");
+            record(&mut script, &mut expected, "refreshed", &refreshed, "2/3");
+            script.push_str("h0\nh0\n");
+            record(&mut script, &mut expected, "empty-refresh", &restored, "");
+
+            // Another complete match appeared while active. Clearing that
+            // record preserves the whole current PATH.
+            script.push_str(&assign("PATH", &original));
+            script.push_str("h2\n");
+            let changed = [&[next, next][..], &original].concat();
+            script.push_str(&assign("PATH", &changed));
+            script.push_str("d\n");
+            record(&mut script, &mut expected, "changed-count", &changed, "");
+            script.push_str("h1\n");
+            script.push_str(&assign("OSDK_ADDED_PATH_MATCH", &["01/2"]));
+            script.push_str("d\n");
+            let invalid = [&[shim, tool][..], &changed].concat();
+            record(&mut script, &mut expected, "invalid-marker", &invalid, "");
+
+            script.push_str(&assign("PATH", &original));
+            script.push_str("h1\n");
+            script.push_str(erase_marker);
+            script.push_str("h2\n");
+            let migrated = [&[next][..], &original].concat();
+            record(&mut script, &mut expected, "legacy-list", &migrated, "1/2");
+            script.push_str(&assign("OSDK_ORIGINAL_PATH", &original));
+            script.push_str(&assign("OSDK_ORIGINAL_PATH_SET", &["1"]));
+            script.push_str(&assign("PATH", &[stale, left]));
+            script.push_str("h2\n");
+            record(
+                &mut script,
+                &mut expected,
+                "legacy-snapshot",
+                &migrated,
+                "1/2",
+            );
+            script.push_str("d\n");
+
+            script.push_str(&assign("PATH", &[shim, tail]));
+            script.push_str("h2\n");
+            script.push_str(&assign("PATH", &[shim, next, shim, tail]));
+            script.push_str("overlap\n");
+            record(
+                &mut script,
+                &mut expected,
+                "overlapping",
+                &[shim, shim, shim, shim, tail],
+                "2/3",
+            );
+            script.push_str("d\n");
+            record(
+                &mut script,
+                &mut expected,
+                "overlap-restored",
+                &[shim, shim, tail],
+                "",
+            );
+
+            let partial = format!("{literal}-backup");
+            let before_literal = [partial.as_str(), left, literal];
+            script.push_str(&assign("PATH", &before_literal));
+            script.push_str("literal\nliteral\n");
+            record(
+                &mut script,
+                &mut expected,
+                "literal-active",
+                &[literal, &partial, left, literal],
+                "1/2",
+            );
+            script.push_str("d\n");
+            record(
+                &mut script,
+                &mut expected,
+                "literal-restored",
+                &before_literal,
+                "",
+            );
+
+            // MSYS shells parse Windows command-line quoting differently
+            // from native programs. Pass the script as a file in every shell.
+            let filename = if shell == Shell::Powershell {
+                "check-path.ps1"
+            } else {
+                "check-path"
+            };
+            let script_file = temporary.path().join(filename);
+            std::fs::write(&script_file, script).unwrap();
+            match shell {
+                Shell::Powershell => command
+                    .args(["-NoProfile", "-NonInteractive", "-File"])
+                    .arg(script_file),
+                Shell::Fish => {
+                    command.args(["--no-config", &spell(&script_file.display().to_string())])
+                }
+                Shell::Zsh => command.args(["-f", &spell(&script_file.display().to_string())]),
+                Shell::Bash => command.args([
+                    "--noprofile",
+                    "--norc",
+                    &spell(&script_file.display().to_string()),
+                ]),
+            };
+            let output = command.output().expect("spawn shell");
+            let stdout = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{shell:?} exited with {}\n{stdout}\n{stderr}",
+                output.status
             );
             assert_eq!(
-                line("DEACT="),
-                expect(&[user, base[0], base[1]]),
-                "{shell:?}"
-            );
-            assert_eq!(
-                line("LEGACY="),
-                expect(&[b1, base[0], base[1]]),
-                "{shell:?}"
+                stdout.lines().collect::<Vec<_>>(),
+                expected,
+                "{shell:?}\nstderr:\n{stderr}"
             );
             ran.push(shell);
+            eprintln!("verified PATH replacement in {shell:?}");
         }
         eprintln!("ran in {ran:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_path_split_preserves_literal_and_empty_entries() {
+        let Some(mut bash) = test_shell(Shell::Bash) else {
+            eprintln!("skipping Bash: not available");
+            return;
+        };
+        let active = render_hook_env(
+            Shell::Bash,
+            &EnvDelta {
+                path_prepend: vec!["/osdk/shims".into(), "/go/bin\nwith newline".into()],
+                set_vars: BTreeMap::new(),
+                unset_vars: Vec::new(),
+            },
+        );
+        let deactivate = deactivation_script(Shell::Bash);
+        let script = format!(
+            r#"set -eu
+shopt -s failglob
+original=$':/base/*/never-matches::/go/bin\nwith newline:'
+segment=$'/osdk/shims:/go/bin\nwith newline'
+export PATH="$original"
+activate() {{
+{active}
+}}
+deactivate() {{
+{deactivate}
+}}
+activate
+activate
+test "$PATH" = "$segment:$original"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+[[ $- != *f* ]]
+set -f
+deactivate
+deactivate
+test "$PATH" = "$original"
+[[ $- == *f* ]]
+"#
+        );
+        let temporary = tempfile::tempdir().unwrap();
+        let output = bash
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env_clear()
+            .env("HOME", temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "Bash returned {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// `OSDK_TASK` is inherited by everything a task starts, including an
@@ -2187,7 +2563,7 @@ mod tests {
             unset_vars: vec!["JAVA_HOME".into()],
         };
         let out = render_hook_env(Shell::Bash, &delta);
-        assert!(out.contains("_osdk_new='/x/go/bin'"));
+        assert!(out.contains("\n_osdk_update_path '/x/go/bin'\n"));
         assert!(out.contains("export GOROOT='/x/go'"));
         assert!(out.contains("unset JAVA_HOME"));
         assert!(out.contains("export OSDK_MANAGED_ENV='GOROOT'"));
@@ -2218,11 +2594,14 @@ mod tests {
             unset_vars: Vec::new(),
         };
 
-        for shell in [Shell::Bash, Shell::Zsh] {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
             let out = render_hook_env(shell, &delta);
             let path_line = out
                 .lines()
-                .find(|line| line.starts_with("_osdk_new="))
+                .find(|line| {
+                    line.starts_with("_osdk_update_path ")
+                        || line.starts_with("  set -l __osdk_new ")
+                })
                 .expect("a PATH line must be rendered");
             assert!(
                 path_line.contains("/e/osdk-data/data/shims"),
@@ -3042,7 +3421,7 @@ mod tests {
             unset_vars: vec!["GOROOT".into()],
         };
         let out = render_hook_env(Shell::Bash, &delta);
-        assert!(out.contains("_osdk_new=''"));
+        assert!(out.contains("\n_osdk_update_path ''\n"));
         assert!(out.contains("unset GOROOT"));
         assert!(out.contains("unset OSDK_MANAGED_ENV"));
     }

@@ -167,9 +167,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
         .create_function(move |_, command: String| {
             let mut child = shell_command(&command);
             child.current_dir(&dir);
-            for (key, value) in &env {
-                child.env(key, value);
-            }
+            apply_task_env(&mut child, &env);
             crate::tasks::runner::run_command_to_completion(&task, "shell", child, timeout)
                 .map_err(mlua::Error::external)
         })
@@ -195,9 +193,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
             };
             let mut child = std::process::Command::new(program);
             child.args(rest).current_dir(&dir);
-            for (key, value) in &env {
-                child.env(key, value);
-            }
+            apply_task_env(&mut child, &env);
             crate::tasks::runner::run_command_to_completion(&task, program, child, timeout)
                 .map_err(mlua::Error::external)
         })
@@ -226,7 +222,8 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
                 command.args(rest);
                 (program.clone(), command)
             };
-            command.current_dir(&request.cwd).envs(&request.env);
+            command.current_dir(&request.cwd);
+            apply_task_env(&mut command, &request.env);
             let captured = crate::tasks::tree::run_captured(
                 &mut command,
                 timeout,
@@ -610,10 +607,14 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     let env_lookup = context.env.clone();
     let getenv = lua
         .create_function(move |_, name: String| {
-            Ok(env_lookup
-                .get(&name)
-                .cloned()
-                .or_else(|| std::env::var(&name).ok()))
+            Ok(env_lookup.get(&name).cloned().or_else(|| {
+                if env_lookup.contains_key("PATH")
+                    && crate::execution::PATH_RECORD_VARS.contains(&name.as_str())
+                {
+                    return None;
+                }
+                std::env::var(&name).ok()
+            }))
         })
         .map_err(to_lua)?;
     table.set("getenv", getenv).map_err(to_lua)?;
@@ -625,6 +626,13 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
 fn shell_command(command: &str) -> std::process::Command {
     crate::tasks::runner::shell_command(&crate::tasks::runner::default_shell(), command)
         .expect("the default shell names an interpreter")
+}
+
+fn apply_task_env(command: &mut std::process::Command, env: &BTreeMap<String, String>) {
+    if env.keys().any(|key| super::is_path_key(key)) {
+        crate::execution::clear_path_record(command);
+    }
+    command.envs(env);
 }
 
 fn parse_exec_request(
@@ -682,6 +690,10 @@ fn parse_exec_request(
         if let Some(overrides) = options.get::<Option<mlua::Table>>("env")? {
             for pair in overrides.pairs::<String, String>() {
                 let (key, value) = pair?;
+                if super::is_path_key(&key) {
+                    env.retain(|key, _| !super::is_path_key(key));
+                    crate::execution::clear_mapped_path_record(&mut env);
+                }
                 env.insert(key, value);
             }
         }

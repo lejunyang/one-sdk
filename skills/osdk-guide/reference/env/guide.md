@@ -25,8 +25,9 @@ osdk env --format powershell | Out-String | Invoke-Expression
 内容与 `hook-env` 是同一份计算：backend 环境（`JAVA_HOME`、`ANDROID_HOME`……）、
 下游缓存目录、已启用的模型 adapter，以及 shim 与各工具目录组成的 PATH。
 
-- dotenv / json 的 PATH 以**外层激活之前**的 PATH 为基础，在已激活的 shell 里导出
-  也不会把别的目录的工具写进去。
+- dotenv / json 以当前继承的 PATH 为基础，撤下外层激活插入的一段，再叠加当前目录的
+  工具。其余同名条目和之后加入的目录保持顺序和出现次数。Zsh 在激活或继承后才去重时，
+  见 [activate 的恢复限制](../activate/guide.md)。
 - dotenv 不加引号是刻意的：`docker --env-file` 把引号当作值的一部分。含换行的值
   无法写成 dotenv，命令报错并提示改用 json。
 - shell 格式不带钩子的 `OSDK_ORIG_*` / `OSDK_MANAGED_ENV` 簿记，适合执行一次；不随

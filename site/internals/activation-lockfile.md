@@ -8,7 +8,36 @@
 
 PowerShell 的包装会保留你已有的 `prompt`：激活时捕获当前 `prompt`（没有则用内置默认），在自己的 hook 之后调用它；`osdk deactivate powershell` 再把它装回去。因此 Oh My Posh、Starship 或自定义 `prompt` 都不会被顶掉。早期版本改用 `PostCommandLookupAction`，它在**每次命令查找**时触发，一个十次迭代的循环会重跑整套激活 22 次，已改为现在的提示符级 hook。
 
-每次 hook 调用都会执行 `osdk hook-env`。[`compute_env_delta`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L217) 遍历 backend，按当前目录重新解析版本，只选已安装版本，并收集真实 bin 目录与 backend 环境变量。随后 CLI 叠加共享包管理器缓存变量和已启用的模型 provider 环境。输出脚本把 `OSDK_ADDED_PATH` 记录的 PATH 条目原位替换为本次的条目（没有记录时前置），再恢复已不再受管的变量，最后设置本次变量，因此反复刷新不会持续堆叠路径。PATH 刻意不从首次激活时保存的副本重建：那份副本会丢掉之后的所有改动，例如在 shell 里激活的 venv。替换由 shell 自己完成，按 shell 自己的写法比较条目，因此 Git Bash 的 `/c/dir` 形式不需要转换回去；只有原生一侧的 `ambient_path` 需要同时解析两种写法。其他变量的原值通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 保存；仍带 `OSDK_ORIGINAL_PATH*` 的旧版本会话会先按它恢复一次再迁移；[`deactivation_script`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L107) 据此恢复。
+每次 hook 调用都会执行 `osdk hook-env`。`compute_env_delta` 重新选择当前目录下已安装的
+版本，收集真实 bin 目录和 backend 环境变量。CLI 再叠加共享缓存和已启用的模型 provider
+变量。刷新时，shell 在当前 PATH 的原位置替换上一轮插入的段，恢复已结束作用域的变量，
+再设置当前目录的变量。两次提示符之间加入的前缀（例如 venv）留在原位。
+
+`OSDK_ADDED_PATH` 以所在 shell 的 PATH 格式保存插入段。`OSDK_ADDED_PATH_MATCH` 保存
+`序号/总数`，两个数字从 1 开始。匹配时每次滑动一个条目，重叠的匹配也计数。匹配总数和
+记录一致时，刷新替换对应的那一段，停用移除那一段。记录无效或无法定位该段时，保留
+当前 PATH 中的条目。此时如需加入新段，刷新会把它前置并记录位置。
+
+激活时 Zsh 的 `PATH` 或绑定的 `path` 数组已带唯一属性，插入段仍保有优先级。
+激活把去重时移出的每一项及前后相邻的保留项写入 `OSDK_ZSH_PATH_MOVED`。
+四种 shell 和原生读端在匹配到同一次激活段后，优先把这些条目放到原前邻之后，
+前邻消失时放到原后邻之前。如果两边原本就没有保留项，则放回插入段的位置。
+原有邻居都已移除时，条目放到 PATH 末尾。与插入段同名的条目总是放回；被去重折叠的普通目录
+只在撤下插入段后仍有该目录时放回。在启动子 shell 后删掉最后一份也适用。
+跳过的移动项不参与计算其他条目的位置。移动记录随所属插入段更新或清除。
+`osdk exec` 和任务重建子进程 PATH 时，移交的是新插入段的记录。子进程据此
+移除新段，已恢复到继承 PATH 的条目保持原位。
+
+只有 Zsh 激活时实际移出的条目才有移动记录。手动删除原目录与 Zsh 后续去重可能产生
+同样的 PATH，刷新、停用和原生读端都按插入段和已有移动记录清理。后续去重折叠的原有目录
+可能无法恢复。详见 [Shell 激活的已知限制](../guide/basics/shell)。
+
+原生读端 `ambient_path` 用同一规则为 dotenv/JSON 导出、不带 `--tool` 的 `exec` 和
+任务计算继承 PATH，支持 Windows 原生盘符和 Git Bash 写法。各读端保留其余条目的顺序和
+拼写。从 Git Bash 启动的 PowerShell 按同一规则识别继承的插入段记录，停用和刷新都会撤下它。
+只有 `OSDK_ADDED_PATH` 的旧会话采用第一个完整匹配。仍带
+`OSDK_ORIGINAL_PATH*` 的会话在 shell 中恢复一次快照后迁移，迁移前原生读端也使用该快照。
+其他受管变量通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 恢复。
 
 ## 解析顺序与 shim 优先级
 

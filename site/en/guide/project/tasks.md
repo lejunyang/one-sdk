@@ -252,9 +252,16 @@ task: an editor it opened, tmux, an interactive shell. When such a shell `cd`s
 out of the project, the hook drops the `OSDK_TASK*` variables and activates as
 usual, instead of never activating again in any directory.
 
-A task's PATH is built on the inherited PATH minus the entries an outer
-activation added (`OSDK_ADDED_PATH`), as for `osdk exec` and `osdk env`;
-directories you added after activation, such as a venv, are kept.
+A task starts with the inherited PATH and removes the segment inserted by an
+outer activation, as do `osdk exec` without `--tool` and `osdk env` in dotenv
+or JSON format. Existing entries, including persistent shims and a venv you
+added after activation, retain their order and repetitions.
+If Zsh's PATH was already unique before activation, the inherited PATH also
+restores directories activation temporarily moved forward.
+An osdk command launched by a task or by `osdk exec` uses that restored PATH
+as its base, including after changing directories.
+Deduplication enabled after activation or inheritance is subject to
+[the shell activation limitation](../basics/shell).
 
 ## The fourth tier: embedded Lua
 

@@ -150,7 +150,13 @@ python --version
 Each osdk download updates one labelled progress line; concurrent downloads have
 separate lines. Unknown sizes show downloaded bytes. Use `--quiet` to hide progress.
 
-Activation also supports zsh, fish, and PowerShell. Fish activation and
+Activation also supports zsh, fish, and PowerShell. Changing projects or
+running `osdk deactivate` keeps your existing PATH entries, including any
+shims already on your PATH. Refresh and deactivation respect deletions of unrelated
+PATH directories, including in child shells started from an activated Zsh. If you use
+Zsh's unique `path` setting, enable it before activation.
+Enabling it later can prevent osdk from restoring pre-existing directories.
+Fish activation and
 deactivation return success when optional saved variables are already absent. If a configured tool is
 not installed, activation names it once and activates the other tools; it never
 silently falls back to a system executable. Run `osdk --help` or `osdk <command> --help` whenever you need

@@ -233,7 +233,7 @@ when = { os = "linux" }
 [tasks.bench]
 description = "Interaction-latency benchmarks (hook-env, shim, inventory scan)"
 # Required after touching hook-env, activation, shim startup or the inventory
-# scan: these measure traversal counts, which stay deterministic under noise.
+# scan: measure traversal counts and time rendered hooks in real Unix shells.
 run = "python scripts/cargo-source.py run -- bench -p osdk-core"
 
 [tasks.size]

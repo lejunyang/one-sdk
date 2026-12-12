@@ -224,8 +224,12 @@ NTFS 没有执行位，所以判据是**扩展名在 `exe/bat/cmd/com/ps1/vbs` �
 shell 里 `cd` 到项目之外，钩子会清掉 `OSDK_TASK*` 并照常激活，而不是从此在所有目录
 都不再激活。
 
-任务的 PATH 以继承来的 PATH 为基础，但会先去掉外层激活加入的条目（`OSDK_ADDED_PATH`），
-与 `osdk exec`、`osdk env` 一致；激活之后你自己加的目录（例如 venv）会保留。
+任务从继承的 PATH 中撤下外层激活插入的那一段。不带 `--tool` 的 `osdk exec` 和
+dotenv、JSON 格式的 `osdk env` 也按此处理。持久配置的 shims、激活后加入的 venv
+等其余条目保持顺序和出现次数。
+Zsh 在激活前已启用 PATH 自动去重时，激活暂时前置的原有目录也会在继承 PATH 中恢复原位。
+任务或 `osdk exec` 的子进程换目录后再次调用 osdk 时，也会以这份恢复后的 PATH 为基础。
+在激活或继承后才去重时，恢复受 [Shell 激活的已知限制](../basics/shell) 约束。
 
 ## 第四档：内嵌 Lua
 

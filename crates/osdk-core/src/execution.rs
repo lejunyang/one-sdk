@@ -5,7 +5,7 @@
 pub mod diagnostics;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -107,57 +107,303 @@ pub fn original_env(key: &str) -> Option<OsString> {
     current
 }
 
-/// `PATH` without the entries an activation prepended.
-///
-/// The current `PATH` is the base, not a copy captured at activation: a venv
-/// activated afterwards, or a directory an IDE or build tool prepended for its
-/// child, is part of the environment this process was given. Only the entries
-/// osdk recorded in `OSDK_ADDED_PATH` are taken out. Sessions activated by an
-/// older osdk still carry `OSDK_ORIGINAL_PATH` and keep that meaning.
+/// The current PATH with the active segment removed. Other entries, including
+/// directories added after activation, remain in their original order.
 pub fn ambient_path() -> OsString {
     if std::env::var_os("OSDK_ORIGINAL_PATH_SET").is_some() {
         return std::env::var_os("OSDK_ORIGINAL_PATH").unwrap_or_default();
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
-    match std::env::var_os("OSDK_ADDED_PATH") {
-        Some(added) => without_added_entries(&path, &added),
-        None => path,
+    let Some(added) = std::env::var_os("OSDK_ADDED_PATH") else {
+        return path;
+    };
+    let marker = std::env::var_os("OSDK_ADDED_PATH_MATCH");
+    let moved = std::env::var_os("OSDK_ZSH_PATH_MOVED");
+    remove_path_segment(
+        path_entries(&path),
+        &added_path_entries(&added),
+        marker.as_deref(),
+        moved.as_deref(),
+    )
+    .join(OsStr::new(PATH_SEPARATOR))
+}
+
+const PATH_SEPARATOR: &str = if cfg!(windows) { ";" } else { ":" };
+
+pub(crate) const PATH_RECORD_VARS: [&str; 6] = [
+    "OSDK_ADDED_PATH",
+    "OSDK_ADDED_PATH_MATCH",
+    "OSDK_ZSH_PATH_MOVED",
+    "OSDK_ZSH_PATH_PENDING", // Discard the speculative record from earlier builds.
+    "OSDK_ORIGINAL_PATH",
+    "OSDK_ORIGINAL_PATH_SET",
+];
+
+/// Drop the inherited bookkeeping when passing a rebuilt PATH to a child.
+pub fn clear_path_record(command: &mut std::process::Command) {
+    for key in PATH_RECORD_VARS {
+        command.env_remove(key);
     }
 }
 
-fn without_added_entries(path: &std::ffi::OsStr, added: &std::ffi::OsStr) -> OsString {
-    let added: Vec<String> = added_path_entries(&added.to_string_lossy())
-        .into_iter()
-        .map(|entry| comparable_path_entry(&entry))
-        .collect();
-    let kept: Vec<PathBuf> = std::env::split_paths(path)
-        .filter(|entry| {
-            let entry = comparable_path_entry(&entry.to_string_lossy());
-            entry.is_empty() || !added.contains(&entry)
-        })
-        .collect();
-    std::env::join_paths(kept).unwrap_or_else(|_| path.to_owned())
+/// Replace inherited PATH bookkeeping with the prefix just assigned by this
+/// caller. The ambient suffix can contain another copy of the prefix.
+pub fn apply_path_record(command: &mut std::process::Command, path: &OsStr, prefix_len: usize) {
+    clear_path_record(command);
+    command.envs(path_prefix_record(path, prefix_len).into_iter().flatten());
 }
 
-/// Split `OSDK_ADDED_PATH` as whichever shell wrote it.
-///
-/// PowerShell and native shells write the platform separator. A POSIX shell
-/// on Windows (Git Bash) writes `/c/dir:/d/dir`, which reaches a native
-/// process unconverted, so that spelling is recognised and mapped back.
-fn added_path_entries(value: &str) -> Vec<String> {
-    if cfg!(windows) && !value.contains(';') && value.starts_with('/') {
-        return value
-            .split(':')
-            .filter(|entry| !entry.is_empty())
-            .map(posix_to_windows_path)
-            .collect();
+pub(crate) fn clear_mapped_path_record(env: &mut std::collections::BTreeMap<String, String>) {
+    for key in PATH_RECORD_VARS {
+        env.remove(key);
     }
-    std::env::split_paths(value)
-        .map(|entry| entry.to_string_lossy().into_owned())
-        .filter(|entry| !entry.is_empty())
+}
+
+pub(crate) fn path_prefix_record(
+    path: &OsStr,
+    prefix_len: usize,
+) -> Option<Vec<(&'static str, OsString)>> {
+    if prefix_len == 0 {
+        return None;
+    }
+    let entries = path_entries(path);
+    let prefix = entries.get(..prefix_len)?;
+    if prefix.iter().any(|entry| entry.is_empty()) {
+        return None;
+    }
+    #[cfg(windows)]
+    let comparable: Vec<_> = entries
+        .iter()
+        .map(|entry| comparable_path_entry(entry))
+        .collect();
+    #[cfg(not(windows))]
+    let comparable = &entries;
+    let count = comparable
+        .windows(prefix_len)
+        .filter(|window| *window == &comparable[..prefix_len])
+        .count();
+    Some(vec![
+        ("OSDK_ADDED_PATH", prefix.join(OsStr::new(PATH_SEPARATOR))),
+        ("OSDK_ADDED_PATH_MATCH", format!("1/{count}").into()),
+    ])
+}
+
+#[cfg(test)]
+fn without_added_entries(
+    path: &OsStr,
+    added: &OsStr,
+    marker: Option<&OsStr>,
+    moved: Option<&OsStr>,
+) -> OsString {
+    remove_path_segment(
+        path_entries(path),
+        &added_path_entries(added),
+        marker,
+        moved,
+    )
+    .join(OsStr::new(PATH_SEPARATOR))
+}
+
+fn remove_path_segment(
+    mut entries: Vec<OsString>,
+    added: &[OsString],
+    marker: Option<&OsStr>,
+    moved: Option<&OsStr>,
+) -> Vec<OsString> {
+    if let Some(start) = path_segment_start(&entries, added, marker) {
+        entries.drain(start..start + added.len());
+        if let Some(moved) = moved.filter(|_| marker.is_some()) {
+            restore_zsh_path_entries(&mut entries, start, added, moved);
+        }
+    }
+    entries
+}
+
+fn path_segment_start(
+    entries: &[OsString],
+    added: &[OsString],
+    marker: Option<&OsStr>,
+) -> Option<usize> {
+    // A legacy list claims the first complete match. A present but malformed
+    // marker cannot claim any segment.
+    let (rank, expected) = match marker {
+        None => (1, None),
+        Some(marker) => {
+            let (rank, count) = parse_path_marker(marker)?;
+            (rank, Some(count))
+        }
+    };
+    if added.is_empty() || added.iter().any(|entry| entry.is_empty()) {
+        return None;
+    }
+
+    #[cfg(windows)]
+    let (entries, added) = (
+        entries
+            .iter()
+            .map(|entry| comparable_path_entry(entry))
+            .collect::<Vec<_>>(),
+        added
+            .iter()
+            .map(|entry| comparable_path_entry(entry))
+            .collect::<Vec<_>>(),
+    );
+    let (mut found, mut start) = (0, None);
+    for (index, window) in entries.windows(added.len()).enumerate() {
+        if window == added {
+            found += 1;
+            if found == rank {
+                start = Some(index);
+                if expected.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    start.filter(|_| expected.is_none_or(|expected| expected == found))
+}
+
+fn parse_path_marker(marker: &OsStr) -> Option<(usize, usize)> {
+    let (rank, count) = marker.to_str()?.split_once('/')?;
+    let decimal = |value: &str| {
+        if value.starts_with(['0', '+']) {
+            return None;
+        }
+        value.parse::<usize>().ok()
+    };
+    let (rank, count) = (decimal(rank)?, decimal(count)?);
+    (rank <= count).then_some((rank, count))
+}
+
+// Mirrors path-restore.sh. Resolve anchors against the surviving PATH, then
+// insert records in their original order, including repeated and empty entries.
+fn restore_zsh_path_entries(
+    entries: &mut Vec<OsString>,
+    slot: usize,
+    added: &[OsString],
+    moved: &OsStr,
+) {
+    let mut fields = zsh_record_fields(moved);
+
+    if fields.pop().is_none_or(|last| !last.is_empty()) || !fields.len().is_multiple_of(4) {
+        return;
+    }
+    let find = |anchor: &OsStr| {
+        #[cfg(windows)]
+        {
+            let anchor = comparable_path_entry(anchor);
+            entries
+                .iter()
+                .position(|entry| comparable_path_entry(entry) == anchor)
+        }
+        #[cfg(not(windows))]
+        {
+            entries.iter().position(|entry| entry == anchor)
+        }
+    };
+    let mut restored = Vec::with_capacity(fields.len() / 4);
+    let mut fields = fields.into_iter();
+    while let (Some(flags), Some(left), Some(right), Some(entry)) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        let at = match flags.to_str() {
+            Some("d") => continue,
+            Some("a" | "b") => slot,
+            Some("al" | "bl") => find(&left).map_or(entries.len(), |index| index + 1),
+            Some("ar" | "br") => find(&right).unwrap_or(entries.len()),
+            Some("alr" | "blr") => find(&left)
+                .map(|index| index + 1)
+                .or_else(|| find(&right))
+                .unwrap_or(entries.len()),
+            _ => return,
+        };
+        #[cfg(windows)]
+        let entry = {
+            let entry = posix_to_windows_path(&entry.to_string_lossy());
+            if entry.contains(';') {
+                OsString::from(format!("\"{entry}\""))
+            } else {
+                OsString::from(entry)
+            }
+        };
+        // An entry the removed segment displaced always returns. A duplicate
+        // Zsh collapsed returns only while a copy is still on PATH, so a copy
+        // deleted since activation stays deleted.
+        let same = |item: &OsString| {
+            #[cfg(windows)]
+            {
+                comparable_path_entry(item) == comparable_path_entry(&entry)
+            }
+            #[cfg(not(windows))]
+            {
+                item == &entry
+            }
+        };
+        if !added.iter().any(same) && !entries.iter().any(same) {
+            continue;
+        }
+        restored.push((at, entry));
+    }
+
+    // Insert right-to-left so indexes still refer to the original survivors.
+    restored.sort_by_key(|(index, _)| *index);
+    for (index, entry) in restored.into_iter().rev() {
+        entries.insert(index, entry);
+    }
+}
+
+fn zsh_record_fields(value: &OsStr) -> Vec<OsString> {
+    #[cfg(not(windows))]
+    return path_entries(value);
+    #[cfg(windows)]
+    value
+        .to_string_lossy()
+        .split(':')
+        .map(OsString::from)
         .collect()
 }
 
+/// Git Bash on Windows writes a colon-separated MSYS list that reaches a
+/// native process unconverted, while PowerShell writes the platform format.
+pub(crate) fn added_path_entries(value: &OsStr) -> Vec<OsString> {
+    #[cfg(windows)]
+    if let Some(value) = value
+        .to_str()
+        .filter(|value| !value.contains(';') && value.starts_with('/'))
+    {
+        return value.split(':').map(OsString::from).collect();
+    }
+    path_entries(value)
+}
+
+#[cfg(not(windows))]
+fn path_entries(value: &OsStr) -> Vec<OsString> {
+    std::env::split_paths(value)
+        .map(PathBuf::into_os_string)
+        .collect()
+}
+
+#[cfg(windows)]
+fn path_entries(value: &OsStr) -> Vec<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    // Windows PATH uses quotes to protect embedded semicolons. Keep those
+    // quotes in the retained entries, even though they are just separators
+    // for the purposes of comparing directory names.
+    let units: Vec<_> = value.encode_wide().collect();
+    let mut quoted = false;
+    units
+        .split(|&unit| {
+            if unit == u16::from(b'"') {
+                quoted = !quoted;
+            }
+            unit == u16::from(b';') && !quoted
+        })
+        .map(OsString::from_wide)
+        .collect()
+}
+
+#[cfg(windows)]
 fn posix_to_windows_path(entry: &str) -> String {
     let bytes = entry.as_bytes();
     if bytes.len() >= 2
@@ -172,14 +418,11 @@ fn posix_to_windows_path(entry: &str) -> String {
     entry.to_string()
 }
 
-fn comparable_path_entry(entry: &str) -> String {
-    let trimmed = entry.trim_end_matches(['/', '\\']);
-    let trimmed = if trimmed.is_empty() { entry } else { trimmed };
-    if cfg!(windows) {
-        trimmed.replace('/', "\\").to_lowercase()
-    } else {
-        trimmed.to_string()
-    }
+#[cfg(windows)]
+fn comparable_path_entry(entry: &OsStr) -> String {
+    posix_to_windows_path(&entry.to_string_lossy().replace('"', ""))
+        .replace('/', "\\")
+        .to_lowercase()
 }
 
 fn excluded(ctx: &Ctx, path: &Path) -> bool {
@@ -828,40 +1071,164 @@ fn resolve_inner(
 mod tests {
     use super::observed_version;
 
-    /// The ambient PATH is today's PATH minus what osdk added -- not a copy
-    /// captured at activation, which silently dropped a venv or an IDE's
-    /// entries that appeared afterwards. The user's own entries survive even
-    /// when they sit in front of osdk's.
     #[test]
-    fn ambient_path_removes_only_entries_osdk_added() {
-        use std::path::PathBuf;
-        let (user, added, base) = if cfg!(windows) {
-            (r"C:\venv\Scripts", r"C:\osdk\node\bin", r"C:\Windows")
+    fn ambient_path_removes_only_the_recorded_segment() {
+        use std::ffi::OsStr;
+
+        let (user, shim, tool, base, tail) = if cfg!(windows) {
+            (
+                r"C:\venv\Scripts",
+                r"C:\osdk\shims",
+                r"C:\osdk\go\bin",
+                r"C:\Windows",
+                r"D:\extra",
+            )
         } else {
-            ("/venv/bin", "/osdk/node/bin", "/usr/bin")
+            (
+                "/venv/bin",
+                "/osdk/shims",
+                "/osdk/go/bin",
+                "/usr/bin",
+                "/extra",
+            )
         };
-        let path = std::env::join_paths([user, added, base]).unwrap();
-        let recorded = std::env::join_paths([added]).unwrap();
-        let kept: Vec<PathBuf> =
-            std::env::split_paths(&super::without_added_entries(&path, &recorded)).collect();
-        assert_eq!(kept, vec![PathBuf::from(user), PathBuf::from(base)]);
-        // Nothing recorded, nothing removed.
-        let untouched = super::without_added_entries(&path, std::ffi::OsStr::new(""));
-        assert_eq!(std::env::split_paths(&untouched).count(), 3);
+        // The first full match was supplied by the user, the second by the
+        // hook. The two extra shim entries are independent of both.
+        let path = std::env::join_paths([user, shim, tool, base, shim, tool, shim, tail, shim, ""])
+            .unwrap();
+        let recorded = std::env::join_paths([shim, tool]).unwrap();
+        let expected =
+            std::env::join_paths([user, shim, tool, base, shim, tail, shim, ""]).unwrap();
+        let remove = |mark: Option<&str>| {
+            super::without_added_entries(&path, &recorded, mark.map(OsStr::new), None)
+        };
+        assert_eq!(remove(Some("2/2")), expected);
+        let legacy = std::env::join_paths([user, base, shim, tool, shim, tail, shim, ""]).unwrap();
+        assert_eq!(remove(None), legacy);
+        for invalid in ["", "bad", "1/1", "3/2", "0/2", "01/2", "+1/2", "1/2/2"] {
+            assert_eq!(remove(Some(invalid)), path, "{invalid}");
+        }
+        assert_eq!(
+            super::without_added_entries(&path, OsStr::new(""), None, None),
+            path
+        );
+        let partial = std::env::join_paths([shim, base, tool]).unwrap();
+        assert_eq!(
+            super::without_added_entries(&partial, &recorded, Some(OsStr::new("1/1")), None),
+            partial
+        );
     }
 
-    /// Git Bash records `OSDK_ADDED_PATH` in its own `/c/dir:/d/dir` spelling;
-    /// a native process must still recognise those entries in its `C:\` PATH.
+    #[test]
+    fn ambient_path_counts_overlapping_matches() {
+        use std::ffi::OsStr;
+
+        let path = std::env::join_paths(["a", "a", "a", "tail"]).unwrap();
+        let added = std::env::join_paths(["a", "a"]).unwrap();
+        let remove =
+            |marker| super::without_added_entries(&path, &added, Some(OsStr::new(marker)), None);
+        assert_eq!(remove("2/2"), std::env::join_paths(["a", "tail"]).unwrap());
+        assert_eq!(remove("1/1"), path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambient_path_compares_unix_entries_exactly() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = OsStr::from_bytes(b"/BIN:/bin:/bin/:/bin\\:/\xff:/\xfe::");
+        assert_eq!(
+            super::without_added_entries(path, OsStr::new("/bin"), Some(OsStr::new("1/1")), None),
+            OsStr::from_bytes(b"/BIN:/bin/:/bin\\:/\xff:/\xfe::")
+        );
+        assert_eq!(
+            super::without_added_entries(path, OsStr::from_bytes(b"/\xfe"), None, None),
+            OsStr::from_bytes(b"/BIN:/bin:/bin/:/bin\\:/\xff::")
+        );
+    }
+
+    /// A native child of Git Bash receives the unconverted bookkeeping
+    /// variable alongside Windows PATH, including any user-owned aliases.
     #[cfg(windows)]
     #[test]
     fn ambient_path_understands_git_bash_spelling_of_added_entries() {
-        let path =
-            std::ffi::OsString::from(r"C:\venv\Scripts;C:\OSDK\Node\bin;D:\tools;C:\Windows");
-        let recorded = std::ffi::OsStr::new("/c/osdk/node/bin:/d/tools");
-        let kept = super::without_added_entries(&path, recorded);
+        use std::ffi::OsStr;
+
+        let path = OsStr::new(
+            r#"C:\venv\Scripts;"C:\OSDK\Node\bin";d:/tools;"C:\name;with;semicolons";C:/Osdk/Node/bin;D:\tools;"#,
+        );
+        let recorded = OsStr::new("/c/osdk/node/bin:/d/tools");
+        let kept = super::without_added_entries(path, recorded, Some(OsStr::new("2/2")), None);
         assert_eq!(
             kept,
-            std::ffi::OsString::from(r"C:\venv\Scripts;C:\Windows")
+            OsStr::new(r#"C:\venv\Scripts;"C:\OSDK\Node\bin";d:/tools;"C:\name;with;semicolons";"#)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ambient_path_restores_zsh_entries_with_msys_anchors() {
+        use std::ffi::OsStr;
+
+        let path = OsStr::new(r"C:\OSDK\shims;D:\Go\bin;C:\Right;D:\tail");
+        let added = OsStr::new("/c/osdk/shims:/d/go/bin");
+        let moved = OsStr::new("alr:/c/left:/c/right:/c/OSDK/shims:");
+        let remove = |marker: Option<&str>| {
+            super::without_added_entries(path, added, marker.map(OsStr::new), Some(moved))
+        };
+        assert_eq!(
+            remove(Some("1/1")),
+            OsStr::new(r"C:\OSDK\shims;C:\Right;D:\tail")
+        );
+        assert_eq!(remove(Some("1/2")), path);
+        assert_eq!(remove(None), OsStr::new(r"C:\Right;D:\tail"));
+    }
+
+    // Zsh collapsed the second `middle` at activation. It returns only while
+    // a copy is still on PATH; the displaced shim always returns.
+    #[cfg(unix)]
+    #[test]
+    fn ambient_path_keeps_a_collapsed_directory_deleted_after_activation() {
+        use std::ffi::OsStr;
+
+        let added = OsStr::new("/shims:/go/bin");
+        let moved = OsStr::new("alr:/left:/middle:/shims:al:/right::/middle:");
+        let remove = |path: &str, moved| {
+            super::without_added_entries(OsStr::new(path), added, Some(OsStr::new("1/1")), moved)
+        };
+        assert_eq!(
+            remove("/shims:/go/bin:/left:/right", Some(moved)),
+            OsStr::new("/left:/shims:/right")
+        );
+        assert_eq!(
+            remove("/shims:/go/bin:/left:/middle:/right", Some(moved)),
+            OsStr::new("/left:/shims:/middle:/right:/middle")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ambient_path_keeps_a_collapsed_directory_deleted_after_activation() {
+        use std::ffi::OsStr;
+
+        let added = OsStr::new("/c/shims:/c/go/bin");
+        let moved = OsStr::new("alr:/c/left:/c/middle:/c/shims:al:/c/right::/c/middle:");
+        let remove = |path: &str| {
+            super::without_added_entries(
+                OsStr::new(path),
+                added,
+                Some(OsStr::new("1/1")),
+                Some(moved),
+            )
+        };
+        assert_eq!(
+            remove(r"C:\shims;C:\go\bin;C:\left;C:\right"),
+            OsStr::new(r"C:\left;C:\shims;C:\right")
+        );
+        assert_eq!(
+            remove(r"C:\shims;C:\go\bin;C:\left;C:\middle;C:\right"),
+            OsStr::new(r"C:\left;C:\shims;C:\middle;C:\right;C:\middle")
         );
     }
 

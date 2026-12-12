@@ -50,6 +50,14 @@ use crate::platform::{Platform, PlatformFilter};
 /// Config key carrying a task's platform filter, shared with `[tools]`.
 pub const PLATFORM_FILTER_KEY: &str = "when";
 
+fn is_path_key(key: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case("PATH")
+    } else {
+        key == "PATH"
+    }
+}
+
 /// One entry of a `run` list.
 ///
 /// Ordinary commands are plain strings; the table forms exist for the two cases

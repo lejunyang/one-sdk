@@ -1256,6 +1256,787 @@ fn task_path_drops_entries_an_outer_activation_added() {
     assert!(!stdout.contains(&added), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn bash_activation_preserves_existing_shims_on_deactivation_and_refresh() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project_a, project_b) = activation_go_projects(root);
+
+    let shims = root.join("data/shims");
+    let original = std::env::join_paths([
+        root.join("left"),
+        shims.clone(),
+        root.join("middle"),
+        shims,
+        root.join("right"),
+    ])
+    .unwrap();
+    let program = r#"
+set -eu
+osdk=$1
+shims="$OSDK_DATA_DIR/shims"
+go_bin="$OSDK_INSTALL_DIR/go/1.22.5/bin"
+original=$PATH
+test "$(command -v go)" = "$shims/go"
+test "$(go version)" = osdk-trial-go-1.22.5
+
+# With an unwritable TMPDIR Bash can fall back to /tmp. Block temporary
+# writes in that directory too, without requiring a read-only mount.
+temp_limit=$(ulimit -Sf)
+limit_temp_writes() {
+  if [ "${TMPDIR-}" = /proc ]; then
+    trap '' XFSZ
+    ulimit -Sf 0
+  fi
+}
+limit_temp_writes
+eval "$("$osdk" --offline activate bash)"
+test "$PATH" = "$shims:$go_bin:$original"
+test "$OSDK_ADDED_PATH" = "$shims:$go_bin"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+test "$(command -v go)" = "$shims/go"
+_osdk_hook
+_osdk_hook
+test "$PATH" = "$shims:$go_bin:$original"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+
+if [ "$2" = deactivate ]; then
+  eval "$("$osdk" deactivate bash)"
+  hash -r
+  test "$(go version)" = osdk-trial-go-1.22.5
+else
+  if [ "${TMPDIR-}" = /proc ]; then ulimit -Sf "$temp_limit"; fi
+  cd ../B
+  # Run as children of the still-activated shell, before the first B prompt.
+  "$osdk" --offline env --format json > path.json
+  "$osdk" --offline env --format dotenv > path.env
+  "$osdk" --offline exec --no-deps -- /bin/sh -c 'printf "%s" "$PATH"' > path.exec
+  "$osdk" --offline run --no-deps show-path > path.run
+  limit_temp_writes
+  _osdk_hook
+  _osdk_hook
+fi
+printf 'PATH=%s\n' "$PATH"
+test "$PATH" = "$original"
+test "$(command -v go)" = "$shims/go"
+test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}"
+"#;
+    for trigger in ["deactivate", "refresh"] {
+        let mut bash = isolated_command(root, &project_a, Path::new("/bin/bash"));
+        bash.args(["--noprofile", "--norc", "-c", program, "test"])
+            .arg(osdk())
+            .arg(trigger)
+            .env("PATH", &original)
+            .env("OSDK_OFFLINE", "true")
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &project_b);
+        // Bash 5.0 uses temporary files for here-strings even with a short
+        // PATH. Linux's /proc rules out creating one, including as root.
+        if cfg!(target_os = "linux") {
+            bash.env("BASH_COMPAT", "5.0").env("TMPDIR", "/proc");
+        }
+        let output = run_with_timeout(bash, ISOLATED_COMMAND_TIMEOUT);
+        assert!(
+            output.status.success(),
+            "{trigger}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let read = |name| std::fs::read_to_string(project_b.join(name)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&read("path.json")).unwrap();
+    let original = original.to_str().unwrap();
+    assert_eq!(json["PATH"].as_str(), Some(original));
+    let dotenv = read("path.env");
+    assert_eq!(
+        dotenv.lines().find_map(|line| line.strip_prefix("PATH=")),
+        Some(original)
+    );
+    assert_eq!(read("path.exec"), original);
+    assert_eq!(read("path.run"), original);
+}
+
+#[cfg(unix)]
+fn activation_go_projects(root: &Path) -> (PathBuf, PathBuf) {
+    let project_a = root.join("A");
+    let project_b = root.join("B");
+    for project in [&project_a, &project_b] {
+        std::fs::create_dir(project).unwrap();
+    }
+    std::fs::write(project_a.join("osdk.toml"), "[tools]\ngo = \"1.22.5\"\n").unwrap();
+    std::fs::write(
+        project_b.join("osdk.toml"),
+        r#"[tasks.show-path]
+run = [{ argv = ["/bin/sh", "-c", 'printf "%s" "$PATH"'] }]
+"#,
+    )
+    .unwrap();
+    let install = root.join("installs/go/1.22.5");
+    write_executable(
+        &install.join("bin/go"),
+        "#!/bin/sh\nprintf 'osdk-trial-go-1.22.5\\n'\n",
+    );
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+
+    let reshim = run_isolated_in(root, &project_a, &["--offline", "reshim"]);
+    assert!(
+        reshim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reshim.stderr)
+    );
+
+    (project_a, project_b)
+}
+
+#[cfg(unix)]
+fn activation_test_shell(name: &str) -> Option<PathBuf> {
+    std::env::var_os(format!("OSDK_TEST_{}", name.to_ascii_uppercase()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_activation_restores_unique_path_for_shells_and_native_children() {
+    let Some(zsh) = activation_test_shell("zsh") else {
+        eprintln!("skipping Zsh: not available");
+        return;
+    };
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project_a, project_b) = activation_go_projects(root);
+    let program = r#"
+set -e
+osdk=$1 root=$2 variant=$3 action=$4
+shims="$OSDK_DATA_DIR/shims"
+go_bin="$OSDK_INSTALL_DIR/go/1.22.5/bin"
+left="$root/left" right="$root/right" extra="$root/extra" tail="$root/tail"
+if [ "$variant" = scalar ]; then
+  typeset -U PATH
+  path=("$left" "$shims" "$right" "$shims" "$left" "" "")
+  active="$shims:$go_bin:$left:$right:"
+elif [ "$variant" = scalar-remove-middle ]; then
+  typeset -U PATH
+  path=("$left" "$shims" "$root/middle" "$right" "$root/middle")
+  active="$shims:$go_bin:$left:$root/middle:$right"
+else
+  typeset -U PATH path
+  PATH="$left:$shims:$right"
+  active="$shims:$go_bin:$left:$right"
+fi
+original=$PATH
+test "$(command -v go)" = "$shims/go"
+eval "$("$osdk" --offline activate zsh)"
+test "$PATH" = "$active"
+test "$OSDK_ADDED_PATH" = "$shims:$go_bin"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+test "$(command -v go)" = "$shims/go"
+test "$(go version)" = osdk-trial-go-1.22.5
+_osdk_hook
+_osdk_hook
+test "$PATH" = "$active"
+
+case $variant in
+  scalar-remove-middle)
+    path=( "${(@)path:#$root/middle}" )
+    original="$left:$shims:$right"
+    ;;
+  adjacent)
+    # Delete the previous anchor, while also adding entries on both sides.
+    PATH="$extra:$shims:$go_bin:$right:$tail"
+    original="$extra:$shims:$right:$tail"
+    ;;
+  bash)
+    /bin/bash --noprofile --norc -e -c '
+      osdk=$1 left=$2 shims=$3 right=$4 action=$5
+      eval "$("$osdk" deactivate bash)"
+      printf "%s" "$PATH" > child-deactivated
+      PATH="$left:$right"
+      eval "$("$osdk" --offline activate bash)"
+      cd ../B
+      "$osdk" --offline env --format json > path.json
+      if [ "$action" = deactivate ]; then
+        eval "$("$osdk" deactivate bash)"
+      else
+        _osdk_hook
+      fi
+      printf "%s" "$PATH" > path.shell
+      test -z "${OSDK_ZSH_PATH_MOVED+x}"
+    ' test "$osdk" "$left" "$shims" "$right" "$action"
+    exit
+    ;;
+esac
+
+# Check native consumers in B before any hook has refreshed the shell.
+(
+  cd ../B
+  "$osdk" --offline env --format json > path.json
+  "$osdk" --offline env --format dotenv > path.env
+  "$osdk" --offline exec --no-deps -- /bin/sh -c 'printf "%s" "$PATH"' > path.exec
+  "$osdk" --offline run --no-deps show-path > path.run
+)
+if [ "$action" = deactivate ]; then
+  eval "$("$osdk" deactivate zsh)"
+  eval "$("$osdk" deactivate zsh)"
+  test "$(go version)" = osdk-trial-go-1.22.5
+else
+  cd ../B
+  _osdk_hook
+  _osdk_hook
+fi
+printf "%s" "$PATH" > "$root/B/path.shell"
+test "$PATH" = "$original"
+test "$(command -v go)" = "$shims/go"
+test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}${OSDK_ZSH_PATH_MOVED+x}"
+"#;
+
+    let read = |name| std::fs::read_to_string(project_b.join(name)).unwrap();
+    let path = |entries| {
+        std::env::join_paths(entries)
+            .unwrap()
+            .into_string()
+            .unwrap()
+    };
+    let left = root.join("left");
+    let shims = root.join("data/shims");
+    let right = root.join("right");
+    for (variant, expected) in [
+        (
+            "both",
+            path(vec![left.clone(), shims.clone(), right.clone()]),
+        ),
+        (
+            "adjacent",
+            path(vec![
+                root.join("extra"),
+                shims.clone(),
+                right.clone(),
+                root.join("tail"),
+            ]),
+        ),
+        (
+            "scalar",
+            path(vec![
+                left.clone(),
+                shims.clone(),
+                right.clone(),
+                shims.clone(),
+                left.clone(),
+                PathBuf::new(),
+                PathBuf::new(),
+            ]),
+        ),
+        (
+            "scalar-remove-middle",
+            path(vec![left.clone(), shims.clone(), right.clone()]),
+        ),
+        ("bash", path(vec![left.clone(), right.clone()])),
+    ] {
+        for action in ["deactivate", "refresh"] {
+            let mut command = isolated_command(root, &project_a, &zsh);
+            command
+                .args(["-f", "-c", program, "test"])
+                .arg(osdk())
+                .arg(root)
+                .args([variant, action])
+                .env("OSDK_OFFLINE", "true")
+                .env("OSDK_TRUSTED_CONFIG_PATHS", &project_b);
+            let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+            assert!(
+                output.status.success(),
+                "{variant}/{action}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_str(&read("path.json")).unwrap();
+            assert_eq!(
+                json["PATH"].as_str(),
+                Some(expected.as_str()),
+                "{variant}/{action} env"
+            );
+            assert_eq!(read("path.shell"), expected, "{variant}/{action} shell");
+            if variant == "bash" {
+                let stopped = std::fs::read_to_string(project_a.join("child-deactivated")).unwrap();
+                assert_eq!(
+                    stopped,
+                    path(vec![left.clone(), shims.clone(), right.clone()])
+                );
+            } else {
+                assert_eq!(
+                    read("path.env")
+                        .lines()
+                        .find_map(|line| line.strip_prefix("PATH=")),
+                    Some(expected.as_str()),
+                    "{variant}/{action} dotenv"
+                );
+                assert_eq!(read("path.exec"), expected, "{variant}/{action} exec");
+                assert_eq!(read("path.run"), expected, "{variant}/{action} task");
+            }
+        }
+    }
+    eprintln!("verified real Zsh unique PATH, native inheritance, and Bash child reactivation");
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_activation_path_handoff_preserves_shims_and_repetitions() {
+    let Some(zsh) = activation_test_shell("zsh") else {
+        eprintln!("skipping activation handoff: Zsh not available");
+        return;
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let config = project.join("osdk.toml");
+    let mut contents = std::fs::read_to_string(&config).unwrap();
+    contents.push_str(
+        r#"
+[tasks.nested]
+run = [{ argv = ["/bin/sh", "-c", 'cd ../B; "$OSDK_HANDOFF_CLI" --offline env --format json'] }]
+
+[tasks.nested-lua]
+lua = """
+assert(os.getenv("OSDK_ZSH_PATH_MOVED") == nil)
+local result = exec { "/bin/sh", "-c", 'cd ../B; "$OSDK_HANDOFF_CLI" --offline env --format json', check = true }
+print(result.stdout)
+"""
+"#,
+    );
+    std::fs::write(config, contents).unwrap();
+
+    let fish_program = r#"
+set -l cli $argv[1]
+set -l root $argv[2]
+if test "$argv[4]" = child-remove-middle
+    set -l middle_index (contains -i -- "$root/middle" $PATH); or exit 1
+    set -e PATH[$middle_index]
+    not contains -- "$root/middle" $PATH; or exit 1
+end
+if test "$argv[3]" = deactivate
+    "$cli" deactivate fish | source; or exit 1
+else
+    if test "$argv[4]" = child-remove-middle
+        cd "$root/B"; or exit 1
+    end
+    "$cli" --offline activate fish | source; or exit 1
+    cd "$root/B"; or exit 1
+    _osdk_hook; or exit 1
+end
+test (command -s go) = "$root/data/shims/go"; or exit 1
+if test "$argv[4]" = child-remove-middle
+    /bin/sh -ec 'cd "$1"; go version' test "$root/A"; or exit 1
+end
+set -q OSDK_ZSH_PATH_MOVED; and exit 1
+string join : $PATH
+"#;
+    let powershell_program = root.join("handoff.ps1");
+    std::fs::write(
+        &powershell_program,
+        r#"
+param($Cli, $Root, $Action, $Form)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+foreach ($name in 'IsWindows', 'IsLinux', 'IsMacOS') {
+    if (Test-Path "Variable:$name") { Remove-Variable -Name $name -Force }
+}
+# Unix PowerShell prepends its own installation directory when it starts.
+$hostPrefix = "$PSHOME" + [IO.Path]::PathSeparator
+if ($env:PATH.StartsWith($hostPrefix, [StringComparison]::Ordinal)) {
+    $env:PATH = $env:PATH.Substring($hostPrefix.Length)
+}
+if ($Form -eq 'child-remove-middle') {
+    $entries = $env:PATH.Split(':')
+    if (@($entries -ceq "$Root/middle").Count -ne 1) { throw "expected one middle: $env:PATH" }
+    $env:PATH = ($entries -cne "$Root/middle") -join ':'
+}
+if ($Action -eq 'deactivate') {
+    & $Cli deactivate powershell | Out-String | Invoke-Expression
+} else {
+    if ($Form -eq 'child-remove-middle') { Set-Location -LiteralPath "$Root/B" }
+    & $Cli --offline activate powershell | Out-String | Invoke-Expression
+    Set-Location -LiteralPath "$Root/B"
+    Invoke-OsdkHook
+}
+if ((Get-Command go).Source -cne "$Root/data/shims/go") { throw "shim missing from PATH: $env:PATH" }
+if ($Form -eq 'child-remove-middle') {
+    & /bin/sh -ec 'cd "$1"; go version' test "$Root/A"
+    if ($LASTEXITCODE -ne 0) { throw 'Go shim failed' }
+}
+if (Test-Path Env:OSDK_ZSH_PATH_MOVED) { throw 'stale PATH record' }
+[Console]::WriteLine($env:PATH)
+"#,
+    )
+    .unwrap();
+    let zsh_child = r#"
+set -e
+cli=$1 root=$2 action=$3 form=$4
+shim="$OSDK_DATA_DIR/shims"
+test "$(command -v go)" = "$shim/go"
+if [ "$form" = remove-middle ]; then
+    path=( "${(@)path:#$root/middle}" )
+fi
+case "$action" in
+    env)
+        cd "$root/B"
+        "$cli" --offline env --format json
+        exit
+        ;;
+    deactivate)
+        eval "$("$cli" deactivate zsh)"
+        ;;
+    refresh)
+        eval "$("$cli" --offline activate zsh)"
+        cd "$root/B"
+        _osdk_hook
+        _osdk_hook
+        ;;
+esac
+test "$(command -v go)" = "$shim/go" || {
+    printf 'Go shim disappeared from PATH <%s>\n' "$PATH" >&2
+    exit 1
+}
+test -z "${OSDK_ZSH_PATH_PENDING+x}${OSDK_ZSH_PATH_MOVED+x}"
+printf '%s' "$PATH"
+"#;
+    let program = r#"
+set -e
+cli=$OSDK_HANDOFF_CLI root=$1 form=$2
+shift 2
+shim="$OSDK_DATA_DIR/shims"
+if [ "$form" = scalar ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/right" "$shim" "$root/left")
+elif [ "$form" = remove-middle ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/middle" "$root/right" "$root/middle")
+elif [ "$form" = child-remove-middle ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/middle" "$root/right" "$shim" "$root/middle" "$root/right")
+else
+    typeset -U PATH path
+    PATH="$root/left:$shim:$root/right"
+    if [ "$form" = segment ]; then
+        PATH="$root/left:$shim:$OSDK_INSTALL_DIR/go/1.22.5/bin:$root/right"
+    fi
+fi
+original=$PATH
+eval "$("$cli" --offline activate zsh)"
+test "$(command -v go)" = "$shim/go"
+test -n "$OSDK_ZSH_PATH_MOVED"
+if [ "$1" = native ]; then
+    ( cd ../B; "$cli" --offline env --format json ) > "$root/direct.json"
+    "$cli" --offline exec --no-deps -- /bin/sh -c '
+        test -z "${OSDK_ZSH_PATH_MOVED+x}" || exit 7
+        cd ../B
+        "$OSDK_HANDOFF_CLI" --offline env --format json
+    ' > "$root/exec.json"
+    task=$2
+    "$cli" --offline run --no-deps "$task" > "$root/task.json"
+elif [ "$1" = exec-zsh ]; then
+    shift
+    "$cli" --offline exec --no-deps -- "$@" > "$root/zsh.out"
+else
+    actual=$("$@")
+    if [ "$form" = child-remove-middle ]; then
+        # The skipped record sits between displaced shims and a collapsed
+        # copy of right, which must still be restored in order.
+        case "$OSDK_ZSH_PATH_MOVED" in
+            *":$shim:"*":$root/middle:"*":$root/right:") ;;
+            *) printf 'unexpected displacement record <%s>\n' "$OSDK_ZSH_PATH_MOVED" >&2; exit 1 ;;
+        esac
+        original=$(printf 'osdk-trial-go-1.22.5\n%s' "$root/left:$shim:$root/right:$shim:$root/right")
+        printf '%s\n' "$actual"
+    fi
+    if [ "$actual" != "$original" ]; then
+        printf 'expected PATH <%s>, got <%s>\n' "$original" "$actual" >&2
+        exit 1
+    fi
+fi
+"#;
+
+    let run = |form: &str, args: &[&std::ffi::OsStr]| {
+        let mut zsh = isolated_command(root, &project, &zsh);
+        zsh.args(["-f", "-c", program, "test"])
+            .arg(root)
+            .arg(form)
+            .args(args)
+            .env("OSDK_HANDOFF_CLI", osdk())
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &project);
+        let result = run_with_timeout(zsh, ISOLATED_COMMAND_TIMEOUT);
+        assert!(
+            result.status.success(),
+            "{form} {args:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+    };
+    let path_json = |name| {
+        let raw = std::fs::read(root.join(name)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        json["PATH"].as_str().unwrap().to_owned()
+    };
+    for form in ["both", "scalar"] {
+        for task in ["nested", "nested-lua"] {
+            if task == "nested-lua" && !cfg!(feature = "scripts") {
+                continue;
+            }
+            run(form, &["native".as_ref(), task.as_ref()]);
+            let direct = path_json("direct.json");
+            let left = root.join("left");
+            let shims = root.join("data/shims");
+            let right = root.join("right");
+            let mut entries = vec![&left, &shims, &right];
+            if form == "scalar" {
+                entries.extend([&shims, &left]);
+            }
+            assert_eq!(
+                std::ffi::OsStr::new(&direct),
+                std::env::join_paths(entries).unwrap()
+            );
+            assert_eq!(path_json("exec.json"), direct, "exec {form}");
+            assert_eq!(path_json("task.json"), direct, "{task} {form}");
+        }
+    }
+    for form in ["both", "scalar", "child-remove-middle"] {
+        for action in ["deactivate", "refresh"] {
+            if let Some(fish) = activation_test_shell("fish") {
+                run(
+                    form,
+                    &[
+                        fish.as_os_str(),
+                        "--no-config".as_ref(),
+                        "-c".as_ref(),
+                        fish_program.as_ref(),
+                        osdk().as_os_str(),
+                        root.as_os_str(),
+                        action.as_ref(),
+                        form.as_ref(),
+                    ],
+                );
+            }
+            if let Some(pwsh) = activation_test_shell("pwsh") {
+                run(
+                    form,
+                    &[
+                        pwsh.as_os_str(),
+                        "-NoProfile".as_ref(),
+                        "-NonInteractive".as_ref(),
+                        "-File".as_ref(),
+                        powershell_program.as_os_str(),
+                        osdk().as_os_str(),
+                        root.as_os_str(),
+                        action.as_ref(),
+                        form.as_ref(),
+                    ],
+                );
+            }
+        }
+    }
+    let left = root.join("left");
+    let shims = root.join("data/shims");
+    let right = root.join("right");
+    let tool = root.join("installs/go/1.22.5/bin");
+    for (form, entries) in [
+        ("both", vec![&left, &shims, &right]),
+        ("scalar", vec![&left, &shims, &right, &shims, &left]),
+        ("segment", vec![&left, &shims, &tool, &right]),
+        ("remove-middle", vec![&left, &shims, &right]),
+    ] {
+        let expected = std::env::join_paths(entries).unwrap();
+        for action in ["env", "deactivate", "refresh"] {
+            run(
+                form,
+                &[
+                    "exec-zsh".as_ref(),
+                    zsh.as_os_str(),
+                    "-fc".as_ref(),
+                    zsh_child.as_ref(),
+                    "test".as_ref(),
+                    osdk().as_os_str(),
+                    root.as_os_str(),
+                    action.as_ref(),
+                    form.as_ref(),
+                ],
+            );
+            let actual = if action == "env" {
+                path_json("zsh.out")
+            } else {
+                std::fs::read_to_string(root.join("zsh.out")).unwrap()
+            };
+            assert_eq!(std::ffi::OsStr::new(&actual), expected, "{form}/{action}");
+        }
+    }
+    eprintln!(
+        "verified Zsh -> exec/run and exec -> Zsh; Fish available={}, PowerShell available={}",
+        activation_test_shell("fish").is_some(),
+        activation_test_shell("pwsh").is_some(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_path_removal_preserves_manual_directory_deletions() {
+    let Some(bash) = activation_test_shell("bash") else {
+        eprintln!("skipping manual PATH edit: Bash not available");
+        return;
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let program = r#"
+set -eu
+cli=$1 root=$2 action=$3 source=$4 edit=$5
+shims="$OSDK_DATA_DIR/shims"
+if [[ $source == activate ]]; then
+    eval "$("$cli" --offline activate bash)"
+fi
+test "${PATH#"$shims:$OSDK_INSTALL_DIR/go/1.22.5/bin:"}" != "$PATH"
+test "$(command -v go)" = "$shims/go"
+edited=":$PATH:"
+edited="${edited/":$root/right:$root/middle:"/":$root/right:"}"
+if [[ $edit == remove-shim ]]; then
+    edited="${edited/":$root/left:$shims:"/":$root/left:"}"
+fi
+edited="${edited#:}"
+export PATH="${edited%:}"
+case "$action" in
+    env) cd "$root/B"; "$cli" --offline env --format json; exit ;;
+    deactivate) eval "$("$cli" deactivate bash)" ;;
+    refresh)
+        cd "$root/B"
+        if [[ $source == activate ]]; then
+            _osdk_hook; _osdk_hook
+        else
+            eval "$("$cli" --offline hook-env --shell bash)"
+        fi ;;
+esac
+hash -r
+if [[ $edit == remove-shim ]]; then
+    if command -v go >/dev/null; then
+        printf 'Unexpected Go entry: %s\n' "$(command -v go)" >&2
+        exit 1
+    fi
+else
+    test "$(command -v go)" = "$shims/go"
+fi
+printf '%s' "$PATH"
+"#;
+    for (edit, extra_dirs, source) in [
+        ("keep-shim", 0, "activate"),
+        ("remove-shim", 165, "activate"),
+        ("remove-shim", 165, "exec"),
+    ] {
+        let shim = root.join("data/shims");
+        let mut entries = vec![
+            root.join("left"),
+            shim.clone(),
+            root.join("middle"),
+            root.join("right"),
+            root.join("middle"),
+        ];
+        entries.extend(
+            (0..extra_dirs)
+                .map(|index| PathBuf::from(format!("/long-dir-{index:03}-{}", "x".repeat(89)))),
+        );
+        let initial = std::env::join_paths(&entries).unwrap();
+        entries.remove(4);
+        if edit == "remove-shim" {
+            assert!(initial.len() > 16 * 1024);
+            entries.remove(1);
+        }
+        let expected = std::env::join_paths(&entries).unwrap();
+        for action in ["env", "deactivate", "refresh"] {
+            let mut command = if source == "exec" {
+                let mut command = isolated_command(root, &project, &osdk());
+                command
+                    .args(["--offline", "exec", "--no-deps", "--"])
+                    .arg(&bash);
+                command
+            } else {
+                isolated_command(root, &project, &bash)
+            };
+            command
+                .env("PATH", &initial)
+                .args(["--noprofile", "--norc", "-c", program, "test"])
+                .arg(osdk())
+                .arg(root)
+                .args([action, source, edit]);
+            let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+            assert!(
+                output.status.success(),
+                "{source}/{edit}/{action}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let actual = if action == "env" {
+                let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                json["PATH"].as_str().unwrap().to_owned()
+            } else {
+                stdout
+            };
+            assert_eq!(
+                std::ffi::OsStr::new(&actual),
+                expected,
+                "{source}/{edit}/{action}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_starts_with_a_long_path_with_repeated_directories() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let repeated: Vec<_> = (0..150)
+        .map(|index| PathBuf::from(format!("existing-bin-{index:03}-with-path")))
+        .collect();
+    let left = PathBuf::from("l".repeat(512));
+    let right = PathBuf::from("r".repeat(512));
+    let shim = root.join("data/shims");
+    let path = std::env::join_paths(
+        repeated
+            .iter()
+            .chain([&shim, &left])
+            .chain(&repeated)
+            .chain([&right]),
+    )
+    .unwrap();
+    let mut command = isolated_command(root, &project, &osdk());
+    command.env("PATH", &path).args([
+        "--offline",
+        "exec",
+        "--no-deps",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"test -z "${OSDK_ZSH_PATH_PENDING+x}" && printf '%s' "$PATH""#,
+    ]);
+    let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+    assert!(
+        output.status.success(),
+        "PATH length {}: {}",
+        path.len(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = std::env::join_paths(
+        [shim, root.join("installs/go/1.22.5/bin")]
+            .into_iter()
+            .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(std::ffi::OsStr::new(&stdout), expected);
+}
+
 /// One pinned tool that is not installed (a fresh clone, a `.nvmrc` moved by a
 /// pull) used to leave the whole directory unactivated. The hook now activates
 /// the rest and names the missing tool -- once, not above every prompt -- while

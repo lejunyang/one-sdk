@@ -532,6 +532,11 @@ fn exec_in_project_environment(app: &App, command: &[String]) -> Result<std::pro
         };
     }
     child.args(args).envs(&env);
+    osdk_core::execution::apply_path_record(
+        &mut child,
+        env["PATH"].as_ref(),
+        delta.path_prepend.len(),
+    );
     exec_foreground(&mut child, &program).map_err(|error| match missing_tool_flag_hint(command) {
         Some(hint) => error.context(hint),
         None => error,

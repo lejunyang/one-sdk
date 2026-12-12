@@ -13,7 +13,8 @@ $names = @('HOME', 'USERPROFILE', 'GOENV', 'GOPROXY', 'GOPRIVATE', 'GONOPROXY', 
     'OSDK_TASK', 'OSDK_TASK_NAME', 'OSDK_TASK_ROOT', 'OSDK_OFFLINE', 'OSDK_MANAGED_ENV',
     'OSDK_APPLIED_GOPROXY', 'OSDK_TRUSTED_CONFIG_PATHS', 'OSDK_DATA_DIR', 'OSDK_CONFIG_DIR',
     'OSDK_CACHE_DIR', 'OSDK_STORE_DIR', 'OSDK_INSTALL_DIR', 'OSDK_ORIGINAL_PATH',
-    'OSDK_ORIGINAL_PATH_SET', 'OSDK_ADDED_PATH')
+    'OSDK_ORIGINAL_PATH_SET', 'OSDK_ADDED_PATH', 'OSDK_ADDED_PATH_MATCH',
+    'OSDK_ZSH_PATH_MOVED', 'OSDK_ZSH_PATH_PENDING')
 $names += @(Get-ChildItem Env: | Where-Object Name -Like 'OSDK_ORIG_*' | ForEach-Object Name)
 foreach ($name in ($names | Select-Object -Unique)) {
     $original[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')

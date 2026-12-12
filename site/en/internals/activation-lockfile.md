@@ -8,7 +8,54 @@ This page documents behavior in the current source. The main entry points are th
 
 The PowerShell wrapper preserves an existing `prompt`: activation captures whatever `prompt` is installed (falling back to the builtin default), calls it after its own hook, and `osdk deactivate powershell` puts it back. Oh My Posh, Starship, and hand-written prompts therefore survive activation. Earlier versions used `PostCommandLookupAction`, which fires on every *command lookup*, so a ten-iteration loop re-ran the whole activation 22 times; it is now the prompt-level hook described above.
 
-Each hook invocation runs `osdk hook-env`. [`compute_env_delta`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L217) walks the backends, resolves versions again for the current directory, selects installed versions only, and collects real bin directories and backend environment variables. The CLI then layers shared package-manager cache variables and enabled model-provider variables on top. The emitted code replaces the PATH entries recorded in `OSDK_ADDED_PATH` by the new set at the same position (prepending when nothing is recorded), restores variables that are no longer managed, and sets the current variables, so repeated refreshes do not accumulate path entries. PATH is deliberately not rebuilt from a copy captured at first activation: that copy discarded every change made since, such as a venv activated in the shell. The shell does the replacement itself, comparing entries in its own spelling, so Git Bash's `/c/dir` form never has to be converted back; only the native-side `ambient_path` parses both spellings. Original values of other variables are tracked through `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`; a session from an older version still holding `OSDK_ORIGINAL_PATH*` is restored from it once and then migrated; [`deactivation_script`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L107) restores them.
+Each hook invocation runs `osdk hook-env`. `compute_env_delta` resolves the
+installed versions for the current directory and collects their bin directories
+and environment variables. The CLI adds shared cache and enabled model-provider
+variables. In the shell, the refresh replaces the previously inserted PATH
+segment at its current position, restores variables whose scope ended, and
+sets the variables for the new directory. Entries added between prompts, such
+as a venv prefix, keep their place.
+
+`OSDK_ADDED_PATH` holds the inserted segment in the shell's PATH format.
+`OSDK_ADDED_PATH_MATCH` holds `ordinal/count`, with both numbers starting at
+one. Matching slides by one entry at a time, so overlapping matches count.
+If the number of matches agrees with the record, refresh replaces the recorded
+occurrence and deactivation removes it. When the record is unusable or the
+segment can no longer be identified, the existing PATH entries are preserved.
+A refresh with a new segment then prepends it and records its location.
+
+When either Zsh's `PATH` or its tied `path` array is already unique at activation, the
+inserted segment still takes priority. Activation records each entry displaced
+by deduplication and its surviving neighbors in `OSDK_ZSH_PATH_MOVED`. After
+matching the corresponding segment, all four shells and the native reader restore
+each entry after its former left neighbor, or before its former right neighbor
+if the left one is gone. Entries originally without either neighbor return
+to the segment's slot. If all original neighbors have disappeared, the entries
+go at the end of PATH. An entry sharing a directory with the inserted
+segment always returns. A duplicate of any other directory returns only
+while that directory remains on PATH after removing the inserted segment. This
+also preserves deletions made after a child shell inherits the activation. A
+skipped entry does not affect the positions of restored entries. The displacement
+record is replaced or cleared with its owning segment. When `osdk exec` and tasks rebuild a child's PATH, they
+pass along a record for the newly prepended segment. Descendants can then
+remove that segment while keeping entries already restored to inherited PATH.
+
+Only entries actually displaced during Zsh activation get a displacement
+record. Manual deletions and later Zsh deduplication can produce the same
+PATH. Refresh, deactivation, and native readers use the inserted segment and
+any existing displacement record. Entries folded by later deduplication may
+be lost. See [the shell activation limitation](../guide/basics/shell).
+
+The native reader (`ambient_path`) applies the same rules before computing
+the PATH for dotenv/JSON exports, `exec` without `--tool`, and tasks. It reads
+both native Windows and Git Bash drive spellings. Each reader preserves the
+order and spelling of the remaining entries. PowerShell started from Git Bash
+recognizes the inherited inserted segment the same way, and deactivation or a
+refresh withdraws it. Legacy sessions with just
+`OSDK_ADDED_PATH` use the first full match. Sessions carrying
+`OSDK_ORIGINAL_PATH*` still restore that snapshot once in the shell; native
+readers use it until the shell migrates. Other managed variables are restored
+from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`.
 
 ## Resolution order and shim priority
 
