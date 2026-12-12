@@ -264,9 +264,9 @@ jobs:
       - name: build windows runtime binaries
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}\osdk-ci-target
-        run: cargo build --locked --workspace --bins
+        # Reuse Cargo's test artifacts. The smoke still runs in a fresh SDK,
+        # Cargo home and target directory, with binaries built from this SHA.
+        run: cargo build --locked --workspace --bins --target-dir target
       - name: windows runtime matrix
         if: runner.os == 'Windows'
         timeout-minutes: 20
@@ -282,7 +282,7 @@ jobs:
           CARGO_HOME: ${{ runner.temp }}\osdk-ci-cargo
           RUSTUP_HOME: ${{ runner.temp }}\osdk-ci-rustup
           CARGO_TARGET_DIR: ${{ runner.temp }}\osdk-ci-target
-        run: ./scripts/windows-runtime-smoke.ps1 -BinDir "$env:CARGO_TARGET_DIR\debug"
+        run: ./scripts/windows-runtime-smoke.ps1 -BinDir "$env:GITHUB_WORKSPACE\target\debug"
 
   pypi-native-install:
     name: real pip/uv native source installs
