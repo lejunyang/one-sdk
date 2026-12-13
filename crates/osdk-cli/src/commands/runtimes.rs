@@ -15,11 +15,19 @@ pub fn node(app: &App, command: NodeCommand) -> Result<()> {
             to,
             to_global,
             package,
+            keep_shared,
             allow_scripts,
             apply,
         } => {
             if to_global {
-                super::npm_migration::migrate_to_shared(app, &from, &package, allow_scripts, apply)
+                super::npm_migration::migrate_to_shared(
+                    app,
+                    &from,
+                    &package,
+                    keep_shared,
+                    allow_scripts,
+                    apply,
+                )
             } else {
                 migrate_node_packages(
                     app,
@@ -2068,11 +2076,7 @@ pub(crate) fn system_python_candidates() -> Vec<std::path::PathBuf> {
 
 pub(crate) fn migrate_node_packages(app: &App, from: &str, to: &str, apply: bool) -> Result<()> {
     let _lock = apply
-        .then(|| {
-            osdk_core::lock::FileLock::acquire(
-                app.ctx.dirs.lock_dir("node").join("migrate-packages.lock"),
-            )
-        })
+        .then(|| super::npm_migration::lock_node_migration(app))
         .transpose()?;
     let source = managed_node_tools(app, from)?;
     let target = managed_node_tools(app, to)?;

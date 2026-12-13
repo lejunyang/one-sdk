@@ -6,7 +6,7 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 `命令行参数 > OSDK_* 环境变量 > 项目配置 > 用户配置 > 内置默认值`，配置文件之间的精确合并规则见
 [配置文件](./files#精确的覆盖与合并语义)。
 
-布尔变量接受 `1`、`true`、`yes`、`on`（不区分大小写）为真，其余任何值都视为假。枚举变量的值
+布尔变量接受 `1`、`true`、`yes`、`on`（不区分大小写）为真，其余任何值都视为假。`OSDK_SHIM_HOST_FALLBACK` 是例外，仅精确值 `0` 关闭。枚举变量的值
 无法识别时会被忽略，继续使用配置中的值，`OSDK_SELECTION` 例外，见下表。
 
 ## 目录
@@ -43,6 +43,12 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 | `OSDK_CONTAINER_RUNTIME` | `container.runtime` | `auto`、`docker`、`containerd` |
 | `OSDK_CONTAINER_BUILDER` | `container.builder` | `auto` 或经过验证的 Buildx 构建器名称 |
 | `OSDK_CONTAINER_PLATFORM` | `container.platform` | `runtime` 或 `OS/ARCH[/VARIANT]` |
+
+### Shell shim
+
+| 变量 | 作用 |
+| --- | --- |
+| `OSDK_SHIM_HOST_FALLBACK` | [无版本声明的 shim 回退到原 PATH](./tool-selection#unselected-shims)默认开启。仅精确值 `0` 关闭。 |
 
 ## 下载源与安全
 
@@ -105,6 +111,9 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 | `OSDK_SHIM_ACTIVE` | 旧版 shim 的内部标记；新版忽略继承值，并在启动工具时移除，不需用户配置 |
 | `OSDK_MANAGED_ENV`、`OSDK_ORIG_<NAME>` | 激活时记录被接管的变量及其原值，`deactivate` 据此恢复 |
 | `OSDK_MISSING_WARNED` | 激活已提示过的缺失工具（目录与工具集合），避免每个提示符重复提示 |
-| `OSDK_ADDED_PATH` | 上一次激活加入的 PATH 条目；下一个提示符只替换这些条目，`deactivate` 只移除它们。旧版本激活的会话带的是 `OSDK_ORIGINAL_PATH`，会在下一个提示符迁移 |
+| `OSDK_ADDED_PATH` | 上一次激活实际插入的一段连续 PATH 条目 |
+| `OSDK_ADDED_PATH_MATCH` | 插入段在所有完整匹配中的序号和匹配总数（例如 `1/2`）。刷新或停用用这两项记录定位插入段，保留其余同名条目，清理时一并移除两项记录 |
+| `OSDK_ZSH_PATH_MOVED` | Zsh 在激活前已启用 PATH 自动去重时，激活暂时移出的原 PATH 条目及其位置。记录与插入段一起更新或清除 |
+| `OSDK_ORIGINAL_PATH`、`OSDK_ORIGINAL_PATH_SET` | 旧版会话留下的激活前 PATH 快照及其存在标记。下一次提示符刷新会恢复快照一次、迁移到当前记录格式，并清除这两个变量 |
 
 `[settings.download_cache]` 使用 `max_size_bytes`（默认 2147483648；0 不保留；`"unlimited"` 不限）与 `max_age_secs`（默认 604800；0 不过期）。`OSDK_DOWNLOAD_CACHE_MAX_SIZE` 覆盖容量。详见[缓存与清理](../maintenance/cache)。

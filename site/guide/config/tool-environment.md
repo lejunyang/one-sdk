@@ -24,7 +24,7 @@
 | <span id="bun"></span>Bun (`bun`) | PATH → `bun` | `BUN_INSTALL` | `BUN_INSTALL_CACHE_DIR` / `bun` |
 | <span id="deno"></span>Deno (`deno`) | PATH → `deno` | `DENO_INSTALL_ROOT` | `DENO_DIR` / `deno` |
 | <span id="zig"></span>Zig (`zig`) | PATH → `zig` | 无 | `ZIG_GLOBAL_CACHE_DIR` / `zig` |
-| <span id="rust"></span>Rust (`rust`) | 不支持；`RUSTUP_HOME`/`CARGO_HOME` 不是 system 选择器 | `RUSTUP_HOME`、`CARGO_HOME` | 共享缓存层可设置 `CARGO_HOME` / `rust`，但选中的托管 Rust backend 随后设置自己的 home |
+| <span id="rust"></span>Rust (`rust`) | 不支持 | `RUSTUP_HOME`、`CARGO_HOME`，`RUSTUP_TOOLCHAIN` 设为所选工具链名 | `rust` 的共享缓存策略可设置 `CARGO_HOME`。选中 Rust 工具链时，优先使用隔离 Cargo home。 |
 | Maven、Gradle、Kotlin | 这些工具没有 system 适配器；可由受支持的外部 Java 选择提供 JDK | JDK 环境跟随选定的 Java 运行时 | 共享 `GRADLE_USER_HOME` 使用 `java`；无通用 `MAVEN_HOME`/`GRADLE_HOME` 选择器 |
 | Android 各包族 | 无 system 适配器 | SDK 包族：`ANDROID_HOME`、`ANDROID_SDK_ROOT`；NDK：`ANDROID_NDK_HOME`、`ANDROID_NDK_ROOT` | `ANDROID_AVD_HOME` 单独遵循显式用户值优先，不是缓存覆盖选择器；见 [Android](../runtimes/android) |
 | 动态/包工具及声明式插件 | 无 system 适配器 | 各 backend/包的执行环境；插件可声明自己的变量 | 没有任意变量的统一覆盖 API；查对应 backend 指南 |

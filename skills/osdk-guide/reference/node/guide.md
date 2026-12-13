@@ -3,7 +3,7 @@
 处理 Node 专属的全局 npm 包迁移。
 
 ```bash
-osdk node migrate-packages --from <NODE_VERSION> (--to <NODE_VERSION> | --to-global) [--package NAME]... [--allow-scripts] [--apply]
+osdk node migrate-packages --from <NODE_VERSION> (--to <NODE_VERSION> | --to-global) [--package NAME]... [--keep-shared | --allow-scripts] [--apply]
 ```
 
 | 参数 | 语义 |
@@ -11,7 +11,7 @@ osdk node migrate-packages --from <NODE_VERSION> (--to <NODE_VERSION> | --to-glo
 | `--from` | 源受管 Node 版本，必填 |
 | `--to` | 目标受管 Node 版本；与 `--to-global` 二选一 |
 | `--to-global` | 迁入共享 npm prefix，校验后清理源版本中的对应包 |
-| `--package NAME` | 可重复；只用于 `--to-global`，选择源包并明确替换共享目录中的不同版本 |
+| `--package NAME` | 可重复；只用于 `--to-global`；默认用源包替换共享目录中的不同版本，配合 `--keep-shared` 时保留共享版本 |
 | `--allow-scripts` | 只用于 `--to-global` 且要求 `--package`；允许运行安装脚本，含依赖脚本 |
 | `--apply` | 真正执行；省略时只生成迁移计划 |
 
@@ -30,19 +30,31 @@ osdk node migrate-packages --from 20.11.1 --to 22.4.0 --apply
 项目依赖迁移不走该命令，使用 `[deps.npm]` / `[deps.pnpm]` 与 `osdk deps`。Node 安装后
 是否启用 Corepack 由 `[settings.node].corepack` 控制；npm 动态工具的默认 installer
 由 `[settings.npm].default_installer` 控制。
+选中的 Node 自带 `corepack` 时优先使用。缺少随附启动器时，可用 `npm install -g corepack@<version>`
+装到共享 npm 目录，shim 会用选中的 Node 运行它。未选择 Node 时，已有 `corepack` shim
+可回退到原 PATH。
+
+未迁移时，`node`、shim 启动的全局命令、动态 npm 工具和 `osdk exec --tool node@版本` 的子进程
+按“显式工具自己的普通命令 → 共享 npm 普通命令 → 该 Node 目录里的旧副本”查找。
+选中的 Node 自带的 `node`、`npm`、`npx` 和 `corepack` 优先于共享目录中的同名命令，
+共享目录里的其他命令仍然优先于旧副本。
 
 `osdk doctor` 会列出 Node 各版本目录里的旧全局包、精确版本和路径，以及共享目录中的
-重复版本。先预览，再明确选择要保留的源包版本：
+重复版本。先预览，再明确选择共享版或 Node 版：
 
 ```bash
 osdk node migrate-packages --from 24.18.1 --to-global
+osdk node migrate-packages --from 24.18.1 --to-global --keep-shared --package @openai/codex
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts --apply
 ```
 
 `--to-global` 与 `--to` 二选一；`--package NAME` 可重复，只迁移选中的源包。共享目录已存在
-不同版本时，必须用 `--package` 明确选择源版本，不能按版本号自动覆盖。省略 `--apply`
-只读包元数据、打印计划，不调用 npm。npm/Corepack 本体不会迁移。含安装脚本或 gyp 标记的包
+不同版本时，`--keep-shared --package NAME` 保留共享版本，`--package NAME` 用 Node 版本替换共享版。
+保留策略也可处理同版本，要求共享副本提供旧包的全部命令，且旧包及入口归属通过检查。
+该方式不运行 npm，也不能与 `--allow-scripts` 合用。省略 `--apply` 先预览。
+
+重新安装时，npm/Corepack 本体不会迁移。含安装脚本或 gyp 标记的包
 默认跳过并保留源副本；加 `--allow-scripts` 才纳入，并允许运行选中包及其依赖的 npm 生命周期脚本。
 该选项要求同时指定 `--to-global` 和至少一个 `--package NAME`；仍需 `--apply` 才执行。
 本地链接或别名包不会按 registry 包自动重装，需从原始来源单独处理。

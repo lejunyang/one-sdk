@@ -252,9 +252,16 @@ task: an editor it opened, tmux, an interactive shell. When such a shell `cd`s
 out of the project, the hook drops the `OSDK_TASK*` variables and activates as
 usual, instead of never activating again in any directory.
 
-A task's PATH is built on the inherited PATH minus the entries an outer
-activation added (`OSDK_ADDED_PATH`), as for `osdk exec` and `osdk env`;
-directories you added after activation, such as a venv, are kept.
+A task starts with the inherited PATH and removes the segment inserted by an
+outer activation, as do `osdk exec` without `--tool` and `osdk env` in dotenv
+or JSON format. Existing entries, including persistent shims and a venv you
+added after activation, retain their order and repetitions.
+If Zsh's PATH was already unique before activation, the inherited PATH also
+restores directories activation temporarily moved forward.
+An osdk command launched by a task or by `osdk exec` uses that restored PATH
+as its base, including after changing directories.
+Deduplication enabled after activation or inheritance is subject to
+[the shell activation limitation](../basics/shell).
 
 ## The fourth tier: embedded Lua
 
@@ -821,18 +828,29 @@ error: task `linuxonly` is not available on this platform (os=linux)
 | `osdk task list` | List tasks (`--hidden` includes hidden ones) |
 | `osdk task info <name>` | Show the merged definition |
 | `osdk task deps <name>` | Print the execution order |
-| `osdk task add <name> --run <cmd>` | Write it into the project config; repeat `--run` for a sequence |
+| `osdk task add <name> --run <cmd>` | Add or update a task in the project config |
 | `osdk task rm <name>` | Remove it from the project config |
 | `osdk task edit <name>` | Open the config in `$EDITOR` |
 
-`add` and `rm` preserve the file's existing comments, indentation and ordering —
-a config is something a person wrote, and adding one task should not reformat
-the rest of it. A single command is written as the one-line shorthand; the table
-form appears only when there are several commands or extra metadata.
+`add` edits the nearest project TOML and replaces the entire `run` field.
+Repeat `--run` to supply the new steps in order. To change Windows-specific
+commands, edit `run_windows` in TOML. `-d/--desc` replaces the
+description when supplied, and the repeated `--depends` values replace the
+entire prerequisite list. If the task is already defined in the TOML being
+edited, omitted options and other fields, including `alias` and `run_post`,
+retain their values. Edit `alias` in TOML. To update the original definition of
+an inherited task, edit the TOML that declares it.
 
-`add` validates before writing: a config that will not load is worse than a
-rejected command, because the next osdk run then fails on something the user
-never typed.
+When the project uses an external binding (`osdk project add`), the TOML being
+edited is the one inside the binding directory: `add` and `rm` rewrite the
+binding file instead of creating a local `osdk.toml` in the project tree that
+would shadow it, so the binding's other tasks, tools and lock keep working.
+
+A new task with one command and no metadata is written as a shorthand string.
+Existing task tables keep their form. Updating a shorthand task expands it into
+a table. `add` and `rm` preserve the surrounding comments, indentation and
+ordering. `add` validates the updated definition before saving. To switch a
+`file` or `lua` task to `run`, edit its definition in TOML.
 
 Note there is only `osdk run <name>`, never a bare `osdk <name>`: the bare form
 gets shadowed by any subcommand added later, a trap mise hit and now advises

@@ -25,8 +25,15 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "help.node.migrate.arg.package",
         (
-            "Select a source package and replace a differing shared version (repeatable)",
-            "选择源包并替换共享目录中的不同版本（可重复）",
+            "Select a source package. Replaces shared versions unless --keep-shared is set (repeatable)",
+            "选择源包。默认替换共享版本，可用 --keep-shared 保留共享版本（可重复）",
+        ),
+    );
+    m.insert(
+        "help.node.migrate.flag.keep_shared",
+        (
+            "Keep selected shared packages and remove only their old Node-local copies",
+            "保留选中的共享包，只清理它们在指定 Node 下的旧副本",
         ),
     );
     m.insert(
@@ -44,10 +51,261 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "doctor.global_scripts_title",
+        (
+            "global {manager} packages at {path}:",
+            "全局 {manager} 包（{path}）：",
+        ),
+    );
+    m.insert(
+        "doctor.global_scripts_candidate_title",
+        (
+            "global {manager} packages at {path} (installed but not selected, candidate policy only):",
+            "全局 {manager} 包（{path}）：已安装但未选中，以下仅为候选版本的脚本策略：",
+        ),
+    );
+    m.insert(
+        "doctor.global_scripts_unknown",
+        ("could not inspect {detail}", "无法检查 {detail}"),
+    );
+    m.insert(
+        "doctor.global_scripts_missing_package",
+        (
+            "osdk install {tool}@{version} at {path} has an install receipt but no package files",
+            "osdk 安装 {tool}@{version}（{path}）有安装记录，但包文件不存在",
+        ),
+    );
+    m.insert(
+        "doctor.global_scripts_no_metadata",
+        (
+            "osdk install {tool}@{version} at {path} has an install receipt, but no readable package metadata was found",
+            "osdk 安装 {tool}@{version}（{path}）有安装记录，但未取得可诊断的包元数据",
+        ),
+    );
+    m.insert(
+        "doctor.global_scripts_failed",
+        (
+            "global install-script diagnosis failed: {error}",
+            "全局包安装脚本诊断失败：{error}",
+        ),
+    );
+    m.insert("global.scripts.source_cli", ("command line", "命令行"));
+    m.insert("global.scripts.source_env", ("environment", "环境变量"));
+    m.insert(
+        "global.scripts.source_default",
+        ("manager default", "包管理器默认策略"),
+    );
+    m.insert(
+        "global.scripts.source_osdk",
+        ("osdk install options", "osdk 安装选项"),
+    );
+    m.insert(
+        "global.scripts.reason_ignore",
+        ("ignore-scripts is enabled", "已启用 ignore-scripts"),
+    );
+    m.insert(
+        "global.scripts.reason_not_listed",
+        (
+            "the allow-scripts list does not cover this package",
+            "allow-scripts 列表未覆盖该包",
+        ),
+    );
+    m.insert(
+        "global.scripts.reason_not_approved",
+        (
+            "build scripts are not approved for this package",
+            "该包的构建脚本未获批准",
+        ),
+    );
+    m.insert(
+        "global.scripts.reason_version",
+        (
+            "this manager version cannot be evaluated safely",
+            "无法可靠判断该包管理器版本的策略",
+        ),
+    );
+    m.insert("global.scripts.state_missing", ("missing", "不存在"));
+    m.insert(
+        "global.scripts.state_exe_shell",
+        (
+            "a shell script with an .exe name",
+            "是以 .exe 命名的 shell 脚本",
+        ),
+    );
+    m.insert(
+        "global.scripts.state_unreadable",
+        ("unreadable", "无法读取"),
+    );
+    m.insert(
+        "global.scripts.inspect_ignore",
+        (
+            "ignore-scripts overrides every allow entry",
+            "ignore-scripts 会覆盖所有放行规则",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_unknown",
+        (
+            "the effective script policy could not be determined",
+            "无法确定当前有效脚本策略",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_unreadable",
+        (
+            "one or more package-manager config files could not be read",
+            "有包管理器配置文件无法读取",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_manager",
+        (
+            "the {manager} version of {path} could not be read",
+            "无法读取 {path} 的 {manager} 版本",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_pnpm_workspace",
+        (
+            "the pnpm global workspace build rules could not be fully resolved",
+            "无法完整解析 pnpm 全局 workspace 的构建放行规则",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_build_policy",
+        (
+            "unrecognized build policy `{raw}`",
+            "无法识别构建策略 `{raw}`",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_unverified_source",
+        (
+            "the resolved source could not be verified for an allow-scripts entry",
+            "无法核实 allow-scripts 条目所需的实际安装来源",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_source",
+        (
+            "the resolved source of {package} could not be verified against allow-scripts",
+            "无法用 allow-scripts 核实 {package} 的实际安装来源",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect_original",
+        ("reinstall {package} through osdk with the same original source; osdk cannot reconstruct it from the install receipt", "请通过 osdk 按原来源重装 {package}；安装记录不足以还原该来源"),
+    );
+    m.insert(
+        "global.scripts.blocked",
+        (
+            "global package {package} declares install scripts ({scripts}), but the effective policy did not allow them: {reason} (source: {source}). The package was installed; files those scripts create may be missing.",
+            "全局包 {package} 声明了安装脚本（{scripts}），但当前有效策略未放行：{reason}（来源：{source}）。包本身已安装，脚本生成的文件可能缺失。",
+        ),
+    );
+    m.insert(
+        "global.scripts.unknown",
+        (
+            "global package {package} declares install scripts ({scripts}); the effective policy could not be determined: {reason}{locations}.",
+            "全局包 {package} 声明了安装脚本（{scripts}），但无法确定当前有效策略：{reason}{locations}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.artifact",
+        (
+            "global package {package}: command `{command}` points at {path}, which is {state}.",
+            "全局包 {package}：命令 `{command}` 指向 {path}，该文件{state}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.npm_allow",
+        (
+            "To allow these scripts and reinstall this package in one global install: npm install -g --allow-scripts={entry} {spec}. To persist it for your user: npm config set allow-scripts={entry} --location=user. Effective config: {source}.",
+            "允许这些脚本并重装该包：npm install -g --allow-scripts={entry} {spec}；为当前用户持久化：npm config set allow-scripts={entry} --location=user。当前有效配置：{source}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.npm_allow_unverified",
+        (
+            "Verify the package's resolved source in the global .package-lock.json or the original install command, then add --allow-scripts=<SOURCE> to that original global install command and reinstall. Replace <SOURCE> with the verified permission identity; do not infer a registry package from its name.",
+            "请从全局 .package-lock.json 或原安装命令核实包的实际来源，再在原全局安装命令中加上 --allow-scripts=<SOURCE> 后重装。将 <SOURCE> 替换为核实后的许可身份，不要按包名猜测 registry 安装目标。",
+        ),
+    );
+    m.insert(
+        "global.scripts.npm_allow_original",
+        (
+            "To allow these scripts, add --allow-scripts={entry} to the original global install command and reinstall. To persist it for your user: npm config set allow-scripts={entry} --location=user. Effective config: {source}.",
+            "如需放行这些脚本，请在原全局安装命令中加上 --allow-scripts={entry} 后重装；为当前用户持久化：npm config set allow-scripts={entry} --location=user。当前有效配置：{source}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.pnpm_allow",
+        (
+            "To allow this package's build scripts and reinstall it: pnpm add -g --allow-build={entry} {spec} (or approve builds in the global config). Effective config: {source}.",
+            "放行该包的构建脚本并重装：pnpm add -g --allow-build={entry} {spec}（或在全局配置中批准构建）。当前有效配置：{source}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.pnpm_allow_original",
+        (
+            "To allow this package's build scripts, add --allow-build={entry} to the original global install command and reinstall (or approve builds in the global config). Effective config: {source}.",
+            "如需放行该包的构建脚本，请在原全局安装命令中加上 --allow-build={entry} 后重装（或在全局配置中批准构建）。当前有效配置：{source}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.reinstall_npm",
+        (
+            "If the files are still missing after allowing scripts, reinstall the same registry package: npm install -g {spec}.",
+            "放行脚本后文件仍缺失时，按同一来源重装：npm install -g {spec}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.reinstall_pnpm",
+        (
+            "If the files are still missing after allowing scripts, reinstall the same registry package: pnpm add -g {spec}.",
+            "放行脚本后文件仍缺失时，按同一来源重装：pnpm add -g {spec}。",
+        ),
+    );
+    m.insert(
+        "global.scripts.reinstall_original",
+        (
+            "Reinstall {package} from the original source (local path, link, or alias); do not substitute a registry package.",
+            "请按原来源（本地路径、链接或别名）重装 {package}，不要换成 registry 包。",
+        ),
+    );
+    m.insert(
+        "global.scripts.osdk_reinstall",
+        (
+            "This package was installed by osdk with its own isolated configuration, which never reads your npmrc. To reinstall it through osdk with build scripts allowed: osdk use -g {tool} {options}. osdk does not edit npmrc or run package scripts.",
+            "该包由 osdk 以自有隔离配置安装，不会读取你的 npmrc。如需在允许构建脚本后通过 osdk 重装：osdk use -g {tool} {options}。osdk 不会修改 npmrc，也不会运行包脚本。",
+        ),
+    );
+    m.insert(
+        "global.scripts.inspect",
+        (
+            "Inspect the effective configuration ({reason}) at: {locations}. osdk does not modify these files or run package scripts.",
+            "请检查当前有效配置（{reason}）：{locations}。osdk 不会修改这些文件，也不会运行包脚本。",
+        ),
+    );
+    m.insert(
         "msg.node_migrate_duplicate",
         (
-            "{name}: Node {source} / npm {target}\n    select Node: --package {name}",
-            "{name}：Node {source} / npm {target}\n    选择 Node 版本：--package {name}",
+            "{name}: Node {source} / npm {target}\n    keep shared: --keep-shared --package {name}\n    select Node: --package {name}",
+            "{name}：Node {source} / npm {target}\n    保留共享版本：--keep-shared --package {name}\n    选择 Node 版本：--package {name}",
+        ),
+    );
+    m.insert(
+        "msg.node_migrate_keep",
+        (
+            "keep {shared}; remove legacy {legacy}",
+            "保留共享版 {shared}，清理旧副本 {legacy}",
+        ),
+    );
+    m.insert(
+        "msg.node_migrate_kept",
+        (
+            "kept {count} shared package(s); legacy copies removed",
+            "已保留 {count} 个共享包，旧副本已清理",
         ),
     );
     m.insert(
@@ -371,6 +629,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "msg.reshimmed",
         ("regenerated {count} shim(s)", "已重新生成 {count} 个 shim"),
+    );
+    m.insert(
+        "msg.global_command_shim_generated",
+        (
+            "generated global command shim `{name}`",
+            "已生成全局命令垫片 `{name}`",
+        ),
     );
     m.insert(
         "msg.shim_bin_missing",
@@ -4196,7 +4461,7 @@ mod tests {
         let literal = regex::Regex::new(r#""([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)""#).unwrap();
         // Dotted literals that share a catalog prefix but are not message keys.
         // Each one is a config path named in a diagnostic.
-        const NOT_KEYS: &[&str] = &["task.roots"];
+        const NOT_KEYS: &[&str] = &["task.roots", "global.npmrc"];
 
         let mut referenced = std::collections::BTreeSet::new();
         let mut undefined = Vec::new();

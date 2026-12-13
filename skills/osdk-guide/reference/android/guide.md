@@ -18,6 +18,11 @@ osdk android licenses export --sdk-root <DIR>
   `licenses/` 目录指回托管 SDK 的对应目录时，osdk 会提示无需导出。
 - osdk 不会代替用户接受协议；安装时显式用 `-o accept-licenses=true` 或指定 id。
 - 宽松版本前缀默认只在 stable channel 中解析；`channel=beta/dev/canary` 才会把对应非稳定渠道纳入候选。当前清单中 `android-emulator@37` 因此选择 stable 37.2.12，而不是 dev 37.3.2。
+- 固定 API 36 时使用 `android-platforms = "=android-36"`。只有当前平台的 lock 条目与当前
+  项目声明匹配时，裸 `osdk where android-platforms` 和激活才按 lock 中的完整 Android
+  包名查找；缺失时运行 `osdk install` 恢复。
+- 显式查询逐字相同的包名使用 `osdk where 'android-platforms@=android-36'`。省略 `=` 的
+  `@android-36` 是前缀查询，精确包缺失时仍可返回已安装的 `android-36.1`。
 - Android 内部同名 shim 有明确归属：R8 的 `d8/r8/retrace/resourceshrinker` 归 `android-build-tools`，`lld` 归 `android-ndk`；出现其他 owner 仍按冲突报错。
 
 ## sdk-root

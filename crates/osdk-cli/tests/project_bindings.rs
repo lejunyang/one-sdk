@@ -1,13 +1,44 @@
 use std::process::Command;
 
 fn isolated(temp: &std::path::Path) -> Command {
+    // HOME must point into the temp root too, otherwise the child still sees
+    // the developer's real shell state (native tool config, ~/.cargo, ...).
+    let home = temp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_osdk"));
-    cmd.env("OSDK_CONFIG_DIR", temp.join("config"))
+    cmd.env("HOME", &home)
+        .env("OSDK_CONFIG_DIR", temp.join("config"))
         .env("OSDK_DATA_DIR", temp.join("data"))
         .env("OSDK_CACHE_DIR", temp.join("cache"))
         .env("OSDK_STORE_DIR", temp.join("store"))
         .env("OSDK_INSTALL_DIR", temp.join("installs"));
     cmd
+}
+
+#[test]
+#[cfg(unix)]
+fn isolated_helper_redirects_home_into_the_temp_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let probe = isolated(root)
+        .args(["exec", "--no-deps", "--", "sh", "-c", "printf %s \"$HOME\""])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim_end(),
+        root.join("home").to_str().unwrap()
+    );
+}
+
+fn only_bundle_dir(root: &std::path::Path) -> std::path::PathBuf {
+    std::fs::read_dir(root.join("config").join("projects"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("exactly one bundle directory")
 }
 
 #[test]
@@ -624,4 +655,156 @@ fn bundle_publication_failed_relocate_keeps_source_complete() {
     assert!(show.status.success(), "{show:?}");
     let selected: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
     assert_eq!(selected["source"], "external");
+}
+
+#[test]
+fn task_add_and_rm_edit_the_bundle_not_a_shadow_local_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let add = isolated(root)
+        .args(["project", "add"])
+        .arg(&project)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+
+    let bundle = only_bundle_dir(root);
+    let bundle_config = bundle.join("osdk.toml");
+    let original = r#"[tasks.prepare]
+run = "echo prepare"
+
+[tasks.ci]
+run = "echo ci-v1"
+depends = ["prepare"]
+description = "CI checks"
+alias = ["check"]
+run_post = "echo cleanup"
+
+[tasks.lint]
+run = "echo lint"
+"#;
+    std::fs::write(&bundle_config, original).unwrap();
+
+    // The project selects the external binding; nothing lives in its tree.
+    let show = isolated(root)
+        .args(["project", "show", "--json"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown["source"], "external");
+    assert_eq!(
+        shown["config_path"].as_str(),
+        Some(bundle_config.to_str().unwrap())
+    );
+
+    let run_cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap()
+    };
+
+    // Updating ci.run must write the bundle config in place.
+    let updated = run_cli(&["task", "add", "ci", "--run", "echo ci-v2"]);
+    assert!(updated.status.success(), "{updated:?}");
+    let stdout = String::from_utf8_lossy(&updated.stdout);
+    assert!(
+        stdout.contains(bundle_config.to_str().unwrap()),
+        "success message must name the bundle config: {stdout}"
+    );
+    assert!(
+        !project.join("osdk.toml").exists(),
+        "task add must not create a shadow local osdk.toml"
+    );
+
+    // The binding stays the selected source with the same config path.
+    let show = isolated(root)
+        .args(["project", "show", "--json"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let shown: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown["source"], "external");
+    assert_eq!(
+        shown["config_path"].as_str(),
+        Some(bundle_config.to_str().unwrap())
+    );
+
+    let saved = std::fs::read_to_string(&bundle_config).unwrap();
+    assert!(
+        saved.contains("[tasks.ci]"),
+        "ci must stay a table: {saved}"
+    );
+    assert!(saved.contains("run = \"echo ci-v2\""), "{saved}");
+    for retained in [
+        "depends = [\"prepare\"]",
+        "description = \"CI checks\"",
+        "alias = [\"check\"]",
+        "run_post = \"echo cleanup\"",
+        "[tasks.prepare]",
+        "[tasks.lint]",
+    ] {
+        assert!(saved.contains(retained), "missing {retained}: {saved}");
+    }
+
+    // Dependency order and teardown survive, the alias still resolves, and the
+    // unrelated binding task is still runnable.
+    let deps = run_cli(&["task", "deps", "ci"]);
+    assert!(deps.status.success(), "{deps:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&deps.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["1. prepare", "2. ci"]
+    );
+    for task in ["ci", "check"] {
+        let out = run_cli(&["run", task]);
+        assert!(out.status.success(), "{task}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["prepare", "ci-v2", "cleanup"]
+        );
+    }
+    let lint = run_cli(&["run", "lint"]);
+    assert!(lint.status.success(), "{lint:?}");
+    assert_eq!(String::from_utf8_lossy(&lint.stdout).trim_end(), "lint");
+
+    // Removal edits the same bundle file and never touches the project tree.
+    let removed = run_cli(&["task", "rm", "lint"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(
+        String::from_utf8_lossy(&removed.stdout).contains(bundle_config.to_str().unwrap()),
+        "{removed:?}"
+    );
+    assert!(!project.join("osdk.toml").exists());
+    let saved = std::fs::read_to_string(&bundle_config).unwrap();
+    assert!(
+        !saved.contains("[tasks.lint]"),
+        "lint must be removed: {saved}"
+    );
+    assert!(saved.contains("[tasks.ci]"), "ci must survive: {saved}");
+
+    let gone = run_cli(&["run", "lint"]);
+    assert!(
+        !gone.status.success(),
+        "removed task must be unknown: {gone:?}"
+    );
+    let still_there = run_cli(&["run", "ci"]);
+    assert!(still_there.status.success(), "{still_there:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&still_there.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["prepare", "ci-v2", "cleanup"]
+    );
 }

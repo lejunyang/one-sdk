@@ -129,6 +129,14 @@ TOML 落成 `[settings.shims.tools."conda:m2-base"]`。这是让 `include` 变�
 `osdk where --bins` 的 "re-add one with ... shims.include" 与 conda 元包告警里的同一句，
 现在都指向 per-tool 的 `expose`。原提示是这次事故的直接起因。
 
+2026-12-06 又补了一层：示例命令本身也要选对。`conda:mysql` 的 withheld 列表按字母
+序第一条是 `c_rehash`（OpenSSL 的闭包工具），照它 expose 与用户要的 MySQL 毫无关系。
+现在 conda 的提示优先选与请求包同前缀的名字（`mysql` / `mysqld` / `mysqladmin`），
+没有时保留 `<command>` 占位，不再举闭包里无关依赖的命令。元包自身命令为空、但直接
+同名前缀子包拥有命令时（`mysql` → `mysql-server` / `mysql-client`），这些命令已经
+默认发布，不再需要手动 expose；只有 `m2-base` 这类没有同前缀子包的元包仍需按上面的
+方式取回。
+
 ## 原修复方向
 
 1. **分开这两个语义**。`include` 保留"全局白名单"的既有含义，另加一个表达增量的设

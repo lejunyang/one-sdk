@@ -196,8 +196,17 @@ impl fmt::Display for ToolVersion {
     }
 }
 
-/// The installed version `spec` selects, the way the shim and activation pick
-/// one: python by its own rules, an exact name first, then the selector.
+/// Find a literal registration before interpreting version syntax.
+pub fn installed_registration_name<'a>(selector: &str, installed: &'a [String]) -> Option<&'a str> {
+    installed
+        .iter()
+        .find(|version| version.as_str() == selector.trim())
+        .map(String::as_str)
+}
+
+/// Resolve a selector against installed versions. Python and Java use their
+/// own rules. Rust preserves registered names. The remaining tools try the
+/// complete selector before a distribution prefix fallback.
 pub fn installed_match(
     ctx: &crate::backend::Ctx,
     backend_id: &str,
@@ -215,19 +224,124 @@ pub fn installed_match(
     if backend_id == "java" {
         return crate::backend::java::select_installed(ctx, spec, is_range, installed);
     }
-    let spec = strip_distribution_prefix(spec);
-    let parsed = if is_range {
-        VersionSpec::parse_range(spec).ok()?
-    } else {
-        VersionSpec::parse(spec)
+    let rustup_match =
+        || crate::backend::rust::RustBackend::matching_managed_registration(ctx, spec, installed);
+    // The generic parser treats `stable` like `latest`. For Rust it is a
+    // concrete rustup channel and must never select an unrelated custom name.
+    let selected =
+        if backend_id == "rust" && !is_range && spec.trim().eq_ignore_ascii_case("stable") {
+            rustup_match()
+        } else {
+            match_installed_selector(ctx, backend_id, spec, is_range, installed).or_else(|| {
+                (backend_id == "rust" && !is_range)
+                    .then(rustup_match)
+                    .flatten()
+            })
+        };
+    selected.filter(|version| {
+        backend_id != "rust"
+            || crate::backend::rust::RustBackend::toolchain_root_exists(ctx, version)
+    })
+}
+
+fn match_installed_selector(
+    ctx: &crate::backend::Ctx,
+    backend_id: &str,
+    spec: &str,
+    is_range: bool,
+    installed: &[String],
+) -> Option<String> {
+    // Parsing can normalize a registered name (e.g. a leading `v`).
+    // Preserve literal names while keeping reserved selectors and ranges.
+    let parse = |spec| {
+        if is_range {
+            VersionSpec::parse_range(spec).ok()
+        } else {
+            Some(VersionSpec::parse(spec))
+        }
     };
-    if let VersionSpec::Exact(version) = &parsed {
-        if let Some(found) = installed.iter().find(|i| *i == version) {
-            return Some(found.clone());
+    let parsed = parse(spec)?;
+    if matches!(
+        parsed,
+        VersionSpec::Exact(_) | VersionSpec::Prefix(_) | VersionSpec::Lts(_)
+    ) {
+        if let Some(found) = installed_registration_name(spec, installed) {
+            return Some(found.to_owned());
         }
     }
-    let infos: Vec<_> = installed.iter().map(VersionInfo::stable).collect();
-    select_version(&parsed, &infos).map(|info| info.version.clone())
+    if backend_id == "rust" {
+        match &parsed {
+            // The generic Exact matcher permits fuzzy matches for version
+            // schemes such as Java's. Rustup treats other semver-shaped
+            // strings as custom registrations.
+            VersionSpec::Exact(version) => {
+                return is_rust_release_version(version)
+                    .then(|| installed_registration_name(version, installed))
+                    .flatten()
+                    .map(str::to_owned);
+            }
+            VersionSpec::Prefix(prefix) if !is_numeric_version_prefix(prefix) => return None,
+            _ => {}
+        }
+    }
+    let rust_host_suffix = (backend_id == "rust"
+        && matches!(parsed, VersionSpec::Prefix(_) | VersionSpec::Range(_)))
+    .then(|| {
+        let host = crate::backend::rust::RustBackend::rustup_host(&ctx.dirs, ctx.platform);
+        format!("-{host}")
+    });
+    let infos: Vec<_> = installed
+        .iter()
+        .filter(|version| {
+            rust_host_suffix.as_ref().is_none_or(|suffix| {
+                is_rust_release_version(version.strip_suffix(suffix).unwrap_or(version))
+            })
+        })
+        .map(VersionInfo::stable)
+        .collect();
+    select_version(&parsed, &infos)
+        .or_else(|| {
+            if backend_id == "rust" {
+                return None;
+            }
+            let unprefixed = strip_distribution_prefix(spec);
+            if unprefixed == spec {
+                return None;
+            }
+            let parsed = parse(unprefixed)?;
+            select_version(&parsed, &infos)
+        })
+        .map(|info| info.version.clone())
+}
+
+pub(crate) fn is_rust_release_version(version: &str) -> bool {
+    // Keep the regex engine out of the shim. Rustup accepts one major digit,
+    // up to three minor digits and an optional patch of at most two digits.
+    fn digits(part: &str, max: usize) -> bool {
+        (1..=max).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    fn component(part: &str, max: usize) -> bool {
+        digits(part, max) && (part.len() == 1 || !part.starts_with('0'))
+    }
+
+    let release = match version.split_once("-beta") {
+        None => version,
+        Some((base, "")) => base,
+        Some((base, suffix)) if suffix.strip_prefix('.').is_some_and(|n| digits(n, 2)) => base,
+        _ => return false,
+    };
+    let mut parts = release.split('.');
+    parts.next().is_some_and(|major| digits(major, 1))
+        && parts.next().is_some_and(|minor| component(minor, 3))
+        && parts.next().is_none_or(|patch| component(patch, 2))
+        && parts.next().is_none()
+}
+
+fn is_numeric_version_prefix(prefix: &str) -> bool {
+    prefix
+        .trim_end_matches('.')
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Select the best matching version string from a candidate list for a spec.
@@ -291,9 +405,8 @@ pub fn select_version<'a>(
 
 /// Strip a leading `<word>-` distribution prefix: `temurin-17` -> `17`.
 ///
-/// Installs are named by version alone, so every lookup of an installed
-/// version -- activation, the shim, `osdk where` -- has to drop it first. Only
-/// a left side of letters and `_` counts (Foojay ids such as
+/// Used when the complete selector has no installed match. Only a left side
+/// of letters and `_` counts (Foojay ids such as
 /// `graalvm_community`, which SDKMAN's `-graalce` maps to), so `1.22` or
 /// `1.0-rc1` stay intact.
 pub fn strip_distribution_prefix(spec: &str) -> &str {
@@ -544,6 +657,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rust_release_channels_keep_custom_names_out_of_version_matching() {
+        for release in [
+            "0.0",
+            "1.98",
+            "1.999.99",
+            "1.0-beta",
+            "1.2.0-beta.01",
+            "1.2-beta.0",
+        ] {
+            assert!(is_rust_release_version(release), "{release}");
+        }
+        for custom in [
+            "1",
+            "1.",
+            "1..2",
+            "01.2",
+            "1.01",
+            "1.2.00",
+            "1.1000",
+            "1.0.100",
+            "1.2.3.4",
+            "1.2-beta.",
+            "1.2-beta.101",
+            "1.2-beta-beta",
+            "1.2-rc",
+            "v1.2",
+            "1.２",
+            "1.2\n",
+            "1.2-local",
+        ] {
+            assert!(!is_rust_release_version(custom), "{custom}");
+        }
+    }
+
+    #[test]
     fn selector_matches_one_concrete_version() {
         assert!(VersionSpec::parse("9").matches_version("9.15.9"));
         assert!(VersionSpec::parse("9.15").matches_version("9.15.9"));
@@ -700,6 +848,68 @@ mod tests {
         assert_eq!(strip_distribution_prefix("sap_machine-17.0.10"), "17.0.10");
         assert_eq!(strip_distribution_prefix("_x-1"), "_x-1");
         assert_eq!(strip_distribution_prefix("lts"), "lts");
+    }
+
+    #[test]
+    fn installed_match_prefers_complete_names_before_distribution_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs =
+            crate::dirs::Dirs::resolve_from(|_| Some(temp.path().display().to_string())).unwrap();
+        let ctx = crate::backend::Ctx {
+            cas: std::sync::Arc::new(crate::store::Cas::new(dirs.store.clone())),
+            dirs,
+            platform: crate::platform::Platform::current(),
+            config: Default::default(),
+            client: reqwest::Client::new(),
+            show_progress: false,
+        };
+        for (tool, spec, installs, expected) in [
+            ("rust", "local-dev", &["dev", "local-dev"][..], "local-dev"),
+            (
+                "rust",
+                "vendor-dev",
+                &["endor-dev", "vendor-dev"],
+                "vendor-dev",
+            ),
+            (
+                "rust",
+                "1.98.0-local-dev",
+                &["1.98.0-local-dev"],
+                "1.98.0-local-dev",
+            ),
+            (
+                "android-platforms",
+                "android-36",
+                &["36", "android-36", "android-36.1"],
+                "android-36",
+            ),
+            (
+                "android-platforms",
+                "=android-36",
+                &["android-36", "android-36.1"],
+                "android-36",
+            ),
+            ("node", "20", &["20.11.1", "20.12.0"], "20.12.0"),
+            ("go", "go-1.24", &["1.24.1"], "1.24.1"),
+        ] {
+            if tool == "rust" {
+                for version in installs {
+                    std::fs::create_dir_all(
+                        ctx.dirs.rustup_home().join("toolchains").join(version),
+                    )
+                    .unwrap();
+                }
+            }
+            let installed = installs
+                .iter()
+                .map(|version| version.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                installed_match(&ctx, tool, spec, false, &installed).as_deref(),
+                Some(expected),
+                "{tool}@{spec}",
+            );
+        }
     }
 
     #[test]

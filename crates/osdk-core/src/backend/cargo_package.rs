@@ -30,6 +30,8 @@ use crate::tool::{InstallDependency, InstallDependencyKind, InstallIdentity, Too
 use crate::version::{ToolRequest, ToolVersion, VersionInfo, VersionSpec};
 
 const CRATES_IO_SPARSE_INDEX: &str = "sparse+https://index.crates.io/";
+const RSPROXY_SPARSE_INDEX: &str = "sparse+https://rsproxy.cn/index/";
+const NATIVE_CARGO_SOURCE: &str = "cargo-config";
 const CARGO_METADATA_LIMIT: usize = 8 * 1024 * 1024;
 const CARGO_METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 const CARGO_RESOLUTION_FILE: &str = "cargo-resolution.json";
@@ -65,6 +67,123 @@ pub fn validate_registry_index(value: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn native_registry_error(tool: &str, reason: &str) -> Error {
+    Error::config(format!(
+        "{tool}: {reason}. Configure an anonymous sparse HTTPS registry in `[sources]` \
+         with `osdk source add {tool} --id corp --download-url <https-base> \
+         --index-url <sparse+https-index>` and select it with `osdk --source corp`"
+    ))
+}
+
+fn native_registry_index(cargo_home: &Path, tool: &str) -> Result<Option<String>> {
+    // Cargo gives the legacy name precedence when both files exist.
+    for name in ["config", "config.toml"] {
+        let path = cargo_home.join(name);
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(native_registry_error(
+                    tool,
+                    "could not read Cargo configuration",
+                ))
+            }
+        };
+        let config = toml::from_str::<toml::Table>(&body)
+            .map_err(|_| native_registry_error(tool, "could not parse Cargo configuration"))?;
+        let Some(sources) = config.get("source") else {
+            return Ok(None);
+        };
+        let sources = sources
+            .as_table()
+            .ok_or_else(|| native_registry_error(tool, "Cargo [source] must be a table"))?;
+        let Some(replacement) = sources
+            .get("crates-io")
+            .and_then(|source| source.get("replace-with"))
+        else {
+            return Ok(None);
+        };
+        let name = replacement
+            .as_str()
+            .ok_or_else(|| native_registry_error(tool, "replace-with must name a registry"))?;
+        let index = if let Some(source) = sources.get(name) {
+            if ["replace-with", "git", "directory", "local-registry"]
+                .iter()
+                .any(|key| source.get(key).is_some())
+            {
+                return Err(native_registry_error(
+                    tool,
+                    "Cargo replacement requires a direct registry",
+                ));
+            }
+            source.get("registry")
+        } else {
+            config
+                .get("registries")
+                .and_then(|registries| registries.get(name))
+                .and_then(|registry| registry.get("index"))
+        }
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| native_registry_error(tool, "Cargo replacement registry has no index"))?;
+        if is_public_git_registry(index) {
+            tracing::warn!(
+                "public Cargo git-index mirror is unsupported; using the default osdk sources"
+            );
+            return Ok(None);
+        }
+        validate_registry_index(index).map_err(|_| native_registry_error(tool, "Cargo replace-with requires a direct sparse HTTPS registry without URL credentials"))?;
+        return Ok(Some(index.to_string()));
+    }
+    Ok(None)
+}
+
+fn is_public_sparse_registry(index: &str) -> bool {
+    matches!(index, CRATES_IO_SPARSE_INDEX | RSPROXY_SPARSE_INDEX)
+}
+
+fn is_public_git_registry(index: &str) -> bool {
+    matches!(
+        index.trim_end_matches('/'),
+        "https://mirrors.ustc.edu.cn/crates.io-index"
+            | "https://mirrors.tuna.tsinghua.edu.cn/git/crates.io-index.git"
+            | "https://github.com/rust-lang/crates.io-index"
+            | "https://rsproxy.cn/crates.io-index"
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CARGO_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The caller's explicit Cargo home, including one replaced by osdk.
+pub fn user_cargo_home_override(
+    ctx: &Ctx,
+    getenv: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    let current = getenv("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    if current == ctx.dirs.cargo_home()
+        || current == crate::cache::downstream_root(&ctx.dirs.cache).join("cargo")
+    {
+        getenv("OSDK_ORIG_CARGO_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    } else {
+        Some(current)
+    }
+}
+
+fn user_cargo_home(ctx: &Ctx, getenv: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_CARGO_HOME.with(|value| value.borrow().clone()) {
+        return Some(home);
+    }
+    user_cargo_home_override(ctx, getenv)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +224,7 @@ fn version_infos(metadata: &CratesResponse) -> Vec<VersionInfo> {
 /// (`unable to update registry crates-io`). Source replacement is the
 /// mechanism that covers the whole graph. This writes into the stage-private
 /// `CARGO_HOME` that `command_env` hands cargo, so the real
-/// `~/.cargo/config.toml` is never read or modified. When the selection is
+/// user config is never copied to the provider. When the selection is
 /// the official index there is nothing to replace and no file is written.
 fn write_registry_replacement(cargo_home: &Path, tv: &ToolVersion) -> Result<()> {
     let Some(index) = tv.options.get(LOCKED_CARGO_INDEX_OPTION) else {
@@ -271,6 +390,38 @@ async fn preflight_crate_artifact(
     crate::http::probe_source_artifact(&ctx.client, source, &url, CARGO_METADATA_TIMEOUT).await
 }
 
+async fn check_native_registry(ctx: &Ctx, tool: &str, source: &Source) -> Result<()> {
+    if source.id != NATIVE_CARGO_SOURCE {
+        return Ok(());
+    }
+    let url = registry_config_url(source)?;
+    let response = tokio::time::timeout(CARGO_METADATA_TIMEOUT, async {
+        crate::http::get_source_response(&ctx.client, source, &url)
+            .await?
+            .error_for_status()
+            .map_err(|error| Error::network(&url, error))?
+            .json::<RegistryConfig>()
+            .await
+            .map_err(Error::from)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .ok_or_else(|| {
+        native_registry_error(
+            tool,
+            "Cargo replacement registry did not return config.json anonymously",
+        )
+    })?;
+    if response.auth_required {
+        return Err(native_registry_error(
+            tool,
+            "Cargo replacement registry requires authentication",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 struct CratesVersion {
     vers: String,
@@ -283,6 +434,8 @@ struct CratesVersion {
 #[derive(Debug, Deserialize)]
 struct RegistryConfig {
     dl: String,
+    #[serde(default, rename = "auth-required")]
+    auth_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +456,64 @@ pub struct CargoPackageBackend {
 }
 
 impl CargoPackageBackend {
+    fn sources_from_cargo_home(
+        &self,
+        ctx: &Ctx,
+        sources: Vec<Source>,
+        cargo_home: Option<&Path>,
+    ) -> Result<Vec<Source>> {
+        if !matches!(self.source, CargoSource::Registry { .. }) {
+            return Ok(sources);
+        }
+        let Some(cargo_home) = cargo_home else {
+            return Ok(sources);
+        };
+        let index = native_registry_index(cargo_home, self.id());
+        if matches!(&index, Ok(None)) {
+            return Ok(sources);
+        }
+        if let Some(pin) = ctx
+            .config
+            .tool_sources(self.id())
+            .and_then(|cfg| cfg.pin.as_deref())
+        {
+            if let Some(source) = sources.iter().find(|source| source.id == pin) {
+                return Ok(vec![source.clone()]);
+            }
+        }
+        let Some(index) = index? else {
+            unreachable!("no replacement was handled above");
+        };
+        let base = index
+            .strip_prefix("sparse+")
+            .expect("validated sparse registry");
+        Ok(vec![
+            Source::mirror(NATIVE_CARGO_SOURCE, base, 0).with_index(&index)
+        ])
+    }
+
+    fn validate_replay_source(&self, ctx: &Ctx, options: &BTreeMap<String, String>) -> Result<()> {
+        let Some(index) = options.get(LOCKED_CARGO_INDEX_OPTION) else {
+            return Ok(());
+        };
+        validate_registry_index(index)?;
+        if is_public_sparse_registry(index) {
+            return Ok(());
+        }
+        let sources = self.sources_from_cargo_home(
+            ctx,
+            crate::source::select::effective_sources(ctx, self),
+            user_cargo_home(ctx, |name| std::env::var_os(name)).as_deref(),
+        )?;
+        if !sources
+            .iter()
+            .any(|source| registry_index(source).is_ok_and(|configured| configured == *index))
+        {
+            return Err(native_registry_error(self.id(), "locked Cargo registry is not configured on this machine; configure the same registry in Cargo or osdk [sources], or relock"));
+        }
+        Ok(())
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         let id = ToolId::parse(id).ok()?;
         if id.namespace() != Some("cargo") {
@@ -457,6 +668,20 @@ impl CargoPackageBackend {
             &ctx.dirs.installs,
             &crate::inventory::ScanOptions::default(),
         )?;
+        let pin_index = if matches!(self.source, CargoSource::Registry { .. }) {
+            ctx.config
+                .tool_sources(self.id())
+                .and_then(|cfg| cfg.pin.as_deref())
+                .and_then(|pin| {
+                    crate::source::select::effective_sources(ctx, self)
+                        .into_iter()
+                        .find(|source| source.id == pin)
+                })
+                .map(|source| registry_index(&source))
+                .transpose()?
+        } else {
+            None
+        };
         let mut matching = report.installs.into_iter().filter(|install| {
             let identity = &install.manifest.identity;
             identity.tool == self.id
@@ -464,6 +689,9 @@ impl CargoPackageBackend {
                 && identity.platform == ctx.platform.to_string()
                 && identity.scope == crate::tool::InstallScope::Isolated
                 && identity.material_options == expected_options
+                && pin_index
+                    .as_ref()
+                    .is_none_or(|index| identity.materials.get("registry-index") == Some(index))
                 && (tv.options.contains_key(LOCKED_CARGO_INDEX_OPTION)
                     && identity.materials == expected_materials
                     || !tv.options.contains_key(LOCKED_CARGO_INDEX_OPTION)
@@ -508,6 +736,7 @@ impl CargoPackageBackend {
         let mut last_error = None;
         if !ctx.config.settings.offline {
             for source in &sources {
+                check_native_registry(ctx, self.id(), source).await?;
                 if let Err(error) = registry_index(source) {
                     last_error = Some(error);
                     continue;
@@ -565,6 +794,7 @@ impl CargoPackageBackend {
 
         if !ctx.config.settings.offline {
             for source in &sources {
+                check_native_registry(ctx, self.id(), source).await?;
                 let url = match crate_metadata_url(source, package) {
                     Ok(url) => url,
                     Err(error) => {
@@ -904,6 +1134,11 @@ impl CargoPackageBackend {
             || matches!(&self.source, CargoSource::Registry { package } if package == "cargo-binstall")
             || tv.options.contains_key("features")
             || tv.options.get("default-features").map(String::as_str) == Some("false")
+            // An arbitrary index can contain private crates. Binstall may
+            // discover assets on external hosts; Cargo uses the selected index.
+            || tv.options.get(LOCKED_CARGO_INDEX_OPTION).is_some_and(|index| {
+                !is_public_sparse_registry(index)
+            })
         {
             return false;
         }
@@ -1210,7 +1445,7 @@ impl Backend for CargoPackageBackend {
                 Source::official("crates-io", "https://index.crates.io/")
                     .with_index(CRATES_IO_SPARSE_INDEX),
                 Source::mirror("rsproxy", "https://rsproxy.cn/index/", 10)
-                    .with_index("sparse+https://rsproxy.cn/index/"),
+                    .with_index(RSPROXY_SPARSE_INDEX),
             ],
             CargoSource::Git { .. } => Vec::new(),
         }
@@ -1224,10 +1459,19 @@ impl Backend for CargoPackageBackend {
     /// stronger probe than `config.json`: it verifies both index reachability
     /// and availability of the requested package.
     fn probe_url(&self, _ctx: &Ctx, source: &Source) -> Option<String> {
+        if source.id == NATIVE_CARGO_SOURCE {
+            return registry_config_url(source).ok();
+        }
         match &self.source {
             CargoSource::Registry { package } => crate_metadata_url(source, package).ok(),
             CargoSource::Git { .. } => None,
         }
+    }
+
+    #[cfg(feature = "install")]
+    fn restrict_sources(&self, ctx: &Ctx, sources: Vec<Source>) -> Result<Vec<Source>> {
+        let home = user_cargo_home(ctx, |name| std::env::var_os(name));
+        self.sources_from_cargo_home(ctx, sources, home.as_deref())
     }
 
     #[cfg(feature = "install")]
@@ -1250,11 +1494,7 @@ impl Backend for CargoPackageBackend {
                     VersionSpec::Exact(version)
                         if req.options.contains_key(LOCKED_CARGO_INDEX_OPTION) =>
                     {
-                        validate_registry_index(
-                            req.options
-                                .get(LOCKED_CARGO_INDEX_OPTION)
-                                .expect("checked above"),
-                        )?;
+                        self.validate_replay_source(ctx, &req.options)?;
                         (version.clone(), None)
                     }
                     VersionSpec::Exact(version) if ctx.config.settings.offline => (
@@ -1346,6 +1586,25 @@ impl Backend for CargoPackageBackend {
         Ok(())
     }
 
+    #[cfg(feature = "install")]
+    fn install_matches_source(
+        &self,
+        _ctx: &Ctx,
+        _tv: &ToolVersion,
+        _root: &Path,
+        identity: &InstallIdentity,
+        source: &Source,
+    ) -> Result<bool> {
+        if matches!(self.source, CargoSource::Git { .. }) {
+            return Ok(true);
+        }
+        Ok(identity.materials.get("registry-index") == Some(&registry_index(source)?))
+    }
+
+    fn ensure_post_install(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<()> {
+        self.validate_replay_source(ctx, &tv.options)
+    }
+
     fn list_installed(&self, ctx: &Ctx) -> Result<Vec<String>> {
         native_tool::list_installed(&ctx.dirs, ctx.platform, NativeToolFamily::Cargo, &self.id)
     }
@@ -1429,6 +1688,20 @@ impl Backend for CargoPackageBackend {
                 != crate::backend::dynamic::identity_options(&self.id, &tv.options)?
         {
             return Ok(false);
+        }
+        if let Some(pin) = ctx
+            .config
+            .tool_sources(self.id())
+            .and_then(|cfg| cfg.pin.as_deref())
+        {
+            let sources = crate::source::select::effective_sources(ctx, self);
+            if let Some(source) = sources.iter().find(|source| source.id == pin) {
+                if matches!(self.source, CargoSource::Registry { .. })
+                    && identity.materials.get("registry-index") != Some(&registry_index(source)?)
+                {
+                    return Ok(false);
+                }
+            }
         }
         if !self.resolution_matches(tv, &load_resolution(install_root)?) {
             return Ok(false);
@@ -1523,6 +1796,11 @@ mod tests {
     use crate::store::Cas;
 
     fn context(root: &Path, offline: bool) -> Ctx {
+        TEST_CARGO_HOME.with(|value| {
+            *value.borrow_mut() = std::env::var_os("OSDK_NATIVE_CARGO_TEST_CHILD")
+                .is_none()
+                .then(|| root.join("user-cargo"))
+        });
         let dirs = Dirs::resolve_from(|key| match key {
             "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
             "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),
@@ -1605,6 +1883,7 @@ mod tests {
                             request.extend_from_slice(&buffer[..read]);
                         }
                         let request = String::from_utf8(request).unwrap();
+                        assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
                         let path = request
                             .lines()
                             .next()
@@ -1748,6 +2027,7 @@ mod tests {
         calls: Arc<Mutex<Vec<CommandSpec>>>,
         statuses: Arc<Mutex<Vec<i32>>>,
         forge_resolution: bool,
+        expected_native_index: Option<String>,
     }
 
     impl FixtureRunner {
@@ -1756,6 +2036,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 statuses: Arc::new(Mutex::new(statuses.into_iter().collect())),
                 forge_resolution: false,
+                expected_native_index: None,
             }
         }
 
@@ -1815,6 +2096,28 @@ mod tests {
         fn run_captured(&self, command: &CommandSpec, _limits: CaptureLimits) -> CommandOutcome {
             self.calls.lock().unwrap().push(command.clone());
             let stage = command.working_directory().unwrap();
+            if let Some(index) = &self.expected_native_index {
+                assert!(command.environment_is_cleared());
+                let env = command.environment();
+                let cargo_home =
+                    PathBuf::from(env.get(std::ffi::OsStr::new("CARGO_HOME")).unwrap());
+                assert_ne!(
+                    cargo_home,
+                    PathBuf::from(std::env::var_os("CARGO_HOME").unwrap())
+                );
+                let config = std::fs::read_to_string(cargo_home.join("config.toml")).unwrap();
+                assert!(config.contains(index), "{config}");
+                assert!(
+                    config.contains("replace-with = \"osdk-mirror\""),
+                    "{config}"
+                );
+                assert!(!cargo_home.join("credentials.toml").exists());
+                assert!(!cargo_home.join("credentials").exists());
+                assert!(!env
+                    .keys()
+                    .any(|key| key.to_string_lossy().contains("TOKEN")));
+                assert!(command.arguments().iter().any(|arg| arg == "install"));
+            }
             std::fs::create_dir_all(stage.join("bin")).unwrap();
             let code = self.statuses.lock().unwrap().remove(0);
             if code == 0 {
@@ -1870,6 +2173,44 @@ mod tests {
     }
 
     #[test]
+    fn public_git_mirror_and_named_sparse_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("config.toml"), "[source.crates-io]\nreplace-with='mirror'\n[source.mirror]\nregistry='https://mirrors.ustc.edu.cn/crates.io-index'\n").unwrap();
+        let public = native_registry_index(temp.path(), "cargo:ripgrep");
+        std::fs::write(temp.path().join("config.toml"), "[source.crates-io]\nreplace-with='corp'\n[registries.corp]\nindex='sparse+https://corp.example.test/index/'\n").unwrap();
+        let named = native_registry_index(temp.path(), "cargo:ripgrep");
+        assert!(public.unwrap().is_none());
+        assert_eq!(
+            named.unwrap().as_deref(),
+            Some("sparse+https://corp.example.test/index/")
+        );
+    }
+
+    #[test]
+    fn managed_cargo_homes_restore_user_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), false);
+        TEST_CARGO_HOME.with(|value| *value.borrow_mut() = None);
+        let original = temp.path().join("personal-cargo");
+        for managed in [
+            ctx.dirs.cargo_home(),
+            crate::cache::downstream_root(&ctx.dirs.cache).join("cargo"),
+        ] {
+            let home = user_cargo_home(&ctx, |name| match name {
+                "CARGO_HOME" => Some(managed.clone().into_os_string()),
+                "OSDK_ORIG_CARGO_HOME" => Some(original.clone().into_os_string()),
+                _ => None,
+            });
+            assert_eq!(home, Some(original.clone()));
+        }
+        assert_eq!(
+            user_cargo_home(&ctx, |name| (name == "CARGO_HOME")
+                .then(|| original.clone().into_os_string())),
+            Some(original)
+        );
+    }
+
+    #[test]
     fn sparse_index_paths_cover_every_name_length_bucket() {
         assert_eq!(sparse_index_crate_path("A"), "1/a");
         assert_eq!(sparse_index_crate_path("Ab"), "2/ab");
@@ -1905,6 +2246,327 @@ mod tests {
         assert!(config.contains("[source.crates-io]"));
         assert!(config.contains("replace-with = \"osdk-mirror\""));
         assert!(config.contains("registry = \"sparse+https://mirror.example.test/index/\""));
+    }
+
+    fn run_native_cargo_test_child(test: &str, marker: &str) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cargo_home = temp.path().join("user-cargo");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&cargo_home).unwrap();
+        // A decoy proves CARGO_HOME wins over the default ~/.cargo location.
+        std::fs::create_dir(home.join(".cargo")).unwrap();
+        std::fs::write(home.join(".cargo/config.toml"),
+            "[source.crates-io]\nreplace-with='decoy'\n[source.decoy]\ngit='https://decoy.invalid/index'\n"
+        ).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .env_clear()
+            .args([
+                "--exact",
+                &format!("backend::cargo_package::tests::{test}"),
+                "--nocapture",
+            ])
+            .current_dir(temp.path())
+            .env(marker, "1")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("CARGO_HOME", &cargo_home)
+            .env("RUSTUP_HOME", temp.path().join("rustup"))
+            .env("CARGO_TARGET_DIR", temp.path().join("build"))
+            .env("TMPDIR", temp.path())
+            .env("TEMP", temp.path())
+            .env("TMP", temp.path())
+            .env("PATH", "")
+            .env("CARGO_REGISTRIES_CORP_TOKEN", "must-not-forward");
+        for (key, directory) in [
+            ("OSDK_DATA_DIR", "data"),
+            ("OSDK_CACHE_DIR", "cache"),
+            ("OSDK_CONFIG_DIR", "config"),
+            ("OSDK_STORE_DIR", "store"),
+            ("OSDK_INSTALL_DIR", "installs"),
+        ] {
+            child.env(key, temp.path().join(directory));
+        }
+        #[cfg(windows)]
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "WINEPREFIX",
+            "WINELOADER",
+            "WINESERVER",
+            "WINEDEBUG",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                child.env(key, value);
+            }
+        }
+        let output = child.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        assert!(
+            output.status.success(),
+            "isolated Cargo test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn native_cargo_replacement_is_exclusive_and_reaches_the_isolated_provider() {
+        const CHILD: &str = "OSDK_NATIVE_CARGO_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_native_cargo_test_child(
+                "native_cargo_replacement_is_exclusive_and_reaches_the_isolated_provider",
+                CHILD,
+            );
+            return;
+        }
+        let server = MetadataServer::start(vec![
+            ("/private/config.json", "200 OK", r#"{"dl":"unused"}"#),
+            ("/private/ri/pg/ripgrep", "200 OK", r#"{"vers":"14.1.1"}"#),
+            ("/preferred/ri/pg/ripgrep", "200 OK", r#"{"vers":"99.0.0"}"#),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let user_cargo = PathBuf::from(std::env::var_os("CARGO_HOME").unwrap());
+        let index = format!("sparse+{}/private/", server.base_url);
+        std::fs::write(
+            user_cargo.join("config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with = 'corp'\n[source.corp]\nregistry = '{index}'"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            user_cargo.join("credentials.toml"),
+            "[registries.corp]\ntoken = 'private-token'",
+        )
+        .unwrap();
+
+        let mut ctx = context(temp.path(), false);
+        let backend = CargoPackageBackend::from_id("cargo:ripgrep").unwrap();
+        configure_registry_sources(&mut ctx, &backend, &server.base_url);
+        assert_eq!(
+            backend.list_remote_versions(&ctx).await.unwrap()[0].version,
+            "14.1.1"
+        );
+        let mut resolved = backend
+            .resolve_version(&ctx, &ToolRequest::parse("cargo:ripgrep").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resolved.options[LOCKED_CARGO_INDEX_OPTION], index);
+        assert_eq!(
+            server.requests(),
+            [
+                "/private/config.json",
+                "/private/ri/pg/ripgrep",
+                "/private/config.json",
+                "/private/ri/pg/ripgrep",
+            ]
+        );
+
+        managed_rust(&ctx, "1.91.1");
+        resolved
+            .options
+            .insert(LOCKED_NATIVE_RUNTIME_OPTION.into(), "rust".into());
+        resolved
+            .options
+            .insert(LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(), "1.91.1".into());
+        write_executable(
+            &ctx.dirs
+                .cargo_home()
+                .join("bin")
+                .join(format!("cargo-binstall{}", ctx.platform.os.exe_suffix())),
+            b"binstall",
+        );
+        assert!(!backend.binstall_eligible(&ctx, &resolved));
+        let runner = FixtureRunner {
+            expected_native_index: Some(index),
+            ..FixtureRunner::new([0])
+        };
+        backend
+            .install_with_runner(&ctx, &resolved, &runner)
+            .await
+            .unwrap();
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            server.requests(),
+            [
+                "/private/config.json",
+                "/private/ri/pg/ripgrep",
+                "/private/config.json",
+                "/private/ri/pg/ripgrep",
+            ]
+        );
+        let lifecycle = backend.lifecycle(&ctx, &resolved).unwrap();
+        let receipt = native_tool::load_receipt(lifecycle.install_root()).unwrap();
+        assert_eq!(receipt.provider, NativeToolProvider::CargoInstall);
+    }
+
+    #[tokio::test]
+    async fn no_native_cargo_replacement_preserves_configured_registry_fallback() {
+        const CHILD: &str = "OSDK_NO_NATIVE_CARGO_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            run_native_cargo_test_child(
+                "no_native_cargo_replacement_preserves_configured_registry_fallback",
+                CHILD,
+            );
+            return;
+        }
+        let server = MetadataServer::start(vec![
+            ("/preferred/ri/pg/ripgrep", "404 Not Found", ""),
+            ("/fallback/ri/pg/ripgrep", "200 OK", r#"{"vers":"14.1.1"}"#),
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = context(temp.path(), false);
+        let backend = CargoPackageBackend::from_id("cargo:ripgrep").unwrap();
+        let user_cargo = PathBuf::from(std::env::var_os("CARGO_HOME").unwrap());
+        let defaults = backend
+            .sources_from_cargo_home(&ctx, backend.default_sources(), Some(&user_cargo))
+            .unwrap();
+        assert_eq!(
+            defaults
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            ["crates-io", "rsproxy"]
+        );
+        configure_registry_sources(&mut ctx, &backend, &server.base_url);
+        assert_eq!(
+            backend.list_remote_versions(&ctx).await.unwrap()[0].version,
+            "14.1.1"
+        );
+        assert_eq!(
+            server.requests(),
+            ["/preferred/ri/pg/ripgrep", "/fallback/ri/pg/ripgrep"]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_cargo_rejects_git_and_authenticated_replacements() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_cargo = temp.path().join("user-cargo");
+        std::fs::create_dir(&user_cargo).unwrap();
+        let config = user_cargo.join("config");
+        for source in [
+            "git = 'https://example.test/index'",
+            "registry = 'sparse+https://name:secret@example.test/'",
+        ] {
+            std::fs::write(
+                &config,
+                format!("[source.crates-io]\nreplace-with = 'corp'\n[source.corp]\n{source}"),
+            )
+            .unwrap();
+            let error = native_registry_index(&user_cargo, "cargo:ripgrep")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("[sources]"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        let server = MetadataServer::start(vec![(
+            "/config.json",
+            "200 OK",
+            r#"{"auth-required":true,"dl":"unused"}"#,
+        )]);
+        let source = Source::mirror(NATIVE_CARGO_SOURCE, &server.base_url, 0)
+            .with_index(&format!("sparse+{}/", server.base_url));
+        let ctx = context(temp.path(), false);
+        let error = check_native_registry(&ctx, "cargo:ripgrep", &source)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("requires authentication"), "{error}");
+        assert!(error.contains("[sources]"), "{error}");
+        assert_eq!(server.requests(), ["/config.json"]);
+    }
+
+    #[test]
+    fn public_sparse_registry_identity_is_exact() {
+        for index in [CRATES_IO_SPARSE_INDEX, RSPROXY_SPARSE_INDEX] {
+            assert!(is_public_sparse_registry(index));
+        }
+        for index in [
+            "sparse+https://index.crates.io/private/",
+            "sparse+https://index.crates.io.example.test/",
+            "sparse+https://rsproxy.cn/private/",
+            "sparse+https://mirror.example.test/index/",
+        ] {
+            assert!(!is_public_sparse_registry(index), "{index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_public_indexes_keep_their_identity_with_another_native_mirror() {
+        for index in [CRATES_IO_SPARSE_INDEX, RSPROXY_SPARSE_INDEX] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ctx = context(temp.path(), false);
+            let home = temp.path().join("user-cargo");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("config.toml"),
+                "[source.crates-io]\nreplace-with='other'\n[source.other]\nregistry='sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/'\n").unwrap();
+            let backend = CargoPackageBackend::from_id("cargo:ripgrep").unwrap();
+            let mut request = ToolRequest::parse("cargo:ripgrep@14.1.1").unwrap();
+            request.options = version(&backend, "1.91.1").options;
+            request
+                .options
+                .insert(LOCKED_CARGO_INDEX_OPTION.into(), index.into());
+            let resolved = backend.resolve_version(&ctx, &request).await.unwrap();
+            assert_eq!(resolved.options[LOCKED_CARGO_INDEX_OPTION], index);
+            managed_rust(&ctx, "1.91.1");
+            let runner = FixtureRunner::new([0]);
+            backend
+                .install_with_runner(&ctx, &resolved, &runner)
+                .await
+                .unwrap();
+            backend.ensure_post_install(&ctx, &resolved).unwrap();
+            let lifecycle = backend.lifecycle(&ctx, &resolved).unwrap();
+            let receipt = load_resolution(lifecycle.install_root()).unwrap();
+            assert_eq!(receipt.source, index);
+            ctx.config.settings.offline = true;
+            backend.ensure_post_install(&ctx, &resolved).unwrap();
+            backend
+                .install_with_runner(&ctx, &resolved, &runner)
+                .await
+                .unwrap();
+            assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn locked_private_index_requires_matching_local_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), true);
+        let backend = CargoPackageBackend::from_id("cargo:ripgrep").unwrap();
+        let mut request = ToolRequest::parse("cargo:ripgrep@14.1.1").unwrap();
+        let index = "sparse+https://corp.example.test/index/";
+        request
+            .options
+            .insert(LOCKED_CARGO_INDEX_OPTION.into(), index.into());
+        assert!(backend
+            .resolve_version(&ctx, &request)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("not configured"));
+        let mut version = ToolVersion::new(backend.id(), "14.1.1");
+        version.options = request.options.clone();
+        assert!(backend.ensure_post_install(&ctx, &version).is_err());
+        let home = temp.path().join("user-cargo");
+        std::fs::create_dir_all(&home).unwrap();
+        for (configured, success) in [
+            (index, true),
+            ("sparse+https://other.example.test/index/", false),
+        ] {
+            std::fs::write(home.join("config.toml"), format!("[source.crates-io]\nreplace-with='corp'\n[registries.corp]\nindex='{configured}'\n")).unwrap();
+            assert_eq!(
+                backend.resolve_version(&ctx, &request).await.is_ok(),
+                success
+            );
+            assert_eq!(backend.ensure_post_install(&ctx, &version).is_ok(), success);
+        }
     }
 
     #[tokio::test]
@@ -2224,6 +2886,41 @@ mod tests {
         assert!(lifecycle.install_root().join("bin/rg.exe").is_file());
         assert!(!lifecycle.install_root().join("home").exists());
         assert!(!lifecycle.install_root().join("target").exists());
+    }
+
+    #[test]
+    fn explicit_source_reuse_compares_the_exact_registry_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), true);
+        let backend = CargoPackageBackend::from_id("cargo:ripgrep").unwrap();
+        let tv = ToolVersion::new(backend.id(), "1.2.3");
+        let mut identity = InstallIdentity::new(
+            backend.id(),
+            "1.2.3",
+            ctx.platform.to_string(),
+            crate::tool::InstallScope::Isolated,
+            &tv.options,
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let source =
+            Source::official("crates-io", "https://crates.io/").with_index(CRATES_IO_SPARSE_INDEX);
+        assert!(!backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+        identity
+            .materials
+            .insert("registry-index".into(), RSPROXY_SPARSE_INDEX.into());
+        assert!(!backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+        identity
+            .materials
+            .insert("registry-index".into(), CRATES_IO_SPARSE_INDEX.into());
+        assert!(backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
     }
 
     #[tokio::test]

@@ -68,7 +68,7 @@ tool_conflicts = "prefer"
 
 Changing `tool_conflicts` to `"error"` rejects the incompatible `20` and `22` declarations instead of selecting either. Without the custom order, the default project-first policy selects `22`. Explicit CLI versions and lock replay remain authoritative.
 
-There is no `env` source kind and no universal `OSDK_<TOOL>_VERSION` override: `OSDK_NODE_VERSION` and `OSDK_PYTHON_VERSION` are not implemented. `CLI > OSDK_* > project` applies only to implemented settings. Existing PATH/home tools use the separate opt-in [`system` execution source](#system-tools). Without that opt-in, a shim with no selected version still errors.
+There is no `env` source kind and no universal `OSDK_<TOOL>_VERSION` override: `OSDK_NODE_VERSION` and `OSDK_PYTHON_VERSION` are not implemented. `CLI > OSDK_* > project` applies only to implemented settings. Enable the [`system` execution source](#system-tools) to include existing PATH/home tools in version precedence or use them with `osdk exec`. An eligible [shim with no version declaration](#unselected-shims) tries the original PATH by default and reports an error if it cannot use a host executable.
 
 Every row below also supports `osdk`, `global`, and `.tool-versions` for its backend key. Only tools explicitly marked `system` in the additional-values column support that source, and it must be enabled explicitly. A file's presence does not automatically request installation of its tool; this table describes version selection when that tool is requested or activated.
 
@@ -134,6 +134,35 @@ npm = "native"
 ```
 
 With the [package.json example](../tools/package-managers#package-manager-version-discovery), pnpm selects `>=10 <11`; the exact `10.15.0` declaration is compatible, but does not pin the winning range. `npm="native"` controls package registries for the npm ecosystem, including pnpm/Yarn, not their executable versions. For an exact manager selection, leave `packageManager` first or pass an explicit version such as `osdk exec -t pnpm@10.15.0 -- pnpm --version`.
+
+### Existing tools when a shim has no version declaration {#unselected-shims}
+
+If an existing shim is reached and its command has a clear owner among ordinary
+managed tools, it tries the same command on the original PATH when no project,
+native file, or user default declares a version. This includes companion
+commands such as `python3`, `pip`, `javadoc`, `rustdoc`, `gofmt`, and `mvn`.
+Known companion commands can still fall back if the installation directory is
+removed and its shims remain. This includes `jlink`, `jaotc`, `jwebserver`,
+`cargo-clippy`, and JDK 8 tools such as `native2ascii`, `pack200`, and `unpack200`.
+A selected version that is missing or damaged, including one pinned by an
+applicable lock, reports an error. Dynamic packages and native global package
+commands follow their own routing. A command with unknown ownership, or with
+conflicting owners that no precedence rule resolves, cannot use this fallback.
+Without a Node or manager selection, `corepack`, pnpm, Yarn and Bun launchers
+installed into osdk's shared npm prefix leave the route open for host fallback.
+
+The shim searches absolute PATH entries and skips osdk-owned paths and
+dispatchers. Except for the Node, npm/npx, and Go/gofmt runtime checks, general
+commands run without a version probe. npm and npx need
+an eligible Node on PATH. On Windows the shim accepts
+executables and standard npm/npx `.cmd` launchers with the CLI at
+`node_modules/npm/bin/{name}-cli.js` under the launcher directory.
+gofmt uses the Go executable alongside it to verify the toolchain.
+
+Set `OSDK_SHIM_HOST_FALLBACK=0` to turn off this behavior. If no candidate qualifies,
+run `osdk use <tool>@<version>` to install and select a version, or invoke the
+host executable by absolute path. Configure `tool_order` as described below if you want
+system executables to participate in version selection or be used by `osdk exec`.
 
 ### Existing system tools {#system-tools}
 

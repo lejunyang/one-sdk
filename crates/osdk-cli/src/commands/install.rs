@@ -441,15 +441,15 @@ pub async fn exec_cmd(
     let requests = gather_requests(app, tools)?;
     let resolved = install_requests(app, requests, Vec::new(), false, false).await?;
     let mut paths = Vec::new();
+    let mut node_bins = Vec::new();
     let mut env = std::collections::BTreeMap::new();
     for (request, version) in &resolved {
         let backend = app.registry.get(&version.backend)?;
-        paths.extend(managed_bin_paths(
-            &app.ctx,
-            backend.as_ref(),
-            version,
-            Some(request),
-        )?);
+        let bins = managed_bin_paths(&app.ctx, backend.as_ref(), version, Some(request))?;
+        if version.backend == "node" {
+            node_bins.extend(bins.clone());
+        }
+        paths.extend(bins);
         env.extend(backend.exec_env(&app.ctx, version)?);
     }
     // JVM tools that bundle no runtime abort unless a JDK is visible, and no
@@ -472,6 +472,7 @@ pub async fn exec_cmd(
         }
     }
     paths.sort_by_key(|path| managed_runtime_path_priority(path));
+    let mut paths = osdk_core::execution::node_child_path(&app.ctx, paths, &node_bins)?;
     let managed_paths = paths.clone();
     let existing_path = std::env::var_os("PATH").unwrap_or_default();
     paths.extend(std::env::split_paths(&existing_path));
@@ -499,8 +500,35 @@ pub async fn exec_cmd(
             .unwrap_or(managed_program);
     apply_package_registry_plan(app, &resolved, program, args, &mut env).await?;
     let mut child = command_for_program(&managed_program);
+    preserve_user_cargo_home(app, &mut child, env.contains_key("CARGO_HOME"));
     child.args(&managed_args).envs(env);
     exec_foreground(&mut child, &managed_program).map(Some)
+}
+
+/// Keep the original registry configuration visible to a nested osdk while
+/// the child still uses the selected Rust toolchain's Cargo home.
+pub(super) fn preserve_user_cargo_home(
+    app: &App,
+    child: &mut std::process::Command,
+    replaces: bool,
+) {
+    if !replaces {
+        return;
+    }
+    if let Some(home) =
+        osdk_core::backend::cargo_package::user_cargo_home_override(&app.ctx, |key| {
+            std::env::var_os(key)
+        })
+    {
+        child
+            .env("OSDK_ORIG_CARGO_HOME", home)
+            .env("OSDK_ORIG_CARGO_HOME_PRESENT", "1");
+    } else {
+        child
+            .env_remove("OSDK_ORIG_CARGO_HOME")
+            .env("OSDK_ORIG_CARGO_HOME_PRESENT", "0");
+    }
+    child.env("OSDK_ORIG_CARGO_HOME_SET", "1");
 }
 
 /// `osdk exec -- <command>` without `--tool`: run under the directory's own
@@ -531,8 +559,48 @@ fn exec_in_project_environment(app: &App, command: &[String]) -> Result<std::pro
             None => child.env_remove(key),
         };
     }
+    preserve_user_cargo_home(app, &mut child, env.contains_key("CARGO_HOME"));
     child.args(args).envs(&env);
-    exec_foreground(&mut child, &program)
+    osdk_core::execution::apply_path_record(
+        &mut child,
+        env["PATH"].as_ref(),
+        delta.path_prepend.len(),
+    );
+    exec_foreground(&mut child, &program).map_err(|error| match missing_tool_flag_hint(command) {
+        Some(hint) => error.context(hint),
+        None => error,
+    })
+}
+
+/// Explain a failure caused by writing the tool request where the program goes.
+///
+/// `osdk exec conda:mysql@8.0 -- mysqld` without `--tool` treats the request as
+/// the program. The failure itself is real -- no such executable exists -- so
+/// the error is kept and a correction is added. Only this failure path is
+/// touched: a program that does exist, an explicit path, and every argument are
+/// still run exactly as given.
+fn missing_tool_flag_hint(command: &[String]) -> Option<String> {
+    let (program, args) = command.split_first()?;
+    let request = ToolRequest::parse(program).ok()?;
+    if !request.backend.contains(':') {
+        return None;
+    }
+    // `osdk exec conda:mysql@8.0 -- mysqld` parses the `--` as a literal
+    // argument once the request occupies the program position, so the
+    // correction must not repeat it: the rewritten command already has its own
+    // separator before the program.
+    let args = match args.first().map(String::as_str) {
+        Some("--") => &args[1..],
+        _ => args,
+    };
+    let mut corrected = format!("osdk exec -t {program} --");
+    for arg in args {
+        corrected.push(' ');
+        corrected.push_str(arg);
+    }
+    Some(format!(
+        "`{program}` is a tool request, not a program; pass it with --tool: `{corrected}`"
+    ))
 }
 
 pub(crate) fn resolve_managed_launcher_alias(
@@ -1578,27 +1646,91 @@ pub(crate) fn installed_dynamic_match(
         .into_map();
     let platform = app.ctx.platform.to_string();
 
-    let candidates: Vec<&osdk_core::inventory::InstalledDynamicTool> = report
-        .installs
-        .iter()
-        .filter(|install| {
-            let identity = &install.manifest.identity;
-            identity.tool == backend.id()
-                && identity.platform == platform
-                && identity.material_options == wanted_options
-        })
-        .collect();
-    if candidates.is_empty() {
+    let source_pin = app
+        .ctx
+        .config
+        .tool_sources(backend.id())
+        .and_then(|cfg| cfg.pin.as_deref());
+    let sources = select::effective_sources(&app.ctx, backend);
+    let selected_source = source_pin.and_then(|pin| sources.iter().find(|source| source.id == pin));
+    if source_pin.is_some() && selected_source.is_none() {
         return None;
     }
-
-    let versions: Vec<String> = candidates
+    // Collect compatible candidates with independent request options before
+    // selecting a version. Missing Go materials come from each install without
+    // replacing the request's lock bindings or selected runtime.
+    let candidates: Vec<_> = report
+        .installs
         .iter()
-        .map(|install| install.manifest.identity.version.clone())
+        .filter_map(|install| {
+            let identity = &install.manifest.identity;
+            if identity.tool != backend.id()
+                || identity.platform != platform
+                || identity.material_options != wanted_options
+                || selected_source.is_some_and(|source| {
+                    !backend
+                        .install_matches_source(
+                            &app.ctx,
+                            &ToolVersion {
+                                backend: backend.id().into(),
+                                version: identity.version.clone(),
+                                options: request.options.clone(),
+                            },
+                            &install.install_root,
+                            identity,
+                            source,
+                        )
+                        .unwrap_or(false)
+                })
+            {
+                return None;
+            }
+            let mut version = ToolVersion::new(backend.id(), identity.version.clone());
+            bind_dynamic_request_options(request, &mut version);
+            if backend.id().starts_with("go:") {
+                // Borrow unresolved materials from the install, preserving the
+                // request's lock bindings and selected runtime for identity checks.
+                for (material, option) in [
+                    (
+                        "proxy",
+                        osdk_core::backend::go_package::LOCKED_GO_PROXY_OPTION,
+                    ),
+                    (
+                        "module-root",
+                        osdk_core::backend::go_package::LOCKED_GO_MODULE_OPTION,
+                    ),
+                ] {
+                    version
+                        .options
+                        .entry(option.into())
+                        .or_insert(identity.materials.get(material)?.clone());
+                }
+                version
+                    .options
+                    .entry(osdk_core::backend::native_tool::LOCKED_NATIVE_REPLAY_OPTION.into())
+                    .or_insert("version-only".into());
+            }
+            let expected = backend
+                .dynamic_install_identity(&app.ctx, &version)
+                .ok()
+                .flatten();
+            expected
+                .as_ref()
+                .is_none_or(|expected| {
+                    identity.scope == expected.scope
+                        && identity.dependencies == expected.dependencies
+                        && (expected.materials.is_empty()
+                            || identity.materials == expected.materials)
+                })
+                .then_some((install, version))
+        })
         .collect();
-    // Compare against the *expanded* spec: an alias such as `@lts` never
-    // matches a directory name, so using the raw spec here would silently
-    // fall through to the network path and leave the bug half-fixed.
+    let mut versions: Vec<String> = candidates
+        .iter()
+        .map(|(_, version)| version.version.clone())
+        .collect();
+    osdk_core::version::sort_installed_versions(&mut versions);
+    // Compare against the expanded spec so aliases also match local installs.
     let selected = match &request.spec {
         VersionSpec::Exact(exact) => versions.iter().find(|value| *value == exact).cloned(),
         parsed => {
@@ -1609,29 +1741,43 @@ pub(crate) fn installed_dynamic_match(
             osdk_core::version::select_version(parsed, &infos).map(|info| info.version.clone())
         }
     }?;
-
-    let mut version = ToolVersion::new(backend.id(), selected.clone());
-    bind_dynamic_request_options(request, &mut version);
-    // Same version and options is not yet the same install: an npm tool is
-    // bound to a scope and a Node. A project's `"npm:cowsay" = "1"` under
-    // node 20 matched another project's install on node 22, printed "already
-    // installed", and then failed: selection (rightly) wants the node 20 one.
-    let expected = backend
-        .dynamic_install_identity(&app.ctx, &version)
-        .ok()
-        .flatten();
-    let install = candidates.iter().find(|install| {
-        let identity = &install.manifest.identity;
-        identity.version == selected
-            && expected.as_ref().is_none_or(|expected| {
-                identity.scope == expected.scope
-                    && identity.dependencies == expected.dependencies
-                    && (expected.materials.is_empty() || identity.materials == expected.materials)
-            })
-    })?;
+    let (install, mut version) = candidates
+        .into_iter()
+        .find(|(_, version)| version.version == selected)?;
     // The scan happened a moment ago; confirm the directory and manifest are
     // still the same objects before letting them decide no install is needed.
     install.revalidate().ok()?;
+    if let Some(index) = install.manifest.identity.materials.get("registry-index") {
+        version.options.insert(
+            osdk_core::backend::cargo_package::LOCKED_CARGO_INDEX_OPTION.into(),
+            index.clone(),
+        );
+        if let Some(runtime) = install
+            .manifest
+            .identity
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.id == "rust")
+        {
+            version.options.insert(
+                osdk_core::backend::native_tool::LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(),
+                runtime.version.clone(),
+            );
+        }
+    }
+    if backend.id().starts_with("conda:") {
+        if let Some(checksum) = install.manifest.identity.materials.get("artifact-checksum") {
+            version.options.insert(
+                osdk_core::pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION.into(),
+                checksum.clone(),
+            );
+        }
+    }
+    if let Some(registry) = install.manifest.identity.materials.get("registry") {
+        version
+            .options
+            .insert("__osdk_npm_registry".into(), registry.clone());
+    }
 
     Some(version)
 }
@@ -1699,7 +1845,9 @@ async fn install_one_with_resolution(
     // validate their exact installation inside the backend.
     let installed = !force
         && osdk_core::pipeline::is_installed(&app.ctx.dirs, backend.id(), &tv.version)
-        && !backend.id().contains(':');
+        && !backend.id().contains(':')
+        && (backend.id() != "rust"
+            || osdk_core::backend::rust::RustBackend::install_is_satisfied(&app.ctx, &tv));
     // An install extracted before zip symlinks were restored is complete by
     // every marker osdk keeps, and broken: `clang` is a text file reading
     // `clang-21`. Reinstall it rather than reporting it as done. Only checked
@@ -1763,6 +1911,16 @@ async fn install_one_with_resolution(
         // followed by shim generation, say) must not see the pre-install memo.
         app.invalidate_dynamic_scan();
         println!("{}", t!("msg.installed", tool = tv));
+    }
+    if backend.id().starts_with("conda:") {
+        if let Some(identity) = backend.dynamic_install_identity(&app.ctx, &tv)? {
+            if let Some(checksum) = identity.materials.get("artifact-checksum") {
+                tv.options.insert(
+                    osdk_core::pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION.into(),
+                    checksum.clone(),
+                );
+            }
+        }
     }
     Ok((backend, tv))
 }
@@ -2689,7 +2847,56 @@ pub(crate) fn inject_rust_dependency_at(
 
 #[cfg(test)]
 mod tests {
-    use super::{changed_requests, lock_drift, outdated_current, platform_exclusion};
+    use super::{
+        changed_requests, lock_drift, missing_tool_flag_hint, outdated_current, platform_exclusion,
+    };
+
+    /// A tool request in program position is a real failure (no such
+    /// executable), and the correction names `--tool` without changing what
+    /// would run. See docs/bugs/006.
+    #[test]
+    fn a_tool_request_in_program_position_is_explained_with_the_flag() {
+        let hint = missing_tool_flag_hint(&["conda:mysql@8.0".to_string(), "mysqld".to_string()])
+            .expect("a dynamic request is recognisable");
+        assert!(
+            hint.contains("osdk exec -t conda:mysql@8.0 -- mysqld"),
+            "{hint}"
+        );
+    }
+
+    /// The real invocation `osdk exec conda:mysql@8.0 -- mysqld` reaches this
+    /// helper with the `--` already collected as a literal argument. The
+    /// correction has its own separator, so it must not print two.
+    #[test]
+    fn the_correction_does_not_repeat_the_separator() {
+        let hint = missing_tool_flag_hint(&[
+            "conda:mysql@8.0".to_string(),
+            "--".to_string(),
+            "mysqld".to_string(),
+            "--version".to_string(),
+        ])
+        .expect("a dynamic request is recognisable");
+        assert!(
+            hint.contains("osdk exec -t conda:mysql@8.0 -- mysqld --version"),
+            "{hint}"
+        );
+        assert!(!hint.contains("-- --"), "{hint}");
+    }
+
+    /// Only the dynamic request case gets the hint: a real program, an explicit
+    /// path and a request that is merely an argument are left alone.
+    #[test]
+    fn ordinary_programs_and_arguments_are_not_reinterpreted() {
+        assert_eq!(missing_tool_flag_hint(&["mysqld".to_string()]), None);
+        assert_eq!(
+            missing_tool_flag_hint(&["node".to_string(), "conda:mysql@8.0".to_string()]),
+            None
+        );
+        assert_eq!(
+            missing_tool_flag_hint(&["./conda:mysql@8.0".to_string()]),
+            None
+        );
+    }
 
     #[test]
     fn outdated_compares_against_the_install_the_request_accepts() {

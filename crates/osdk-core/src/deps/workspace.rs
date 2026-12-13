@@ -73,6 +73,7 @@ struct CargoDependency {
 pub fn native_lock_owner(
     project: &DetectedProject,
     cwd: &Path,
+    ceiling: Option<&Path>,
     probe: &dyn NativeLockProbe,
 ) -> Result<NativeLockOwner> {
     let mut owner = NativeLockOwner {
@@ -83,8 +84,14 @@ pub fn native_lock_owner(
         status: NativeLockStatus::Checked,
         reason: None,
     };
-    if project.provider != "cargo" {
-        return Ok(owner);
+    match &*project.provider {
+        // npm decides the effective lock from the `workspaces` declaration of a
+        // parent manifest; that is a static filesystem question, so it is
+        // answered without starting the package manager (previews and
+        // `--no-install-tools` must see the same answer).
+        "npm" => return npm_lock_owner(project, ceiling),
+        "cargo" => {}
+        _ => return Ok(owner),
     }
     // Cargo alone decides whether the lock beside the selected manifest is used.
     owner.lock = None;
@@ -210,6 +217,257 @@ impl NativeLockOwner {
         }
         Ok(())
     }
+}
+
+/// Resolve the npm lock that governs the selected project.
+///
+/// npm installs a workspace member from the lockfile of the nearest ancestor
+/// whose `package.json` lists it under `workspaces`. That decision is static:
+/// it reads manifests and globs, so a `--dry-run` and a `--no-install-tools`
+/// run reach the same conclusion as a real install. Only *which lock is
+/// effective* is decided here; the member's manifest, working directory and
+/// installation scope stay the member's own.
+///
+/// The search never climbs above `ceiling` (the directory holding the
+/// `osdk.toml` that configured deps). With no ceiling there is no upward
+/// search, because a lock borrowed from an undeclared ancestor would be a
+/// guess.
+pub fn npm_lock_owner(
+    project: &DetectedProject,
+    ceiling: Option<&Path>,
+) -> Result<NativeLockOwner> {
+    let mut owner = NativeLockOwner {
+        root: project.root.clone(),
+        lock: project.native_lock.clone(),
+        inputs: Vec::new(),
+        inputs_complete: true,
+        status: NativeLockStatus::Checked,
+        reason: None,
+    };
+    // A member that already carries its own lock keeps it: npm prefers the
+    // closest lockfile. There is no native comparison for a member that is both
+    // listed in a workspace and carries a lock, so this stays unchanged and the
+    // root lock is not consulted.
+    if let Some(lock) = &project.native_lock {
+        owner.inputs = vec![project.manifest.clone(), lock.clone()];
+        return Ok(owner);
+    }
+    let Some(root) = declaring_npm_workspace_root(project, ceiling)? else {
+        // Not a declared member of any configured workspace: the project is
+        // independent, and an ancestor lock must not be borrowed.
+        return Ok(owner);
+    };
+    owner.root.clone_from(&root);
+    owner.inputs.push(root.join("package.json"));
+    owner.lock = npm_workspace_lock(&root);
+    match &owner.lock {
+        Some(lock) => owner.inputs.push(lock.clone()),
+        None => {
+            owner.reason = Some(format!(
+                "no package-lock.json in npm workspace root {}",
+                root.display()
+            ))
+        }
+    }
+    Ok(owner)
+}
+
+/// The nearest ancestor that lists `project.root` under its `workspaces`.
+///
+/// Nearest wins and the walk stops at the first match, so a nested workspace
+/// cannot be overridden by an outer one. A manifest that exists but cannot be
+/// parsed is an error rather than "not a workspace": skipping it would silently
+/// attach the member to a grandparent lock.
+fn declaring_npm_workspace_root(
+    project: &DetectedProject,
+    ceiling: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(ceiling) = ceiling else {
+        return Ok(None);
+    };
+    // A ceiling outside the member's ancestry would make the walk leave the
+    // configured tree; refuse to search rather than borrow from a stranger.
+    if !project.root.starts_with(ceiling) {
+        return Ok(None);
+    }
+    for ancestor in project.root.ancestors().skip(1) {
+        if !ancestor.starts_with(ceiling) {
+            break;
+        }
+        if declares_npm_member(ancestor, &project.root)? {
+            return Ok(Some(ancestor.to_path_buf()));
+        }
+    }
+    Ok(None)
+}
+
+fn declares_npm_member(root: &Path, member: &Path) -> Result<bool> {
+    let manifest = root.join("package.json");
+    if !manifest.is_file() {
+        return Ok(false);
+    }
+    let Some(patterns) = read_npm_workspaces(&manifest)? else {
+        return Ok(false);
+    };
+    let members = npm_workspace_members(root, &patterns, "package.json")?;
+    Ok(members.iter().any(|path| path == member))
+}
+
+/// Expand npm `workspaces` patterns the way npm's own `@npmcli/map-workspaces`
+/// does: first fold the list into final include and exclude pattern sets
+/// ([`npm_workspace_patterns`]), then glob the includes while pruning the
+/// excludes.
+///
+/// Evaluating the list as a directory-level add/remove pass instead gets
+/// `['packages/*', '!packages/b', 'packages/?']` wrong: npm keeps `b` excluded
+/// because the re-including pattern `packages/?` is a *string* that does not
+/// match the exclusion glob `packages/b`, while a directory-wise pass would see
+/// that `packages/b` matches `packages/?` and re-add it. pnpm and uv use the set
+/// form ([`expand_members`]); npm deliberately does not.
+fn npm_workspace_members(root: &Path, patterns: &[String], manifest: &str) -> Result<Vec<PathBuf>> {
+    let (includes, excludes) = npm_workspace_patterns(patterns)?;
+    let mut selected: Vec<PathBuf> = Vec::new();
+    for pattern in &includes {
+        selected.extend(expand_pattern(root, pattern, &excludes, manifest)?);
+    }
+    selected.sort();
+    selected.dedup();
+    Ok(selected)
+}
+
+/// Split npm `workspaces` patterns into the include and exclude sets npm would
+/// glob with.
+///
+/// This mirrors `appendNegatedPatterns` in `@npmcli/map-workspaces`: an odd
+/// number of leading `!` marks an exclusion, and a later include pattern
+/// revokes an earlier exclusion only when the include *string* matches the
+/// exclusion glob. Surviving exclusions then drop include patterns they match,
+/// so those are never crawled. Order matters, which is why this cannot be
+/// flattened into one include set and one exclude set.
+fn npm_workspace_patterns(patterns: &[String]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut includes: Vec<String> = Vec::new();
+    let mut excludes: Vec<String> = Vec::new();
+    for raw in patterns {
+        let bangs = raw.chars().take_while(|c| *c == '!').count();
+        let rest = &raw[bangs..];
+        // npm strips one optional `.` then any leading slashes: `./foo` and
+        // `//foo` both become `foo`.
+        let pattern = match rest.strip_prefix("./") {
+            Some(stripped) => stripped.trim_start_matches('/'),
+            None => rest.trim_start_matches('/'),
+        }
+        .to_string();
+        if bangs % 2 == 1 {
+            excludes.push(pattern);
+            continue;
+        }
+        // A later include revokes earlier exclusions whose glob matches the
+        // include pattern as a plain string. npm removes at most one match per
+        // include because it splices inside a forward loop without stepping
+        // back, so replicate that instead of "fixing" it.
+        let mut index = 0;
+        while index < excludes.len() {
+            if matcher(&excludes[index])?.is_match(&pattern) {
+                excludes.remove(index);
+            }
+            index += 1;
+        }
+        includes.push(pattern);
+    }
+    for exclude in &excludes {
+        let glob = matcher(exclude)?;
+        includes.retain(|include| !glob.is_match(include));
+    }
+    Ok((includes, excludes))
+}
+
+/// Expand one workspace include pattern into canonical member directories,
+/// pruning any directory that matches an exclusion pattern.
+fn expand_pattern(
+    root: &Path,
+    pattern: &str,
+    excludes: &[String],
+    manifest: &str,
+) -> Result<Vec<PathBuf>> {
+    matcher(pattern)?; // Validate before touching any directory.
+    let exclude = excludes
+        .iter()
+        .map(|p| matcher(p))
+        .collect::<Result<Vec<_>>>()?;
+    let parts: Vec<_> = pattern.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.first() == Some(&"**") {
+        return Err(Error::config(
+            "workspace `**` requires a bounded directory prefix, such as packages/**",
+        ));
+    }
+    let mut result = Vec::new();
+    expand(root, root, &parts, &exclude, &mut result)?;
+    let mut result = result
+        .into_iter()
+        .map(|path| path.canonicalize().map_err(|e| Error::io(&path, e)))
+        .collect::<Result<Vec<_>>>()?;
+    result.sort();
+    result.dedup();
+    result.retain(|path| path != root && path.join(manifest).is_file());
+    Ok(result)
+}
+
+/// Read the `workspaces` field from a `package.json`.
+///
+/// npm accepts a bare array or an object with a `packages` array; anything else
+/// is malformed and reported instead of being treated as "no workspaces".
+/// Patterns are returned in declared order, `!` prefixes intact, because order
+/// is meaningful to npm (see [`npm_workspace_members`]).
+fn read_npm_workspaces(manifest: &Path) -> Result<Option<Vec<String>>> {
+    let text = std::fs::read_to_string(manifest).map_err(|error| Error::io(manifest, error))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
+    let Some(workspaces) = value.get("workspaces") else {
+        return Ok(None);
+    };
+    let packages = match workspaces {
+        serde_json::Value::Array(_) => workspaces,
+        serde_json::Value::Object(object) => object.get("packages").ok_or_else(|| {
+            Error::config(format!(
+                "{}: workspaces.packages must be a list",
+                manifest.display()
+            ))
+        })?,
+        _ => {
+            return Err(Error::config(format!(
+                "{}: workspaces must be a list or an object with `packages`",
+                manifest.display()
+            )))
+        }
+    };
+    let patterns = packages.as_array().ok_or_else(|| {
+        Error::config(format!(
+            "{}: workspaces.packages must be a list",
+            manifest.display()
+        ))
+    })?;
+    let mut patterns_out = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let pattern = pattern.as_str().ok_or_else(|| {
+            Error::config(format!(
+                "{}: workspace patterns must be strings",
+                manifest.display()
+            ))
+        })?;
+        patterns_out.push(pattern.to_string());
+    }
+    Ok(Some(patterns_out))
+}
+
+/// The workspace root's own lock, in the same preference order the provider
+/// schema uses for a project's lock so both paths agree.
+fn npm_workspace_lock(root: &Path) -> Option<PathBuf> {
+    let schema = super::provider_schema("npm")?;
+    schema
+        .native_locks
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
 }
 
 fn cargo_lock_configuration(
@@ -659,8 +917,13 @@ mod tests {
             }),
             cargo_home: Some(root.join("cargo-home")),
         };
-        let owner =
-            native_lock_owner(&member, &member.root, &probe(&[&member.manifest, &other])).unwrap();
+        let owner = native_lock_owner(
+            &member,
+            &member.root,
+            None,
+            &probe(&[&member.manifest, &other]),
+        )
+        .unwrap();
         let lock = root.join("Cargo.lock");
         assert_eq!(owner.root, root);
         assert_eq!(owner.lock.as_ref(), Some(&lock));
@@ -679,13 +942,13 @@ mod tests {
 
         let mut unknown_home = probe(&[&member.manifest, &other]);
         unknown_home.cargo_home = None;
-        let owner = native_lock_owner(&member, &member.root, &unknown_home).unwrap();
+        let owner = native_lock_owner(&member, &member.root, None, &unknown_home).unwrap();
         assert_eq!(owner.root, root);
         assert!(owner.lock.is_none());
         assert!(!owner.inputs_complete);
         assert_eq!(owner.status, NativeLockStatus::CargoLockPathUnknown);
 
-        let owner = native_lock_owner(&member, &member.root, &probe(&[&other])).unwrap();
+        let owner = native_lock_owner(&member, &member.root, None, &probe(&[&other])).unwrap();
         assert!(owner.lock.is_none());
         assert!(owner.inputs.is_empty());
         assert_eq!(owner.status, NativeLockStatus::CargoWorkspaceUnknown);
@@ -742,5 +1005,276 @@ mod tests {
         );
         write(root, "python/excluded/pyproject.toml", "invalid");
         assert_eq!(detect(root).unwrap()[1].members, [root.join("python/a")]);
+    }
+
+    fn npm_member(root: &Path, relative: &str) -> DetectedProject {
+        let directory = root.join(relative).canonicalize().unwrap();
+        DetectedProject {
+            provider: "npm".into(),
+            ecosystem: super::super::Ecosystem::Node,
+            root: directory.clone(),
+            manifest: directory.join("package.json"),
+            native_lock: None,
+            declared_manager: None,
+        }
+    }
+
+    #[test]
+    fn npm_member_uses_the_declared_workspace_root_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", r#"{"workspaces":["workspaces/*"]}"#);
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        write(
+            &root,
+            "workspaces/config/package.json",
+            r#"{"name":"config"}"#,
+        );
+
+        let member = npm_member(&root, "workspaces/config");
+        let owner = npm_lock_owner(&member, Some(&root)).unwrap();
+        let lock = root.join("package-lock.json");
+        assert_eq!(owner.root, root);
+        assert_eq!(owner.lock.as_ref(), Some(&lock));
+        assert_eq!(owner.inputs, [root.join("package.json"), lock]);
+        assert!(owner.inputs_complete);
+        assert_eq!(owner.status, NativeLockStatus::Checked);
+        assert!(owner.reason.is_none());
+    }
+
+    #[test]
+    fn npm_member_without_a_root_lock_reports_the_searched_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", r#"{"workspaces":["workspaces/*"]}"#);
+        write(&root, "workspaces/config/package.json", "{}");
+
+        let member = npm_member(&root, "workspaces/config");
+        let owner = npm_lock_owner(&member, Some(&root)).unwrap();
+        assert_eq!(owner.root, root);
+        assert!(owner.lock.is_none());
+        assert_eq!(owner.inputs, [root.join("package.json")]);
+        let reason = owner
+            .reason
+            .expect("a declared member must explain the gap");
+        assert!(
+            reason.contains("no package-lock.json in npm workspace root"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn npm_undeclared_child_does_not_borrow_an_ancestor_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", r#"{"workspaces":["workspaces/*"]}"#);
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        write(&root, "tools/deploy/package.json", "{}");
+
+        let member = npm_member(&root, "tools/deploy");
+        let owner = npm_lock_owner(&member, Some(&root)).unwrap();
+        assert_eq!(owner.root, member.root);
+        assert!(owner.lock.is_none());
+        assert!(owner.inputs.is_empty());
+        assert!(owner.reason.is_none());
+    }
+
+    #[test]
+    fn npm_member_keeps_its_own_lock_over_the_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", r#"{"workspaces":["workspaces/*"]}"#);
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        write(&root, "workspaces/config/package.json", "{}");
+        write(
+            &root,
+            "workspaces/config/package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+
+        let mut member = npm_member(&root, "workspaces/config");
+        member.native_lock = Some(member.root.join("package-lock.json"));
+        let owner = npm_lock_owner(&member, Some(&root)).unwrap();
+        assert_eq!(owner.root, member.root);
+        assert_eq!(owner.lock, member.native_lock);
+        assert_eq!(
+            owner.inputs,
+            [member.manifest.clone(), member.native_lock.clone().unwrap()]
+        );
+    }
+
+    #[test]
+    fn npm_workspaces_object_and_exclusions_are_honored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "package.json",
+            r#"{"workspaces":{"packages":["packages/*","!packages/excluded"]}}"#,
+        );
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        for member in ["a", "excluded"] {
+            write(&root, &format!("packages/{member}/package.json"), "{}");
+        }
+
+        let included = npm_lock_owner(&npm_member(&root, "packages/a"), Some(&root)).unwrap();
+        assert_eq!(included.root, root);
+        assert_eq!(included.lock, Some(root.join("package-lock.json")));
+
+        let excluded = npm_member(&root, "packages/excluded");
+        let owner = npm_lock_owner(&excluded, Some(&root)).unwrap();
+        assert_eq!(owner.root, excluded.root);
+        assert!(owner.lock.is_none());
+    }
+
+    #[test]
+    fn npm_workspaces_reinclude_a_previously_excluded_member() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // npm evaluates the list in order, so the final `packages/b` revokes the
+        // earlier exclusion. Splitting this into one include set and one exclude
+        // set would drop `b` and make it look like an independent project.
+        write(
+            &root,
+            "package.json",
+            r#"{"workspaces":["packages/*","!packages/b","packages/b"]}"#,
+        );
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        for member in ["a", "b"] {
+            write(&root, &format!("packages/{member}/package.json"), "{}");
+        }
+
+        for member in ["a", "b"] {
+            let owner = npm_lock_owner(
+                &npm_member(&root, &format!("packages/{member}")),
+                Some(&root),
+            )
+            .unwrap();
+            assert_eq!(owner.root, root, "{member}");
+            assert_eq!(owner.lock, Some(root.join("package-lock.json")), "{member}");
+        }
+    }
+
+    #[test]
+    fn npm_workspaces_reinclude_only_when_the_include_string_matches_the_exclusion() {
+        // npm matches the re-including *pattern string* against the exclusion
+        // glob, not the directories each expands to. `packages/?` therefore does
+        // not revoke `!packages/b`, even though the directory `packages/b`
+        // matches `packages/?`.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "package.json",
+            r#"{"workspaces":["packages/*","!packages/b","packages/?"]}"#,
+        );
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        for member in ["a", "b"] {
+            write(&root, &format!("packages/{member}/package.json"), "{}");
+        }
+
+        let included = npm_lock_owner(&npm_member(&root, "packages/a"), Some(&root)).unwrap();
+        assert_eq!(included.root, root);
+        assert_eq!(included.lock, Some(root.join("package-lock.json")));
+
+        let excluded = npm_member(&root, "packages/b");
+        let owner = npm_lock_owner(&excluded, Some(&root)).unwrap();
+        assert_eq!(owner.root, excluded.root);
+        assert!(owner.lock.is_none());
+    }
+
+    #[test]
+    fn npm_workspaces_reinclude_after_excluding_the_whole_tree() {
+        // `!packages/*` excludes every member, but the later literal
+        // `packages/b` matches that exclusion glob and revokes it, so both
+        // members return.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(
+            &root,
+            "package.json",
+            r#"{"workspaces":["packages/*","!packages/*","packages/b"]}"#,
+        );
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        for member in ["a", "b"] {
+            write(&root, &format!("packages/{member}/package.json"), "{}");
+        }
+
+        for member in ["a", "b"] {
+            let owner = npm_lock_owner(
+                &npm_member(&root, &format!("packages/{member}")),
+                Some(&root),
+            )
+            .unwrap();
+            assert_eq!(owner.root, root, "{member}");
+            assert_eq!(owner.lock, Some(root.join("package-lock.json")), "{member}");
+        }
+    }
+
+    #[test]
+    fn npm_malformed_ancestor_manifest_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", "{not json");
+        write(&root, "workspaces/config/package.json", "{}");
+
+        let member = npm_member(&root, "workspaces/config");
+        let error = match npm_lock_owner(&member, Some(&root)) {
+            Ok(_) => panic!("a malformed ancestor manifest must be reported"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("package.json"), "{error}");
+    }
+
+    #[test]
+    fn npm_without_a_ceiling_does_not_search_upward() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write(&root, "package.json", r#"{"workspaces":["workspaces/*"]}"#);
+        write(
+            &root,
+            "package-lock.json",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+        );
+        write(&root, "workspaces/config/package.json", "{}");
+
+        let member = npm_member(&root, "workspaces/config");
+        let owner = npm_lock_owner(&member, None).unwrap();
+        assert_eq!(owner.root, member.root);
+        assert!(owner.lock.is_none());
+        assert!(owner.inputs.is_empty());
+
+        // A ceiling below the declaring ancestor also stops the search.
+        let owner = npm_lock_owner(&member, Some(&root.join("workspaces"))).unwrap();
+        assert!(owner.lock.is_none());
+        assert!(owner.inputs.is_empty());
     }
 }

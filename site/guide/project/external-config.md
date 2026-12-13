@@ -82,7 +82,7 @@ osdk project remove ~/tmp/old-checkout
   忽略了哪一份。
 
 现有的读写命令——`current`、`where`、`exec`、shim、shell hook，以及
-`use`、`config`、`source`——统一走这套来源解析，没有为外置项目新增参数；
+`use`、`config`、`source`、`task add`、`task rm`——统一走这套来源解析，没有为外置项目新增参数；
 `--global` 仍然表示「用户全局默认」，与项目绑定无关。
 
 ## 逻辑项目根与物理配置路径是分离的
@@ -113,6 +113,9 @@ osdk project remove ~/tmp/old-checkout
   项目目录里。
 - 但 `osdk run`、`osdk deps` 仍会按逻辑项目根正常写项目输出（构建产物、
   依赖目录等），因此外置配置**不承诺项目目录完全零写入**。
+- `osdk task add` 与 `osdk task rm` 直接改写绑定目录里的 `osdk.toml`，
+  不会在项目目录新建本地 `osdk.toml` 遮蔽绑定；绑定里声明的其他任务、
+  工具和锁不受影响，任务的相对路径仍按逻辑项目根解析。
 
 目标绑定目录中已有的未登记文件会保留并报告冲突。`add` 一次发布完整的
 三件套；`relocate` 先准备并发布新绑定，再撤销旧登记，准备失败不会拆散

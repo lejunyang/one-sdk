@@ -82,10 +82,22 @@ mkdir -p \
   "$RUSTUP_HOME" \
   "$CARGO_TARGET_DIR" \
   "$TMPDIR"
-if [[ -f "$toolchain_cargo_home/config.toml" ]]; then
-  cp "$toolchain_cargo_home/config.toml" "$CARGO_HOME/config.toml"
-elif [[ -f "$toolchain_cargo_home/config" ]]; then
-  cp "$toolchain_cargo_home/config" "$CARGO_HOME/config"
+# `OSDK_WINE_CARGO_HOME` may deliberately point at the toolchain's own cargo
+# home to reuse its cache.  The helper copies that config into a distinct home
+# and merges the selected source block into the copy (replacing a block an
+# earlier prepare wrote); a shared home is never rewritten, and the selection is
+# passed with `--config` instead.  Appending the block blindly would produce a
+# second `[source.crates-io]` table and Cargo would reject the file.
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+"$script_dir/wine-cargo-source.sh" \
+  "$toolchain_cargo_home" "$CARGO_HOME" "${OSDK_CARGO_SOURCE_CONFIG:-}"
+
+# In an isolated cargo home every nested Cargo invocation reads the merged
+# config; the outer invocation also gets `--config` so a shared home works
+# without editing the user's file.
+cargo_source_args=()
+if [[ -n ${OSDK_CARGO_SOURCE_CONFIG:-} && -f ${OSDK_CARGO_SOURCE_CONFIG} ]]; then
+  cargo_source_args=(--config "$OSDK_CARGO_SOURCE_CONFIG")
 fi
 
 cat > "$test_root/wine-ready.c" <<'EOF'
@@ -99,4 +111,6 @@ EOF
 x86_64-w64-mingw32-gcc "$test_root/wine-ready.c" -o "$test_root/wine-ready.exe"
 (cd "$test_root" && "$wine_root/bin/wine" "$test_root/wine-ready.exe")
 
-"$toolchain_cargo" test --locked --workspace --target "$target"
+"$toolchain_cargo" ${cargo_source_args[@]+"${cargo_source_args[@]}"} test --locked --workspace --target "$target"
+bash "$(dirname "$0")/test-windows-cargo-proxy.sh" \
+  "$wine_root/bin/wine" "$CARGO_TARGET_DIR/$target/debug"

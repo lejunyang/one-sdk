@@ -39,9 +39,14 @@ Linux 上遇到 Docker `permission-denied` 时优先使用 rootless Docker；已
 整个进程使用 root 权限，并可能切换 osdk/Docker 的配置、信任、context 与凭据，因此不能作为
 日常权限修复；rootless 用户尤其不应这样做。
 
+Registry 预检和 mirror 测速选择子清单时，`linux/arm64` 等同于 `linux/arm64/v8`，
+`linux/arm` 等同于 `linux/arm/v7`。非默认 variant 仍须精确匹配。上游索引未能唯一选中
+平台时，`registry test --json` 的 `manifest.status` 为 `platform-not-found`。
+
 当 upstream 不可达时，带 digest 的 `--image` 仍可直接对 mirror 校验相同内容；tag 不会在
-mirror 上重新解析。`mirrors apply --json` 找不到合格 mirror 时会先输出包含完整诊断的
-`no-verified-mirror` JSON，再以非零状态退出。
+mirror 上重新解析。固定摘要由镜像源直接检查时，同样的选择失败会将该镜像源的
+`mirrors[].status` 设为 `invalid-response`。`mirrors apply --json` 找不到合格 mirror 时，
+会先输出包含完整诊断的 `no-verified-mirror` JSON，再以非零状态退出。
 
 自动化时注意：`pull` 透传原生运行时退出码（Unix 信号转为 `128 + signal`）；带
 `--json` 的诊断/计划输出有稳定 schema，但实时延迟值允许变化。plan/preview id 绑定

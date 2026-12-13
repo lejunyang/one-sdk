@@ -93,6 +93,19 @@ provider 成功后，osdk 删除私有 workspace，写入有界 `go-resolution.j
 复用、activation、shim、`where`、list 和 uninstall 都复核相同身份、receipt、seal、binary 内容
 与受管 Go 依赖。
 
+显式固定源的快速复用由 Go backend 比较安装身份的 `proxy` 与选定源。两者使用相同的
+规范 URL；原生发布的安装不依赖 archive artifact receipt。只有来源相符的安装参与本地
+版本选择，包括无 metadata cache 的离线 `latest`。
+请求尚未确定 proxy 与 module root 时，不构造精确安装身份，避免默认源覆盖已有安装的来源。
+CLI 为每个候选保留独立的请求副本，只补齐缺少的 proxy 或 module root。先核对
+每个候选的作用域、Go runtime 依赖和完整材料，再按版本号升序排列合格版本，
+交给版本选择器；1.10.0 排在 1.9.0 之后，不使用安装目录的字典序。所选版本取回
+对应候选及其独立选项，并再次验证安装目录与 manifest。这样，
+由其他 runtime 构建的高版本不会遮挡当前 runtime 对应的低版本；精确 selector
+仍只匹配指定版本。
+锁回放携带的 proxy、module root 与重放类型保持原值；同版本的其他来源或 module 安装
+不会被复用。复用结果保留所选安装的完整材料，使 `use` 写出的锁与已有安装一致。
+
 ## Lock schema 4
 
 使用原生源时，`source` 记录可移植的 `native` 标记，不写本机策略指纹。旧 `native:<sha256>` 仍可读。在线回放保留模块与精确版本，使用当前机器的原生设置；没有原生设置时使用 osdk 的源候选。

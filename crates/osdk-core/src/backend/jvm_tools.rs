@@ -356,8 +356,8 @@ impl Backend for JvmToolBackend {
             .join(self.bin_path())])
     }
 
-    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
-        Ok(match self {
+    fn declared_bin_names(&self) -> Vec<String> {
+        match self {
             Self::Maven => vec!["mvn".into(), "mvnDebug".into()],
             Self::Gradle => vec!["gradle".into()],
             Self::Kotlin => vec![
@@ -366,7 +366,7 @@ impl Backend for JvmToolBackend {
                 "kotlinc-js".into(),
                 "kotlinc-jvm".into(),
             ],
-        })
+        }
     }
 
     fn idiomatic_files(&self) -> &[&str] {

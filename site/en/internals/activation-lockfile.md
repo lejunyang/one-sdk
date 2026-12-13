@@ -8,17 +8,104 @@ This page documents behavior in the current source. The main entry points are th
 
 The PowerShell wrapper preserves an existing `prompt`: activation captures whatever `prompt` is installed (falling back to the builtin default), calls it after its own hook, and `osdk deactivate powershell` puts it back. Oh My Posh, Starship, and hand-written prompts therefore survive activation. Earlier versions used `PostCommandLookupAction`, which fires on every *command lookup*, so a ten-iteration loop re-ran the whole activation 22 times; it is now the prompt-level hook described above.
 
-Each hook invocation runs `osdk hook-env`. [`compute_env_delta`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L217) walks the backends, resolves versions again for the current directory, selects installed versions only, and collects real bin directories and backend environment variables. The CLI then layers shared package-manager cache variables and enabled model-provider variables on top. The emitted code replaces the PATH entries recorded in `OSDK_ADDED_PATH` by the new set at the same position (prepending when nothing is recorded), restores variables that are no longer managed, and sets the current variables, so repeated refreshes do not accumulate path entries. PATH is deliberately not rebuilt from a copy captured at first activation: that copy discarded every change made since, such as a venv activated in the shell. The shell does the replacement itself, comparing entries in its own spelling, so Git Bash's `/c/dir` form never has to be converted back; only the native-side `ambient_path` parses both spellings. Original values of other variables are tracked through `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`; a session from an older version still holding `OSDK_ORIGINAL_PATH*` is restored from it once and then migrated; [`deactivation_script`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L107) restores them.
+Each hook invocation runs `osdk hook-env`. `compute_env_delta` resolves the
+installed versions for the current directory and collects their bin directories
+and environment variables. The CLI adds shared cache and enabled model-provider
+variables. In the shell, the refresh replaces the previously inserted PATH
+segment at its current position, restores variables whose scope ended, and
+sets the variables for the new directory. Entries added between prompts, such
+as a venv prefix, keep their place.
+
+`OSDK_ADDED_PATH` holds the inserted segment in the shell's PATH format.
+`OSDK_ADDED_PATH_MATCH` holds `ordinal/count`, with both numbers starting at
+one. Matching slides by one entry at a time, so overlapping matches count.
+If the number of matches agrees with the record, refresh replaces the recorded
+occurrence and deactivation removes it. When the record is unusable or the
+segment can no longer be identified, the existing PATH entries are preserved.
+A refresh with a new segment then prepends it and records its location.
+
+When either Zsh's `PATH` or its tied `path` array is already unique at activation, the
+inserted segment still takes priority. Activation records each entry displaced
+by deduplication and its surviving neighbors in `OSDK_ZSH_PATH_MOVED`. After
+matching the corresponding segment, all four shells and the native reader restore
+each entry after its former left neighbor, or before its former right neighbor
+if the left one is gone. Entries originally without either neighbor return
+to the segment's slot. If all original neighbors have disappeared, the entries
+go at the end of PATH. An entry sharing a directory with the inserted
+segment always returns. A duplicate of any other directory returns only
+while that directory remains on PATH after removing the inserted segment. This
+also preserves deletions made after a child shell inherits the activation. A
+skipped entry does not affect the positions of restored entries. The displacement
+record is replaced or cleared with its owning segment. When `osdk exec` and tasks rebuild a child's PATH, they
+pass along a record for the newly prepended segment. Descendants can then
+remove that segment while keeping entries already restored to inherited PATH.
+
+Only entries actually displaced during Zsh activation get a displacement
+record. Manual deletions and later Zsh deduplication can produce the same
+PATH. Refresh, deactivation, and native readers use the inserted segment and
+any existing displacement record. Entries folded by later deduplication may
+be lost. See [the shell activation limitation](../guide/basics/shell).
+
+The native reader (`ambient_path`) applies the same rules before computing
+the PATH for dotenv/JSON exports, `exec` without `--tool`, and tasks. It reads
+both native Windows and Git Bash drive spellings. Each reader preserves the
+order and spelling of the remaining entries. PowerShell started from Git Bash
+recognizes the inherited inserted segment the same way, and deactivation or a
+refresh withdraws it. Legacy sessions with just
+`OSDK_ADDED_PATH` use the first full match. Sessions carrying
+`OSDK_ORIGINAL_PATH*` still restore that snapshot once in the shell; native
+readers use it until the shell migrates. Other managed variables are restored
+from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`.
 
 ## Resolution order and shim priority
 
 Active versions use the shared `resolve_active_config` / `resolve_selection` path. `settings.precedence.tool_order` ranks source kinds and selects the nearest declaration within each kind; `tool_conflicts` controls conflict checking. See [resolution](./resolution#configurable-declaration-precedence) for project extends, native files and global layers. Explicit versions and lock replay bypass this ordering.
 
+Activation, shims and `osdk where` share the installed-version matcher. Java
+and Python resolve their distribution or implementation identities first.
+Rust matches custom toolchain names verbatim, including names shaped like
+versions such as `1.98.0-local.1`. Numeric version fallback searches release
+versions. Other tools try the full selector before retrying without a
+distribution prefix.
+Rust's `stable` resolves by channel identity, accepting either `stable` or
+the registration qualified by the isolated rustup home's configured host.
+Rust runtime selection and install reuse check the same toolchain directory.
+Abbreviated targets are resolved by isolated rustup's `which` with automatic
+installation disabled. With only a completion marker left, the Cargo shim
+reports the missing toolchain and `osdk install` restores it. Install reuse
+also checks the compiler and the requested components and targets in rustup’s
+local inventory. The completion marker is written once those checks pass.
+At runtime, a valid lock binds an Android package by its exact identifier.
+Version aliases apply when resolving the declaration before the lock takes effect.
+
 Project and global selections each start from configuration. `osdk use <tool>` writes the nearest project configuration, creating `osdk.toml` in the current directory when none exists, then upserts the actual tool and injected runtimes into the current-platform lock. `osdk use --global <tool>` writes `config.toml` in the user config directory without changing the current project lock. For project-aware `npm:<package>`, local `use` also updates the real Node project's package manifest, native lock, and curated launchers. `use --global npm:<package>` instead updates `$OSDK_CONFIG_DIR/osdk.lock`, as does global `go:<path>`. [`config_edit`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-cli/src/config_edit.rs) publishes one configuration through a unique temporary file, sync, and replace. Project `use` snapshots configuration and `osdk.lock` under a project-identity process lock and restores both if any metadata publication fails; an already completed shared tool installation remains reusable. Global npm mutation uses a separate global-state lock to serialize its user lock, shims, and configuration. Global Go config and lock remain separate atomic replacements.
 
-Activation uses shim-first PATH ordering, but inserts the shim directory only if at least one generated shim and an active real bin directory exist. Package-manager paths follow it, then Node, then other runtimes; see [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300). Unix shims are symlinks to `osdk-shim`. Windows emits both a `.cmd` wrapper and an extensionless Git Bash wrapper. Before invoking a managed `.cmd` or `.bat`, `osdk-shim` resolves its Windows short path so `cmd.exe` can execute installations whose full path exceeds legacy `MAX_PATH`; argument, standard-stream, and exit-code forwarding stay unchanged. Installs generate shims and `reshim` rebuilds them. A missing shim binary is only a warning: activation can still expose real bin directories.
+Activation uses shim-first PATH ordering, but inserts the shim directory only if at least one generated shim and an active real bin directory exist. Package-manager paths follow it, then Node, then other runtimes; see [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300). Unix shims are symlinks to `osdk-shim`. Windows emits a `.cmd` wrapper and an extensionless Git Bash launcher. The extensionless launcher is a hard link when possible, with a copy of `osdk-shim.exe` used across volumes or when hard links are unavailable. A keep-shared npm migration recognizes both the current launcher file and copies with identical bytes. Before invoking a managed `.cmd` or `.bat`, `osdk-shim` resolves its Windows short path so `cmd.exe` can execute installations whose full path exceeds legacy `MAX_PATH`; argument, standard-stream, and exit-code forwarding stay unchanged. Installs generate shims and `reshim` rebuilds them. A missing shim binary is only a warning: activation can still expose real bin directories.
 
-The shim reloads configuration and selects an installed version for its current working directory, without network access. It removes the shim directory from the child PATH to prevent recursion and adds the real backend bin; JavaScript package managers also receive managed Node. Dependency-fetching npm, pnpm, Yarn, Bun, and Deno commands run a registry preflight before execution. Bundled npm/npx can be routed from Node, but the Node backend does not take ownership away from the independent npm backend. See [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) and [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27).
+The shim reloads configuration and selects an installed version for its current working directory, without network access. Managed execution puts the resolved backend bin first and keeps sibling shims reachable. Resolved targets are checked for dispatcher identity to prevent recursion. JavaScript package managers also receive managed Node. Dependency-fetching npm, pnpm, Yarn, Bun, and Deno commands run a registry preflight before execution. Bundled npm/npx can be routed from Node, but the Node backend does not take ownership away from the independent npm backend. See [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) and [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27).
+
+For host fallback, the shim finds the owning backend from its declared executable
+names, published installation commands and package-manager routing. Standard JDK
+tools across releases, including `native2ascii`, `jaotc` and `jwebserver`, and known
+rustup proxies still identify the owner of a leftover shim.
+An installed version publishes shims for optional companions only when it provides them.
+A routing conflict without a precedence rule, a dynamic owner, or an eligible
+native global owner blocks fallback. The redirected npm prefix does not own
+the `node`, `npm`, or `npx` runtime shims. For `corepack`, pnpm, Yarn and Bun,
+the shim uses the npm global launcher only if a Node selection can supply its
+runtime and the selected tool has no applicable launcher. A selected Node
+that lacks the optional Corepack launcher can run npm-global Corepack using
+that Node. A system Node can also supply the runtime for shared Corepack.
+Shared package managers follow the same registry preflight as managed tools.
+Yarn's major version comes from its own package metadata.
+Missing selections for these npm-global launchers leave the host
+route available, and invalid or unavailable Node selections report an error.
+After resolving declarations, the shim searches the original
+PATH, skips osdk-owned paths and dispatchers, and restores the owner's native
+environment. General commands run without a version probe. Node, npm and Go
+retain their runtime checks. On Windows, npm/npx runs the JavaScript entry
+under `node_modules/npm/bin` directly through Node.
+See [the shim fallback contract](../guide/config/tool-selection#unselected-shims).
 
 Isolated and global `npm:<package>` installs record commands found under their
 controlled install roots and relative paths in an inventory. A real-project

@@ -285,11 +285,17 @@ Digest selector 本身就是不可变内容身份。因此 upstream API 不可�
 Tag selector 不会走这条降级路径：必须先由 upstream 将其固定为 digest。
 
 `--image` 接受 tag 或 digest；digest selector 必须与返回的 manifest 字节一致。对于 image
-index，`--platform` 必须唯一选中一个 child，并校验 descriptor digest 和 size。CLI 参数
-覆盖显式 `container.platform`；两处都未提供平台时，遇到 index 会报告
-`platform-not-found`。验证 image manifest 后，osdk 会对最小 layer 发送最多 16 KiB 的有界
-Range 请求并校验精确 `Content-Range`；若 sample 已包含整个小 layer，还会验证 layer
-digest。该命令不会拉取或保存完整 image。
+index，`--platform` 必须唯一选中一个 child，并校验 descriptor digest 和 size。Registry
+预检和 mirror 测速都将省略的 `arm64` variant 视为 `v8`，省略的 `arm` variant 视为 `v7`。
+例如，`linux/arm64` 与 `linux/arm64/v8` 可选中同一个 child，`linux/arm/v6` 则要求索引中有
+`v6`。CLI 参数覆盖显式 `container.platform`。如果上游索引未能唯一选中平台（未指定平台、
+零条或多条描述符匹配），JSON 报告中的 `manifest.status` 为 `platform-not-found`。
+固定摘要由镜像源直接检查时，同样的选择失败在该镜像源的 `mirrors[].status` 中显示为
+`invalid-response`。
+
+验证 image manifest 后，osdk 会对最小 layer 发送最多 16 KiB 的有界 Range 请求并校验精确
+`Content-Range`；若 sample 已包含整个小 layer，还会验证 layer digest。该命令不会拉取或保存
+完整 image。
 
 诊断保持匿名：不读取原生 credential store、cookie、client certificate 或环境中的
 Registry 凭据，并禁用 proxy。`401 Bearer` challenge 只有在 realm 为 HTTPS 且同 origin 时

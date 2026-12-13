@@ -186,6 +186,14 @@ say) is set aside and shown as a note instead of refusing the whole workspace.
 For the same reason, a member that declares nothing belongs to the workspace's
 installer rather than counting as ambiguous when several providers are enabled.
 
+An npm native workspace member is different: it is not folded into a shared
+installation. It still runs in the member directory with the member's scope, and
+only takes the root `package-lock.json` (or `npm-shrinkwrap.json`) of the nearest
+ancestor that lists it under `workspaces` as the lock that governs a frozen
+install. A member with its own lock keeps it. The ancestor search stops at the
+directory holding the effective `osdk.toml`; when the root lock is above that
+directory, declare the member in the workspace root's configuration instead.
+
 A manifest that will not parse is also an error rather than a skip. Walking
 silently past a broken `package.json` would install the wrong project's
 dependencies, or none, and report success.
@@ -199,6 +207,29 @@ it took effect:
   yarn berry `--immutable`, yarn classic and bun `--frozen-lockfile`).
 - No lockfile → a plain install, plus a `warning:` line saying a lockfile will be
   created.
+
+An npm workspace member uses the root lock of the nearest ancestor that lists it
+under `workspaces`, even when it has no `package-lock.json` of its own. `npm ci`
+still runs in the member directory with the member's scope, not the whole
+workspace. If the root lock is removed, the frozen check fails and names both the
+member directory and the root it searched. A subdirectory that no ancestor lists
+under `workspaces` does not borrow an ancestor lock. The search only looks inside
+the effective configuration directory and its descendants; to use a root lock
+above it, declare the member in the workspace root's configuration. Selecting
+several members of one root installs them with a single `npm ci` carrying
+`--workspace=<member>` for each, keeping only the selected range. Members share
+the root `node_modules`, so installing another member marks the previous one
+stale and selecting it again reinstalls. That single command can only carry one
+set of settings, so the selected members must agree on build-script permission,
+environment, sources, tool versions (including native files such as `.nvmrc`)
+and timeout; a mismatch is an error asking for identical settings, never one
+member's build scripts or runtime applied to another.
+
+osdk resolves relative `npm_config_userconfig`, `HOME` and `USERPROFILE` values
+from each member directory, including values inherited from the shell. If
+`../policy.npmrc` points to different files, osdk stops before any prerequisite
+runs. Equivalent paths and case variants of the same npm config key can share
+one install.
 
 **Why this cannot be delegated**: `yarn@1.22.19` and `bun` exit 0 and install
 normally with no lockfile at all, and `yarn@1` silently accepts berry's
@@ -464,17 +495,15 @@ Two layers, cheapest first:
   | --- | --- | --- |
   | pip / uv | `dist-info/RECORD` | per-file size + sha256 |
   | npm | `node_modules/.package-lock.json` | per-package version + integrity |
-  | pnpm | the store's `*-index.json` | per-file size + sha512 |
+  | pnpm | package index in the v3 / v10 store | per-file size + sha512 |
   | yarn | not supported, reported as such | — |
 
-  pnpm's receipt is finer than npm's: it is **per-file**, on par with Python's.
-  pnpm writes no `.package-lock.json`, and `.modules.yaml` holds layout metadata
-  only; the per-file digests live in the content-addressable store's index, whose
-  address happens to be derivable from the integrity recorded in
-  `pnpm-lock.yaml`. Verifying a pnpm project therefore needs both halves: the
-  lockfile in the project and the store on this machine. For a checkout from
-  another machine, or after the store has been pruned, `--verify` says there is no
-  receipt to read rather than reporting everything fine.
+  Use `osdk deps pnpm --verify` to check just the pnpm project. Verification
+  supports the v3 store used by pnpm 9 and the v10 store used by pnpm 10. Keep
+  the default virtual store at `node_modules/.pnpm`, `pnpm-lock.yaml`, and the
+  store used at install time available. If an index
+  is missing or unreadable, the command names the expected path and store
+  version, checks the remaining readable indexes, and exits non-zero.
 
   yarn is deliberately out of scope: Berry's PnP keeps dependencies in a single
   zip-backed store with no per-package tree to compare against. Saying so is better
@@ -554,7 +583,15 @@ Explicit inheritance: a child `osdk.toml` can set `extends = "../../osdk.toml"`.
 Migration: explicit `sources`/`outputs` paths now belong to their declaring config file, including root declarations for sub-projects; prefix them with the project path where needed (for example `sources = ["apps/api/package.json"]`). Built-in default paths still belong to the detected project. `sources = []` removes default inputs and cannot establish freshness; shared pnpm and uv installs retain mandatory membership and lock inputs. Child tool options and source settings apply during automatic tool preparation; shared workspaces require one consistent effective tool context.
 
 Bare `depends` names order providers in the same project or shared workspace; use `//path:provider` for a different installation unit. Selection does not implicitly enable omitted dependencies. Shared member package-manager version conflicts fail.
-Run the opt-in real-project smoke with `osdk run deps-monorepo-live`, or `python scripts/test-deps-monorepo.py --bin target/debug/osdk`. It uses temporary state and small npm/Python packages; it checks actual artifacts, shared coverage, member changes, inheritance, auto/disable and locked/offline failure paths. A discovered child may explicitly replace an inherited `disable` list with `[]`.
+Run `osdk run deps-monorepo-live` to check small npm and Python projects. The task starts with
+`deps-monorepo-selftest`, which checks exit codes, isolation, URL masking, timeouts and process cleanup.
+The live run checks installed files, workspace coverage, changes to members, inheritance, automatic
+installs, disabled providers and locked or offline failures. A child can clear inherited exclusions with `disable = []`.
+
+To keep the per-command logs, run
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <dir>`.
+Each child uses isolated state and caches. It inherits no index, proxy or toolchain settings.
+Logs mask URL credentials and sensitive query parameters.
 
 ## Package sources and native precedence
 

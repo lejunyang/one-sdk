@@ -108,8 +108,323 @@ fn system_target_pnpm_shim_selects_external_node_and_keeps_native_home() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn system_package_manager_shims_use_shared_npm_commands_with_managed_node() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = root.join("installs/node/24.18.1");
+    let managed = install.join("bin");
+    let system = root.join("external/bin");
+    let shared = root.join("data/global/npm/bin");
+    write_executable(&managed.join("node"), "#!/bin/sh\necho v24.18.1\n");
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    write_executable(&managed.join("codex"), "#!/bin/sh\necho LEGACY\n");
+    write_executable(&shared.join("codex"), "#!/bin/sh\necho SHARED\n");
+    write_executable(&shared.join("node"), "#!/bin/sh\necho WRONG_NODE\n");
+    std::fs::write(
+        root.join("osdk.toml"),
+        "[tools]\nnode='24.18.1'\n[settings.precedence]\ntool_order=['osdk','system']\n",
+    )
+    .unwrap();
+
+    for manager in ["pnpm", "npm", "yarn"] {
+        write_executable(
+            &system.join(manager),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 10.0.0; exit 0; fi\n\
+                 printf '%s\\n' '{manager}:system' \"$(node --version)\" \"$(command -v codex)\"\nexec codex\n"
+            ),
+        );
+        let path = std::env::join_paths([&system, &shared]).unwrap();
+        let output = isolated_command(root, root)
+            .arg0(manager)
+            .arg("run")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{manager}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "{manager}:system\nv24.18.1\n{}\nSHARED\n",
+                shared.join("codex").display()
+            ),
+        );
+    }
+    assert!(managed.join("codex").is_file());
+}
+
 fn isolated_command(root: &Path, cwd: &Path) -> Command {
     isolated_command_with(&shim(), root, cwd)
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_passes_the_selected_rust_toolchain_to_the_proxy() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let linked = root.join("local-sysroot");
+    std::fs::create_dir_all(linked.join("bin")).unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0-local-dev")).unwrap();
+    for version in ["local-dev", "1.98.0-local-dev"] {
+        let marker = root.join("installs/rust").join(version);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+    }
+    std::fs::write(
+        root.join("installs/rust/local-dev/.osdk-linked"),
+        linked.to_str().unwrap(),
+    )
+    .unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\"\n",
+    );
+
+    for version in ["local-dev", "1.98.0-local-dev"] {
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{version}'\n"),
+        )
+        .unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .args(["build", "--offline"])
+            .env("RUSTUP_TOOLCHAIN", "stable")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{version}|build --offline\n")
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn cargo_shim_uses_stable_rustc_when_a_local_toolchain_is_also_registered() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host_stable = format!(
+        "stable-{}",
+        osdk_core::platform::Platform::current().llvm_triple()
+    );
+    let toolchains = root.join("data/rustup/toolchains");
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nexec \"$RUSTUP_HOME/toolchains/$RUSTUP_TOOLCHAIN/bin/rustc\" \"$@\"\n",
+    );
+    for (name, release) in [
+        ("stable", "1.97.1"),
+        (&host_stable, "1.97.1"),
+        ("vendor-dev", "1.98.0"),
+    ] {
+        write_executable(
+            &toolchains.join(name).join("bin/rustc"),
+            &format!("#!/bin/sh\nprintf '%s|%s\\n' 'rustc {release}' \"$*\"\n"),
+        );
+    }
+    let installs = root.join("installs/rust");
+    std::fs::create_dir_all(installs.join("vendor-dev")).unwrap();
+    std::fs::write(installs.join("vendor-dev/.osdk-complete"), b"").unwrap();
+    std::fs::write(
+        installs.join("vendor-dev/.osdk-linked"),
+        toolchains.join("vendor-dev").to_str().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+
+    for stable_marker in ["stable", &host_stable] {
+        let marker = installs.join(stable_marker);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .args(["build", "--offline"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "rustc 1.97.1|build --offline\n",
+            "{stable_marker}"
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+        std::fs::remove_dir_all(toolchains.join(stable_marker)).unwrap();
+    }
+    let missing = isolated_command(root, root).arg0("cargo").output().unwrap();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("rust@stable` is not installed"),
+        "{missing:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_honors_the_host_configured_in_the_isolated_rustup_home() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let rustup = root.join("data/rustup");
+    let configured_channel = "stable-i686-pc-windows-gnu";
+    std::fs::create_dir_all(rustup.join("toolchains").join(configured_channel)).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s\\n' \"$RUSTUP_TOOLCHAIN\"\n",
+    );
+
+    for (version, setting) in [
+        ("stable", "default_host_tuple"),
+        (configured_channel, "default_host_triple"),
+    ] {
+        std::fs::write(
+            rustup.join("settings.toml"),
+            format!("{setting} = 'i686-pc-windows-gnu'\n"),
+        )
+        .unwrap();
+        let marker = root.join("installs/rust").join(version);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        let output = isolated_command(root, root)
+            .arg0("cargo")
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{version}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{version}\n")
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_uses_the_rustup_directory_for_a_short_toolchain_name() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let rustup = root.join("data/rustup");
+    let full_name = "stable-x86_64-unknown-linux-gnu";
+    std::fs::create_dir_all(&rustup).unwrap();
+    std::fs::write(
+        rustup.join("settings.toml"),
+        "default_host_tuple = 'x86_64-unknown-linux-gnu'\n",
+    )
+    .unwrap();
+    let actual = rustup.join("toolchains").join(full_name);
+    write_executable(&actual.join("bin/rustc"), "#!/bin/sh\nexit 0\n");
+    std::fs::create_dir_all(rustup.join("toolchains/stable-gnu-x86_64-unknown-linux-gnu/bin"))
+        .unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/rustup"),
+        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  'which --toolchain stable-gnu rustc'|'which --toolchain stable-x86_64-unknown-linux-gnu rustc') ;;\n  *) exit 98 ;;\nesac\n[ \"$RUSTUP_AUTO_INSTALL\" = 0 ]\nrustc=\"$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc\"\n[ -f \"$rustc\" ]\nprintf '%s\\n' \"$rustc\"\n",
+    );
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\ncase \":$PATH:\" in *\":$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:\"*) printf '%s\\n' \"$RUSTUP_TOOLCHAIN\";; *) exit 99;; esac\n",
+    );
+    let run = || {
+        isolated_command(root, root)
+            .arg0("cargo")
+            .arg("--version")
+            .env("RUSTUP_AUTO_INSTALL", "1")
+            .output()
+            .unwrap()
+    };
+    for (registered, requested) in [
+        ("stable-gnu", "stable"),
+        ("stable", "stable-gnu"),
+        (full_name, "stable-gnu"),
+    ] {
+        let marker = root.join("installs/rust").join(registered);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{requested}'\n"),
+        )
+        .unwrap();
+        let installed = run();
+        assert!(
+            installed.status.success(),
+            "{registered} <- {requested}: {installed:?}"
+        );
+        assert_eq!(
+            installed.stdout,
+            format!("{registered}\n").as_bytes(),
+            "{registered} <- {requested}"
+        );
+        std::fs::remove_dir_all(marker).unwrap();
+    }
+
+    let linked = root.join("installs/rust/vendor-dev");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::fs::write(linked.join(".osdk-complete"), "").unwrap();
+    std::fs::write(linked.join(".osdk-linked"), actual.to_str().unwrap()).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let custom = run();
+    assert_eq!(custom.status.code(), Some(1), "{custom:?}");
+    assert!(
+        String::from_utf8_lossy(&custom.stderr).contains("rust@stable` is not installed"),
+        "{custom:?}"
+    );
+    std::fs::remove_dir_all(linked).unwrap();
+
+    std::fs::remove_dir_all(actual).unwrap();
+    let marker = root.join("installs/rust/stable-gnu");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let missing = run();
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("rust@stable` is not installed"),
+        "{missing:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_shim_does_not_start_rustup_for_a_missing_toolchain() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let marker = root.join("installs/rust/1.98.0");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0-decoy")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = '1.98.0'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf 'rustup proxy launched\\n' >&2\nexit 99\n",
+    );
+
+    let output = isolated_command(root, root)
+        .arg0("cargo")
+        .arg("--version")
+        .env("OSDK_OFFLINE", "true")
+        .env("RUSTUP_AUTO_INSTALL", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("rust@1.98.0` is not installed"), "{stderr}");
+    assert!(marker.join(".osdk-complete").is_file());
 }
 
 #[test]
@@ -185,7 +500,6 @@ fn write_executable(path: &Path, contents: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(unix)]
 fn test_dirs(root: &Path) -> osdk_core::dirs::Dirs {
     osdk_core::dirs::Dirs::resolve_from(|key| match key {
         "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
@@ -196,6 +510,1003 @@ fn test_dirs(root: &Path) -> osdk_core::dirs::Dirs {
         _ => None,
     })
     .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn unselected_ordinary_shims_use_published_commands_without_probes() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "python",
+            "3.13.1",
+            "bin",
+            &["python", "python3", "pip", "pip3"],
+        ),
+        ("java", "21.0.2", "bin", &["java", "javac", "jar", "jlink"]),
+        ("rust", "1.85.0", "", &["cargo", "rustc", "rustfmt"]),
+        ("maven", "3.9.9", "bin", &["mvn"]),
+        ("pnpm", "10.11.0", "bin", &["pnpm", "pnpx"]),
+        ("yarn", "1.22.22", "bin", &["yarn", "yarnpkg"]),
+    ];
+    for (backend, version, subdir, commands) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dirs = test_dirs(root);
+        let host = root.join("host tools");
+        let project = root.join("managed");
+        let outside = root.join("outside");
+        let pinned = root.join("uninstalled");
+        for directory in [&project, &outside, &pinned] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(
+            project.join("osdk.toml"),
+            format!("[tools]\n{backend}='{version}'\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            pinned.join("osdk.toml"),
+            format!("[tools]\n{backend}='99.99.99'\n"),
+        )
+        .unwrap();
+        let install = dirs.install_path(backend, version);
+        let managed_bin = if *backend == "rust" {
+            dirs.rustup_home()
+                .join("toolchains")
+                .join(version)
+                .join("bin")
+        } else {
+            install.join(subdir)
+        };
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+        let calls = root.join("calls");
+        let shims = dirs.shims();
+        let path = std::env::join_paths([&shims, &managed_bin, &host]).unwrap();
+        let no_host = std::env::join_paths([&shims, &managed_bin]).unwrap();
+        for name in *commands {
+            write_executable(&managed_bin.join(name), "#!/bin/sh\nprintf 'managed\\n'\n");
+            write_executable(
+                &host.join(name),
+                r#"#!/bin/sh
+printf '%s\n' "$1" >> "$CALLS"
+[ "$1" != "--version" ] || exit 77
+IFS= read -r line
+printf '%s\n' "$0" "$@" "$line" "$MARKER" "$CARGO_HOME"
+printf 'host stderr\n' >&2
+exit 29
+"#,
+            );
+            osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+            let command = |cwd: &Path, path: &std::ffi::OsStr| {
+                let mut command = isolated_command_with(Path::new(name), root, cwd);
+                command
+                    .env("PATH", path)
+                    .env("OSDK_ADDED_PATH", &managed_bin)
+                    .env("CALLS", &calls)
+                    .env("MARKER", "native environment");
+                command
+            };
+            if !matches!(*name, "pnpm" | "pnpx" | "yarn" | "yarnpkg") {
+                let before = command(&project, &path).output().unwrap();
+                assert_eq!(before.status.code(), Some(0), "{name}: {before:?}");
+                assert_eq!(before.stdout, b"managed\n", "{name}");
+            }
+            let mut child = command(&outside, &path)
+                .args(["a b", "", "中"])
+                .arg(std::ffi::OsString::from_vec(vec![b'x', 255]))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"host stdin\n")
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(29), "{name}: {output:?}");
+            let expected = [
+                format!("{}\na b\n\n中\nx", host.join(name).display()).into_bytes(),
+                vec![255],
+                format!(
+                    "\nhost stdin\nnative environment\n{}\n",
+                    root.join("cargo").display()
+                )
+                .into_bytes(),
+            ]
+            .concat();
+            assert_eq!(output.stdout, expected, "{name}");
+            assert_eq!(output.stderr, b"host stderr\n", "{name}");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "a b\n", "{name}");
+            std::fs::remove_file(&calls).unwrap();
+
+            for (output, diagnostic) in [
+                (
+                    command(&pinned, &path).output().unwrap(),
+                    "is not installed",
+                ),
+                (
+                    command(&outside, &path)
+                        .env("OSDK_SHIM_HOST_FALLBACK", "0")
+                        .output()
+                        .unwrap(),
+                    "disabled by OSDK_SHIM_HOST_FALLBACK=0",
+                ),
+                (
+                    command(&outside, &no_host).output().unwrap(),
+                    "no eligible host executable",
+                ),
+            ] {
+                assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains(diagnostic), "{name}: {stderr}");
+                if diagnostic != "is not installed" {
+                    assert!(
+                        stderr.contains(&format!(
+                            "osdk use {backend}@<version>\x60 to install and select"
+                        )),
+                        "{name}: {stderr}"
+                    );
+                }
+                assert!(!calls.exists(), "{name}: a rejected command ran");
+            }
+        }
+        assert!(!dirs.user_config_file().exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_java_and_rust_companion_shims_use_the_host_without_a_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let host = root.join("host");
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let path = std::env::join_paths([dirs.shims(), host.clone()]).unwrap();
+
+    for (tool, version, commands) in [
+        (
+            "java",
+            "21.0.2",
+            &["javadoc", "jlink", "jshell", "jwebserver"][..],
+        ),
+        ("java", "11.0.2", &["jaotc"][..]),
+        (
+            "java",
+            "8.0.482",
+            &["native2ascii", "pack200", "unpack200"][..],
+        ),
+        (
+            "rust",
+            "1.85.0",
+            &["rustdoc", "cargo-clippy", "cargo-miri", "rust-analyzer"][..],
+        ),
+    ] {
+        let project = root.join(format!("{tool}-{version}"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(
+            project.join("osdk.toml"),
+            format!("[tools]\n{tool}='{version}'\n"),
+        )
+        .unwrap();
+        let install = dirs.install_path(tool, version);
+        let bin = if tool == "rust" {
+            dirs.rustup_home()
+                .join("toolchains")
+                .join(version)
+                .join("bin")
+        } else {
+            install.join("bin")
+        };
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+        for name in commands {
+            write_executable(&bin.join(name), "#!/bin/sh\necho managed\n");
+            write_executable(
+                &host.join(name),
+                "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$1\"\nexit 29\n",
+            );
+            osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+            let output = isolated_command_with(Path::new(name), root, &project)
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+            assert_eq!(output.stdout, b"managed\n", "{name}");
+        }
+        std::fs::remove_dir_all(&bin).unwrap();
+        std::fs::remove_dir_all(install).unwrap();
+        for name in commands {
+            let run = |cwd| {
+                isolated_command_with(Path::new(name), root, cwd)
+                    .env("PATH", &path)
+                    .arg("one argument")
+                    .output()
+                    .unwrap()
+            };
+            let stale = run(&outside);
+            assert_eq!(stale.status.code(), Some(29), "{name}: {stale:?}");
+            assert_eq!(
+                stale.stdout,
+                format!("{}\none argument\n", host.join(name).display()).as_bytes()
+            );
+
+            let selected = run(&project);
+            assert_eq!(selected.status.code(), Some(1), "{name}: {selected:?}");
+            assert!(selected.stdout.is_empty(), "{name}: {selected:?}");
+            assert!(
+                String::from_utf8_lossy(&selected.stderr).contains("is not installed"),
+                "{name}: {selected:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_shim_fallback_requires_an_unambiguous_published_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let host = root.join("host");
+    let path = std::env::join_paths([dirs.shims(), host.clone()]).unwrap();
+    for name in ["maven", "mvn", "python3"] {
+        write_executable(&host.join(name), "#!/bin/sh\nprintf 'HOST\\n'\n");
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+    }
+    let run = |name| {
+        isolated_command_with(Path::new(name), root, root)
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    // A backend ID isn't necessarily a command the backend publishes.
+    assert_eq!(run("maven").status.code(), Some(1));
+    assert_eq!(run("mvn").stdout, b"HOST\n");
+    let plugins = dirs.config.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    std::fs::write(
+        plugins.join("acme.toml"),
+        include_str!("../../osdk-core/tests/fixtures/declarative/static-backend.toml")
+            .replace("\"acmectl\"", "\"mvn\""),
+    )
+    .unwrap();
+    let conflict = run("mvn");
+    assert_eq!(conflict.status.code(), Some(1), "{conflict:?}");
+    assert!(conflict.stdout.is_empty(), "{conflict:?}");
+
+    // A redirected native global command keeps its original routing.
+    write_executable(
+        &dirs.go_global_bin().join("python3"),
+        "#!/bin/sh\nprintf 'GLOBAL\\n'\n",
+    );
+    let global = run("python3");
+    assert_eq!(global.status.code(), Some(0), "{global:?}");
+    assert_eq!(global.stdout, b"GLOBAL\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn unselected_windows_shim_runs_native_exe_from_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let host = root.join("host tools");
+    std::fs::create_dir_all(&host).unwrap();
+    let test_exe = std::env::current_exe().unwrap();
+    let built_shim = test_exe
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("osdk-shim.exe");
+    let path = std::env::join_paths([&dirs.shims(), &host]).unwrap();
+    for name in [
+        "javac",
+        "javadoc",
+        "jaotc",
+        "jwebserver",
+        "native2ascii",
+        "pack200",
+        "unpack200",
+        "rustdoc",
+    ] {
+        let exe = format!("{name}.exe");
+        std::fs::copy(&test_exe, host.join(&exe)).unwrap();
+        osdk_core::shim::generate_shim(&dirs, name, &built_shim).unwrap();
+        // Windows' native PATH resolver expects an .exe suffix, while Git Bash
+        // can find the generated PE launcher without one.
+        std::fs::rename(dirs.shims().join(name), dirs.shims().join(&exe)).unwrap();
+        let output = isolated_command_with(Path::new(&exe), root, root)
+            .env("PATH", &path)
+            .env("USERPROFILE", root.join("home"))
+            .env("TEMP", root)
+            .env("TMP", root)
+            .env("OSDK_TEST_HOST_EXE", &exe)
+            .args(["--exact", "host_exe_fixture", "--nocapture"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(29), "{exe}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("{exe}; native value")),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn host_exe_fixture() {
+    if let Ok(expected) = std::env::var("OSDK_TEST_HOST_EXE") {
+        assert_eq!(
+            std::env::current_exe().unwrap().file_name().unwrap(),
+            expected.as_str()
+        );
+        println!("{expected}; native value");
+        std::process::exit(29);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unselected_node_npm_and_go_shims_use_the_original_host_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let project = root.join("managed");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let declaration = "[tools]\nnode='20.1.0'\ngo='1.24.1'\n";
+    std::fs::write(project.join("osdk.toml"), declaration).unwrap();
+    let node = dirs.install_path("node", "20.1.0");
+    let go = dirs.install_path("go", "1.24.1");
+    let native_runtimes = root.join("host runtimes");
+    let native_managers = root.join("host managers");
+    for (name, install, host_bin, flag, banner, check) in [
+        ("node", &node, &native_runtimes, "--version", "v22.3.0", ":"),
+        (
+            "npm",
+            &node,
+            &native_managers,
+            "--version",
+            "11.2.0",
+            "command -v node",
+        ),
+        (
+            "npx",
+            &node,
+            &native_managers,
+            "--version",
+            "11.2.0",
+            "command -v node",
+        ),
+        (
+            "go",
+            &go,
+            &native_runtimes,
+            "version",
+            "go version go1.25.1 linux/amd64",
+            "printf '%s\\n' \"$GOROOT\"",
+        ),
+        (
+            "gofmt",
+            &go,
+            &native_runtimes,
+            "",
+            "",
+            "printf '%s\\n' \"$GOROOT\"",
+        ),
+    ] {
+        write_executable(
+            &install.join("bin").join(name),
+            "#!/bin/sh\nprintf 'managed\\n'\n",
+        );
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+        write_executable(
+            &host_bin.join(name),
+            &format!("#!/bin/sh\nif [ \"$1\" = '{flag}' ]; then printf '%s\\n' '{banner}'; exit 0; fi\n{check}\nprintf '%s\\n' \"$0\" \"$@\"\nexit 29\n"),
+        );
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+    }
+
+    let host_path = std::env::join_paths([&native_managers, &native_runtimes]).unwrap();
+    let stale = node.join("bin");
+    let active_path =
+        std::env::join_paths([&dirs.shims(), &stale, &native_managers, &native_runtimes]).unwrap();
+    for name in ["node", "npm", "npx", "go", "gofmt"] {
+        let host_bin = if matches!(name, "npm" | "npx") {
+            &native_managers
+        } else {
+            &native_runtimes
+        };
+        // The actual shim entry is selected by PATH, just as in the shell.
+        let program = Path::new(name);
+        let before = isolated_command_with(program, root, &project)
+            .env("PATH", &active_path)
+            .output()
+            .unwrap();
+        assert_eq!(before.status.code(), Some(0), "{name}: {before:?}");
+        assert_eq!(before.stdout, b"managed\n", "{name}");
+        let without_shim = isolated_command_with(program, root, &outside)
+            .env("PATH", &host_path)
+            .env("GOROOT", "/native/go")
+            .args(["a b", "", "中"])
+            .output()
+            .unwrap();
+        let through_shim = isolated_command_with(program, root, &outside)
+            .env("PATH", &active_path)
+            .env("OSDK_ADDED_PATH", &stale)
+            .env("GOROOT", &go)
+            .env("OSDK_MANAGED_ENV", "GOROOT")
+            .env("OSDK_ORIG_GOROOT_PRESENT", "1")
+            .env("OSDK_ORIG_GOROOT", "/native/go")
+            .args(["a b", "", "中"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            through_shim.status.code(),
+            Some(29),
+            "{name}: {through_shim:?}"
+        );
+        assert_eq!(through_shim.stdout, without_shim.stdout, "{name}");
+        assert!(
+            String::from_utf8_lossy(&through_shim.stdout)
+                .contains(&format!("{}\na b\n\n中\n", host_bin.join(name).display())),
+            "{name}"
+        );
+    }
+    // gofmt also has a known static owner when its old install is gone.
+    std::fs::remove_dir_all(go).unwrap();
+    let stale_gofmt = isolated_command_with(Path::new("gofmt"), root, &outside)
+        .env("PATH", &active_path)
+        .arg("input.go")
+        .output()
+        .unwrap();
+    assert_eq!(stale_gofmt.status.code(), Some(29), "{stale_gofmt:?}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("osdk.toml")).unwrap(),
+        declaration
+    );
+    assert!(!dirs.user_config_file().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_npm_global_launchers_do_not_shadow_host_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let host_bin = root.join("host");
+    let npm_prefix = dirs.data.join("global/npm");
+    let global_bin = npm_prefix.join("bin");
+    std::fs::create_dir_all(&global_bin).unwrap();
+    write_executable(&host_bin.join("node"), "#!/bin/sh\necho v22.1.0\n");
+    let path = std::env::join_paths([dirs.shims(), global_bin.clone(), host_bin.clone()]).unwrap();
+    for name in [
+        "npm", "npx", "corepack", "pnpm", "pnpx", "yarn", "yarnpkg", "bun", "bunx",
+    ] {
+        let target = format!("lib/node_modules/fixture/bin/{name}.js");
+        write_executable(&npm_prefix.join(&target), "#!/usr/bin/env node\n");
+        std::os::unix::fs::symlink(format!("../{target}"), global_bin.join(name)).unwrap();
+        write_executable(&host_bin.join(name), "#!/bin/sh\necho 10.9.2\n");
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+
+        let run = |disabled| {
+            let mut command = isolated_command_with(Path::new(name), root, root);
+            command.env("PATH", &path).arg("--version");
+            if disabled {
+                command.env("OSDK_SHIM_HOST_FALLBACK", "0");
+            }
+            command.output().unwrap()
+        };
+        let output = run(false);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert_eq!(output.stdout, b"10.9.2\n", "{name}");
+        let output = run(true);
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("disabled by OSDK_SHIM_HOST_FALLBACK=0"));
+        std::fs::remove_file(global_bin.join(name)).unwrap();
+        let output = run(false);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        assert_eq!(output.stdout, b"10.9.2\n", "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn redirected_npm_globals_fill_missing_launchers_for_selected_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let config = project.join("osdk.toml");
+    let select = |version| std::fs::write(&config, format!("[tools]\nnode='{version}'\n")).unwrap();
+    for version in ["16.8.0", "20.1.0"] {
+        let install = dirs.install_path("node", version);
+        write_executable(
+            &install.join("bin/node"),
+            &format!("#!/bin/sh\nprintf 'NODE {version}: %s\\n' \"$@\"\nexit 29\n"),
+        );
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    }
+    let bundled_bin = dirs.install_path("node", "20.1.0").join("bin");
+    write_executable(&bundled_bin.join("corepack"), "#!/bin/sh\necho BUNDLED\n");
+    let prefix = dirs.npm_global_prefix();
+    let global_bin = prefix.join("bin");
+    let host_bin = root.join("host");
+    std::fs::create_dir_all(&global_bin).unwrap();
+    let path = std::env::join_paths([dirs.shims(), global_bin.clone(), host_bin.clone()]).unwrap();
+    for name in ["corepack", "pnpm", "yarn", "bun", "bunx"] {
+        let target = format!("lib/node_modules/fixture/bin/{name}.js");
+        let global = global_bin.join(name);
+        write_executable(&prefix.join(&target), "#!/usr/bin/env node\n");
+        std::os::unix::fs::symlink(format!("../{target}"), &global).unwrap();
+        write_executable(&host_bin.join(name), "#!/bin/sh\necho UNEXPECTED_HOST\n");
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+        let run = || {
+            isolated_command_with(Path::new(name), root, &project)
+                .env("PATH", &path)
+                .args(["--version", "argument with space"])
+                .output()
+                .unwrap()
+        };
+
+        select("16.8.0");
+        let output = run();
+        assert_eq!(output.status.code(), Some(29), "{name}: {output:?}");
+        let expected = format!(
+            "NODE 16.8.0: {}\nNODE 16.8.0: --version\nNODE 16.8.0: argument with space\n",
+            global.display()
+        );
+        assert_eq!(output.stdout, expected.as_bytes(), "{name}");
+
+        if name == "corepack" {
+            select("20.1.0");
+            let output = run();
+            assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+            assert_eq!(output.stdout, b"BUNDLED\n");
+        }
+        if matches!(name, "pnpm" | "yarn" | "bun") {
+            std::fs::write(
+                &config,
+                format!("[tools]\nnode='16.8.0'\n{name}='99.0.0'\n"),
+            )
+            .unwrap();
+            let output = run();
+            assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+            assert!(output.stdout.is_empty(), "{name}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("{name}@99.0.0` is not installed")),
+                "{output:?}"
+            );
+        }
+
+        select("99.0.0");
+        let output = run();
+        assert_eq!(output.status.code(), Some(1), "{name}: {output:?}");
+        assert!(output.stdout.is_empty(), "{name}: {output:?}");
+        let expected = if name == "corepack" {
+            "node@99.0.0` is not installed"
+        } else {
+            "selected node runtime is not installed"
+        };
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{output:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unconfigured_dynamic_corepack_blocks_the_shared_launcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    install_dynamic_npm_fixture(
+        root,
+        &root.join("owner"),
+        "tool.collision",
+        "npm:fixture-collision",
+        "1.0.0",
+        "corepack",
+        "#!/bin/sh\necho DYNAMIC_COREPACK\n",
+        "#!/bin/sh\necho MANAGED_NODE\n",
+    );
+    let project = root.join("node-only");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("osdk.toml"), "[tools]\nnode='1.0.0'\n").unwrap();
+    let prefix = test_dirs(root).npm_global_prefix();
+    write_executable(
+        &prefix.join("bin/corepack"),
+        "#!/bin/sh\necho SHARED_COREPACK\n",
+    );
+    let output = isolated_command(root, &project)
+        .args(["corepack", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no backend provides"));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_corepack_runs_under_an_explicit_system_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let node = root.join("host/bin");
+    write_executable(
+        &node.join("node"),
+        "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo v26.0.0; else echo SYSTEM_NODE; fi\n",
+    );
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[settings.precedence]\ntool_order=['system']\n",
+    )
+    .unwrap();
+    let prefix = test_dirs(root).npm_global_prefix();
+    write_executable(&prefix.join("bin/corepack"), "#!/usr/bin/env node\n");
+    let output = isolated_command(root, root)
+        .args(["corepack", "--version"])
+        .env("PATH", node)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"SYSTEM_NODE\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_managers_apply_registry_policy_only_when_fetching() {
+    for (manager, version, key) in [
+        ("pnpm", "10.2.0", "pnpm_config_registry"),
+        ("yarn", "1.22.22", "YARN_REGISTRY"),
+        ("yarnpkg", "4.1.0", "YARN_NPM_REGISTRY_SERVER"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("osdk.toml"), "[tools]\nnode='26.0.0'\n").unwrap();
+        let dirs = test_dirs(root);
+        let node = dirs.install_path("node", "26.0.0");
+        write_executable(&node.join("bin/node"), "#!/bin/sh\nexit 1\n");
+        std::fs::write(node.join(".osdk-complete"), "").unwrap();
+        let prefix = dirs.npm_global_prefix();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        let package = if manager == "pnpm" { "pnpm" } else { "yarn" };
+        let path = prefix.join("lib/node_modules").join(package);
+        write_executable(
+            &path.join("bin/manager"),
+            &format!("#!/bin/sh\necho \"${key}\"\n"),
+        );
+        std::fs::write(
+            path.join("package.json"),
+            format!(r#"{{"name":"{package}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(path.join("bin/manager"), prefix.join("bin").join(manager))
+            .unwrap();
+        let server = ProbeServer::start("200 OK");
+        configure_registry(root, server.url());
+        let run = |arg| {
+            isolated_command(root, &project)
+                .args([manager, arg])
+                .output()
+                .unwrap()
+        };
+        let info = run("--version");
+        assert!(info.status.success(), "{manager}: {info:?}");
+        assert_eq!(info.stdout, b"\n");
+        let install = run("install");
+        assert!(install.status.success(), "{manager}: {install:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&install.stdout).trim(),
+            server.url(),
+            "{manager}"
+        );
+        assert_eq!(server.wait_for_requests(1), 1);
+        server.assert_anonymous();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn redirected_npm_global_cmd_launchers_follow_node_selection() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let project = root.join("selected Node");
+    let outside = root.join("no declaration");
+    let global = dirs.npm_global_prefix();
+    let host = root.join("host tools");
+    let node = dirs.install_path("node", "16.8.0");
+    for dir in [&project, &outside, &global, &host, &node] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(project.join("osdk.toml"), "[tools]\nnode='16.8.0'\n").unwrap();
+    std::fs::write(node.join(".osdk-complete"), "").unwrap();
+    std::fs::write(
+        node.join("node.cmd"),
+        "@echo off\r\necho SELECTED_NODE %*\r\nexit /b 23\r\n",
+    )
+    .unwrap();
+    let test_exe = std::env::current_exe().unwrap();
+    let path = std::env::join_paths([dirs.shims(), global.clone(), host.clone()]).unwrap();
+    for name in ["corepack", "pnpm"] {
+        let exe = format!("{name}.exe");
+        let launcher = global.join(format!("{name}.cmd"));
+        std::fs::write(
+            &launcher,
+            "@echo off\r\ncall node.cmd %*\r\nexit /b %errorlevel%\r\n",
+        )
+        .unwrap();
+        std::fs::copy(&test_exe, host.join(&exe)).unwrap();
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+        std::fs::rename(dirs.shims().join(name), dirs.shims().join(&exe)).unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            isolated_command_with(Path::new(&exe), root, cwd)
+                .env("PATH", &path)
+                .env("USERPROFILE", root.join("home"))
+                .env("TEMP", root)
+                .env("TMP", root)
+                .env("OSDK_TEST_HOST_EXE", &exe)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let output = run(&project, &["argument with space"]);
+        assert_eq!(output.status.code(), Some(23), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("SELECTED_NODE \"argument with space\""),
+            "{name}: {output:?}"
+        );
+
+        for launcher_present in [true, false] {
+            if !launcher_present {
+                std::fs::remove_file(&launcher).unwrap();
+            }
+            let output = run(&outside, &["--exact", "host_exe_fixture", "--nocapture"]);
+            assert_eq!(output.status.code(), Some(29), "{name}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(&format!("{exe}; native value")),
+                "{name}: {output:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unselected_shim_does_not_bypass_declared_or_dynamic_owners() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let bin = root.join("host");
+    for name in ["node", "npm", "go", "gofmt", "custom"] {
+        write_executable(
+            &bin.join(name),
+            "#!/bin/sh\nprintf 'UNEXPECTED_HOST_EXECUTION\\n'\n",
+        );
+    }
+    let path = std::env::join_paths([dirs.shims(), bin]).unwrap();
+    for name in ["node", "npm", "go", "gofmt", "custom"] {
+        osdk_core::shim::generate_shim(&dirs, name, &shim()).unwrap();
+    }
+    let run = |cwd: &Path, program: &str, expected: &str| {
+        let out = isolated_command_with(Path::new(program), root, cwd)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(err.contains(expected), "{program}: {err}");
+        assert!(!err.contains("host PATH"), "{program}: {err}");
+    };
+    let platform =
+        osdk_core::version::lock_pin::platform_key(osdk_core::platform::Platform::current());
+    let empty = root.join("empty");
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("osdk.toml"), "[tools]\nnode='20'\n").unwrap();
+    std::fs::write(
+        locked.join("osdk.lock"),
+        format!("schema=4\n[platforms.{platform}.tools.node]\nrequest='20'\nversion='20.1.0'\n"),
+    )
+    .unwrap();
+    let other = dirs.install_path("node", "20.2.0");
+    write_executable(
+        &other.join("bin/node"),
+        "#!/bin/sh\necho unexpected unlocked version\n",
+    );
+    std::fs::write(other.join(".osdk-complete"), b"").unwrap();
+    run(&locked, "node", "`node@20.1.0` is not installed");
+    run(&locked, "npm", "`node@20.1.0` is not installed");
+
+    for (index, (file, declaration, name, diagnostic)) in [
+        (
+            "osdk.toml",
+            "[tools]\nnode=''\n",
+            "node",
+            "invalid tool declaration",
+        ),
+        (
+            ".nvmrc",
+            "23.0.1\n",
+            "npm",
+            "`node@23.0.1` is not installed",
+        ),
+        (
+            ".node-version",
+            "23.0.2\n",
+            "node",
+            "`node@23.0.2` is not installed",
+        ),
+        (
+            ".tool-versions",
+            "nodejs 23.0.3\n",
+            "node",
+            "`node@23.0.3` is not installed",
+        ),
+        (
+            "package.json",
+            r#"{"packageManager":"npm@11.3.1"}"#,
+            "npm",
+            "`npm@11.3.1` is not installed",
+        ),
+        (
+            "go.mod",
+            "module example.test/a\n\ngo 1.24.8\n",
+            "gofmt",
+            "`go@1.24.8` is not installed",
+        ),
+        (
+            "osdk.toml",
+            "[tools]\n'npm:node'='latest'\n",
+            "node",
+            "no version",
+        ),
+        (
+            "osdk.toml",
+            "[tools]\n\"tool.npm\"='npm:my-manager@1.0.0'\n",
+            "npm",
+            "no version",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let project = root.join(format!("case-{index}"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(file), declaration).unwrap();
+        run(&project, name, diagnostic);
+    }
+    let broken = root.join("broken");
+    let broken_install = dirs.install_path("node", "24.1.0");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::create_dir_all(&broken_install).unwrap();
+    std::fs::write(broken.join("osdk.toml"), "[tools]\nnode='24.1.0'\n").unwrap();
+    std::fs::write(broken_install.join(".osdk-complete"), b"").unwrap();
+    run(&broken, "node", "`node` not found in node@24.1.0");
+    run(&broken, "npm", "`npm` not found in node@24.1.0");
+
+    install_dynamic_npm_fixture(
+        root,
+        &root.join("dynamic-project"),
+        "tool.collision",
+        "npm:fixture-collision",
+        "1.0.0",
+        "node",
+        "#!/bin/sh\necho DYNAMIC_NODE\n",
+        "#!/bin/sh\necho MANAGED_NODE\n",
+    );
+    run(&empty, "node", "no version");
+    std::fs::create_dir_all(&dirs.config).unwrap();
+    std::fs::write(dirs.user_config_file(), "[tools]\ngo='1.24.9'\n").unwrap();
+    run(&empty, "go", "`go@1.24.9` is not installed");
+    run(&empty, "custom", "no backend provides");
+}
+
+#[cfg(unix)]
+#[test]
+fn unselected_shim_skips_unusable_path_entries_and_can_be_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = test_dirs(root);
+    let launcher = root.join("installed/osdk-shim");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::fs::copy(shim(), &launcher).unwrap();
+    osdk_core::shim::generate_shim(&dirs, "node", &launcher).unwrap();
+    let executable = root.join("tooling/node");
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    std::fs::copy(shim(), &executable).unwrap();
+    let hardlink = root.join("hardlink/node");
+    std::fs::create_dir_all(hardlink.parent().unwrap()).unwrap();
+    std::fs::hard_link(&launcher, &hardlink).unwrap();
+    let alias = root.join("alias/node");
+    std::fs::create_dir_all(alias.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&launcher, &alias).unwrap();
+    let wrapper = root.join("wrapper/node");
+    write_executable(
+        &wrapper,
+        "#!/bin/sh\n# osdk-shim wrapper\necho unexpected\n",
+    );
+    let non_executable = root.join("unusable/node");
+    std::fs::create_dir_all(non_executable.parent().unwrap()).unwrap();
+    std::fs::write(&non_executable, "#!/bin/sh\necho unexpected\n").unwrap();
+    write_executable(
+        &root.join("node"),
+        "#!/bin/sh\necho unexpected project-local node\n",
+    );
+    let first = root.join("first/node");
+    let second = root.join("second/node");
+    write_executable(&first, "#!/bin/sh\necho v22.1.0\n");
+    write_executable(&second, "#!/bin/sh\necho v23.1.0\n");
+    let shims = dirs.shims();
+    let missing = root.join("missing");
+    let skipped = [
+        shims.as_path(),
+        Path::new(""),
+        Path::new("."),
+        executable.parent().unwrap(),
+        hardlink.parent().unwrap(),
+        alias.parent().unwrap(),
+        wrapper.parent().unwrap(),
+        non_executable.parent().unwrap(),
+        missing.as_path(),
+    ];
+    let full = std::env::join_paths(
+        skipped
+            .into_iter()
+            .chain([first.parent().unwrap(), second.parent().unwrap()]),
+    )
+    .unwrap();
+    let command = |path: &std::ffi::OsStr| {
+        let mut command = isolated_command_with(Path::new("node"), root, root);
+        command.env("PATH", path).arg("--version");
+        command
+    };
+    let output = command(&full).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(output.stdout, b"v22.1.0\n");
+    for (output, expected) in [
+        (
+            command(&full)
+                .env("OSDK_SHIM_HOST_FALLBACK", "0")
+                .output()
+                .unwrap(),
+            "disabled by OSDK_SHIM_HOST_FALLBACK=0",
+        ),
+        (
+            command(&std::env::join_paths(skipped).unwrap())
+                .output()
+                .unwrap(),
+            "no eligible host executable",
+        ),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected) && stderr.contains("osdk use node@"),
+            "{stderr}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -275,6 +1586,83 @@ fn install_npm_fixture(root: &Path, project: &Path, npm_script: &str, node_scrip
     ] {
         std::fs::write(marker, b"").unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_global_uninstall_keeps_other_package_quiet_through_shim() {
+    use osdk_core::global_scripts::load_diagnostic_state;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    install_npm_fixture(
+        root,
+        &project,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/manager-calls"
+case "$1" in
+  install)
+    for name in pkg-a pkg-b; do
+      package="$npm_config_prefix/lib/node_modules/$name"
+      /bin/mkdir -p "$package"
+      printf '{"name":"%s","version":"1.0.0","scripts":{"postinstall":"node install.js"},"bin":{"%s":"cli.js"}}' "$name" "$name" > "$package/package.json"
+      printf '#!/usr/bin/env node\n' > "$package/cli.js"
+    done
+    ;;
+  uninstall) /bin/rm -rf "$npm_config_prefix/lib/node_modules/pkg-a" ;;
+  rebuild) ;;
+  *) exit 9 ;;
+esac
+"#,
+        "#!/bin/sh\nexit 0\n",
+    );
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::write(
+        root.join("installs/npm/2.0.0/package.json"),
+        r#"{"name":"npm","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    let run = |arguments: &[&str]| {
+        let output = isolated_command(root, &project)
+            .arg("npm")
+            .args(arguments)
+            .env("OSDK_LANG", "en")
+            .env("npm_config_ignore_scripts", "true")
+            .env("npm_config_registry", "https://registry.example.test/")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let installed = run(&["install", "-g", "pkg-a", "pkg-b"]);
+    for name in ["pkg-a", "pkg-b"] {
+        assert!(installed.contains(name), "{installed}");
+    }
+    assert!(installed.contains("postinstall"), "{installed}");
+    let dirs = test_dirs(root);
+    let before = load_diagnostic_state(&dirs).packages;
+    assert_eq!(before.len(), 2, "{before:?}");
+    let b_key = format!("npm|{}|pkg-b", dirs.npm_global_prefix().display());
+    let b_observation = before.get(&b_key).unwrap();
+    assert!(run(&["rebuild", "-g", "pkg-b"]).is_empty());
+    let removed = run(&["uninstall", "-g", "pkg-a"]);
+    assert!(removed.is_empty(), "{removed}");
+    let after = load_diagnostic_state(&dirs).packages;
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after.get(&b_key), Some(b_observation));
+    let rebuilt = run(&["rebuild", "-g", "pkg-b"]);
+    assert!(rebuilt.is_empty(), "{rebuilt}");
+    assert_eq!(load_diagnostic_state(&dirs).packages, after);
+    assert_eq!(
+        std::fs::read_to_string(root.join("home/manager-calls")).unwrap(),
+        "install -g pkg-a pkg-b\nrebuild -g pkg-b\nuninstall -g pkg-a\nrebuild -g pkg-b\n"
+    );
 }
 
 #[cfg(unix)]
@@ -821,12 +2209,26 @@ fn resolved_dispatcher_targets_are_refused_without_inherited_marker() {
             std::fs::hard_link(&dispatcher, &target).unwrap();
         }
         std::fs::write(install.join(".osdk-complete"), b"").unwrap();
-        let mut child = isolated_command_with(&dispatcher, root, root)
+        let mut command = isolated_command_with(&dispatcher, root, root);
+        command
             .arg("node")
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(std::process::Stdio::piped());
+        // A concurrent fork can hold a writable descriptor to the fresh
+        // copy until exec. Retry only that transient spawn error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("spawning dispatcher (copy={copy}): {e}"),
+            }
+        };
         // A recursion never ends; the bound only has to outlast a slow first
         // run (macOS scans a freshly copied, unsigned binary before it starts).
         let start = std::time::Instant::now();
@@ -878,6 +2280,69 @@ fn generated_wrapper_target_is_refused_before_execution() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("recursive shim target"));
+}
+
+#[cfg(unix)]
+#[test]
+fn npm_shim_uses_the_selected_node_bundled_npm_over_an_unselected_standalone_npm() {
+    // `osdk doctor` and the shim must agree on which npm owns the command. A
+    // newer standalone npm that is installed but never selected must not take
+    // the route from the npm bundled with the selected Node.
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("package.json"), "{}").unwrap();
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    let log = root.join("calls");
+    write_executable(
+        &root.join("installs/node/20.0.0/bin/npm"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' node-bundled >> '{}'\n",
+            log.display()
+        ),
+    );
+    write_executable(
+        &root.join("installs/node/20.0.0/bin/node"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    std::fs::write(root.join("installs/node/20.0.0/.osdk-complete"), b"").unwrap();
+    std::fs::create_dir_all(root.join("installs/node/20.0.0/node_modules/npm")).unwrap();
+    std::fs::write(
+        root.join("installs/node/20.0.0/node_modules/npm/package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    write_executable(
+        &root.join("installs/npm/12.1.0/bin/npm"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' standalone >> '{}'\n",
+            log.display()
+        ),
+    );
+    std::fs::write(root.join("installs/npm/12.1.0/.osdk-complete"), b"").unwrap();
+    std::fs::write(
+        root.join("installs/npm/12.1.0/package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+
+    let output = isolated_command(root, &project)
+        .args(["npm", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "node-bundled\n");
 }
 
 /// The shim directory must survive into the launched tool's PATH.
@@ -2521,6 +3986,187 @@ fn native_global_js_uses_selected_node_without_a_package_manager_install() {
     }
 }
 
+/// An unmigrated Node directory still holds launchers from legacy `npm i -g`
+/// runs. Subprocesses of Node, of shared globals and of dynamic npm tools must
+/// reach the shared copy first while `node` stays each project's selection.
+#[cfg(unix)]
+#[test]
+fn unmigrated_node_children_prefer_shared_npm_commands_but_keep_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let child = root.join("child.sh");
+    std::fs::write(
+        &child,
+        "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$(node --version)\" \"$(node -p process.execPath)\" \"$(npm)\" \"$(npx)\" \"$(corepack)\" \"$(command -v probe-cmd)\" \"$(probe-cmd)\"\n",
+    )
+    .unwrap();
+    let shared = root.join("data/global/npm/bin");
+    let write_shared = || {
+        write_executable(
+            &shared.join("probe-cmd"),
+            "#!/usr/bin/env node\necho SHARED\n",
+        );
+        write_executable(
+            &shared.join("parent-probe"),
+            &format!("#!/usr/bin/env node\nexec /bin/sh '{}'\n", child.display()),
+        );
+    };
+    let mut projects = Vec::new();
+    for version in ["20.1.0", "22.1.0"] {
+        let install = root.join("installs/node").join(version);
+        write_executable(
+            &install.join("bin/node"),
+            &format!(
+                "#!/bin/sh\ncase \"$1\" in\n--version) echo v{version};;\n-p) echo '{}';;\n*) exec /bin/sh \"$@\";;\nesac\n",
+                install.join("bin/node").display()
+            ),
+        );
+        write_executable(
+            &install.join("bin/probe-cmd"),
+            &format!("#!/bin/sh\necho LEGACY_{version}\n"),
+        );
+        for command in ["npm", "npx", "corepack"] {
+            write_executable(
+                &install.join("bin").join(command),
+                &format!("#!/bin/sh\necho {command}_{version}\n"),
+            );
+        }
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+        let project = root.join(format!("project-{version}"));
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("osdk.toml"),
+            format!("[tools]\nnode='{version}'\n"),
+        )
+        .unwrap();
+        projects.push((version, install.join("bin/node"), project));
+    }
+    let run = |project: &Path, args: &[&std::ffi::OsStr]| {
+        let output = isolated_command(root, project)
+            .args(args)
+            .env("OSDK_TRUSTED_CONFIG_PATHS", project)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let node_child = [std::ffi::OsStr::new("node"), child.as_os_str()];
+    let global_child = [std::ffi::OsStr::new("parent-probe")];
+    let expected = |version: &str, node: &Path, probe: &Path, marker: &str| {
+        format!(
+            "v{version}|{}|npm_{version}|npx_{version}|corepack_{version}|{}|{marker}\n",
+            node.display(),
+            probe.display()
+        )
+    };
+
+    write_shared();
+    for (version, node, project) in &projects {
+        let expected = expected(version, node, &shared.join("probe-cmd"), "SHARED");
+        assert_eq!(run(project, &node_child), expected, "node shim");
+        assert_eq!(run(project, &global_child), expected, "shared global");
+    }
+
+    // The same child must use the selected Node and the shared ordinary tool
+    // when any of the runtime names is also present in the shared prefix.
+    for reserved in ["node", "npm", "npx", "corepack"] {
+        let collision = shared.join(reserved);
+        write_executable(&collision, "#!/bin/sh\necho HIJACKED\n");
+        for (version, node, project) in &projects {
+            let expected = expected(version, node, &shared.join("probe-cmd"), "SHARED");
+            assert_eq!(
+                run(project, &node_child),
+                expected,
+                "node shim with {reserved}"
+            );
+            assert_eq!(
+                run(project, &global_child),
+                expected,
+                "shared global with {reserved}"
+            );
+        }
+        std::fs::remove_file(collision).unwrap();
+    }
+
+    // An empty or absent shared prefix leaves the legacy copies reachable.
+    for entry in std::fs::read_dir(&shared).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let (version, node, project) = &projects[0];
+    let expected = expected(
+        version,
+        node,
+        &node.with_file_name("probe-cmd"),
+        &format!("LEGACY_{version}"),
+    );
+    assert_eq!(run(project, &node_child), expected);
+    std::fs::remove_dir_all(root.join("data/global")).unwrap();
+    assert_eq!(run(project, &node_child), expected);
+    // Legacy launchers were never touched.
+    for (version, _, _) in &projects {
+        let legacy = root.join(format!("installs/node/{version}/bin/probe-cmd"));
+        assert_eq!(
+            std::fs::read_to_string(legacy).unwrap(),
+            format!("#!/bin/sh\necho LEGACY_{version}\n")
+        );
+    }
+}
+
+/// A dynamic npm tool keeps its own bins first, then the shared npm prefix,
+/// ahead of legacy launchers beside the Node its manifest recorded.
+#[cfg(unix)]
+#[test]
+fn dynamic_npm_tool_children_prefer_own_and_shared_bins_over_legacy_node_launchers() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    install_dynamic_npm_fixture(
+        root,
+        &project,
+        "tool.probe",
+        "npm:probe-tool",
+        "1.0.0",
+        "probe-tool",
+        "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$(command -v node)\" \"$(probe-cmd)\" \"$(own-cmd)\"\n",
+        "#!/bin/sh\nexec /bin/sh \"$@\"\n",
+    );
+    let node_bin = root.join("installs/node/1.0.0/bin");
+    write_executable(&node_bin.join("probe-cmd"), "#!/bin/sh\necho LEGACY\n");
+    write_executable(&node_bin.join("own-cmd"), "#!/bin/sh\necho LEGACY\n");
+    let shared = root.join("data/global/npm/bin");
+    write_executable(
+        &shared.join("probe-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    write_executable(
+        &shared.join("own-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    write_executable(
+        &isolated_dynamic_npm_root(root, "npm:probe-tool", "1.0.0")
+            .join("project/node_modules/probe-tool/bin/own-cmd"),
+        "#!/bin/sh\necho TOOL\n",
+    );
+    let output = isolated_command(root, &project)
+        .arg("probe-tool")
+        .env("OSDK_TRUSTED_CONFIG_PATHS", &project)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{}|SHARED|TOOL\n", node_bin.join("node").display())
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn native_global_system_node_restores_original_prefix() {
@@ -2666,6 +4312,67 @@ fn native_global_binary_needs_no_node_and_rustup_alias_stays_a_tool() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn unmigrated_windows_node_children_prefer_shared_npm_commands_but_keep_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Node packages 中文");
+    let install = root.join("installs/node/22.1.0");
+    let shared = root.join("data/global/npm");
+    std::fs::create_dir_all(&install).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode='22.1.0'\n").unwrap();
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    std::fs::write(install.join("runtime-version"), "v22.1.0\r\n").unwrap();
+    std::fs::write(
+        install.join("node.cmd"),
+        "@echo off\r\nif \"%~1\"==\"--version\" goto version\r\ncall \"%~1\"\r\nexit /b %errorlevel%\r\n:version\r\ntype \"%~dp0runtime-version\"\r\nexit /b %errorlevel%\r\n",
+    )
+    .unwrap();
+    std::fs::write(install.join("probe-cmd.cmd"), "@echo LEGACY\r\n").unwrap();
+    std::fs::write(shared.join("node.cmd"), "@echo HIJACKED\r\n").unwrap();
+    std::fs::write(
+        shared.join("probe-cmd.cmd"),
+        "@echo off\r\necho SHARED\r\necho %~dp0\r\nexit /b 0\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.join("parent-probe.cmd"),
+        "@echo off\r\ncall \"%~1\"\r\n",
+    )
+    .unwrap();
+    let child = root.join("child.cmd");
+    std::fs::write(
+        &child,
+        "@echo off\r\ncall node.cmd --version\r\nif errorlevel 1 exit /b %errorlevel%\r\ncall probe-cmd.cmd\r\n",
+    )
+    .unwrap();
+    for entry in ["node", "parent-probe"] {
+        let output = isolated_command(&root, &root)
+            .arg(entry)
+            .arg(&child)
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{entry} exited {}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let lines: Vec<_> = stdout.lines().map(str::trim_end).collect();
+        assert_eq!(lines.len(), 3, "{entry}: {stdout}");
+        assert_eq!(lines[0], "v22.1.0", "{entry}");
+        assert_eq!(lines[1], "SHARED", "{entry}");
+        assert!(
+            lines[2].ends_with("data\\global\\npm\\"),
+            "{entry}: {stdout}"
+        );
+    }
 }
 
 #[cfg(windows)]

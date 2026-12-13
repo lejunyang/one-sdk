@@ -184,7 +184,7 @@ The dynamic npm backend reuses the npm CLI backend's artifact sources, which are
 npmmirror and the official npmjs registry by default. They pass through the
 common [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs):
 
-1. a pin comes first, with the other sources retained for failure fallback;
+1. an explicit pin is the sole candidate for a synthetic project install;
 2. `ordered` follows priority;
 3. the default `auto` mode probes concurrently and ranks throughput first, with
    time to first byte as the secondary factor;
@@ -223,6 +223,16 @@ Registry preflight in `package_registry.rs`
 applies to npm/pnpm/Yarn/Bun/Deno commands that users run later, evaluates each
 invocation independently, and must not be described as using this TTL cache.
 
+Synthetic projects parse only the native default registry. Scope-only, proxy and
+TLS settings retain the original tool `[sources]`; a real default must be anonymously
+usable. Offline skips native preflight; `precedence.npm=osdk` uses `[registries.npm] default`.
+The shared process adapter marks injected registry values. Synthetic installs ignore
+matching osdk values and npm lifecycle registry exports (both
+`npm_config_registry` and `NPM_CONFIG_REGISTRY` on Windows), then reread user configuration. Metadata, integrity, lock graphs and the installer use one source.
+Global config discovery is shared with normal npm preflight: explicit `GLOBALCONFIG`
+wins; otherwise `NPM_CONFIG_PREFIX`, `npm_config_prefix` or `PREFIX` selects
+`etc/npmrc`. Synthetic preflight extracts only its default registry.
+
 ## Build-script policy and structured configuration
 
 For isolated and global installs, the default `BuildPolicy::Deny` disables root
@@ -231,17 +241,40 @@ managed npm subprocess.
 `allow_builds` comes from a CLI string or structured `[tools]` entry:
 
 - false values and an empty value remain deny;
-- a package array is recorded in the installation identity, but npm has no
-  per-package equivalent of pnpm's `onlyBuiltDependencies` -- `--ignore-scripts`
-  is all-or-nothing -- so under npm the allowlist **fails closed to deny** rather
+- a package array is recorded in the installation identity, but the current
+  osdk npm install adapter does not support a package-name list; npm 12's native
+  command supports per-package `--allow-scripts`, which the managed install does
+  not use yet. Under npm the allowlist therefore fails before the install rather
   than silently allowing the whole graph. Select pnpm when a genuine per-package
   allowlist is required;
-- a true value drops `--ignore-scripts`, explicitly allowing scripts throughout
-  the dependency graph.
+- a true value explicitly allows scripts throughout the dependency graph. From
+  npm 12 on, install scripts are blocked by default, so dropping
+  `--ignore-scripts` is not enough: osdk also passes `--ignore-scripts=false` and
+  `--dangerously-allow-all-scripts`. Before npm 12 scripts already run by
+  default, so osdk only drops `--ignore-scripts` and does not send a flag that
+  older npm does not know. If the managed npm's major version cannot be read,
+  `true` fails before the install instead of promising an opt-in it cannot
+  deliver.
 
 Because the allowlist is still part of the material option identity, changing it
-re-fingerprints the install even where npm cannot enforce it; the recorded intent
-therefore stays accurate if the package is later reinstalled under pnpm.
+re-fingerprints the install; a later pnpm reinstall therefore keeps the recorded
+intent accurate.
+
+Native pnpm 11 global script diagnosis reads
+`<PNPM_HOME>/global/v11/pnpm-workspace.yaml`, or `v11/pnpm-workspace.yaml` under
+the root selected by `--global-dir`. The shared core parser evaluates boolean
+`allowBuilds` rules with matching denials before permissions; CLI `--allow-build`
+overrides the same key. CLI also overrides the global workspace values of
+`ignoreScripts` and `dangerouslyAllowAllBuilds`. The calling project and XDG
+`config.yaml` do not supply global `allowBuilds`. Unresolved rules and unreadable
+files yield an unknown policy with locations, without inferring past execution.
+For a local archive, the group lockfile’s root dependency, package version and
+tarball path identify its exact `name@file:path` build rule. A name-only rule
+can deny a local build but cannot allow one.
+Package lookup deduplicates by installation key and physical directory, so a
+group directory and its hash link produce one observation. Different versions
+and installation aliases remain separate.
+pnpm 9/10 retain their separate version branches.
 
 Regardless of the eventual install policy, `osdk lock` uses
 `ignore_scripts = true`, `run_root_lifecycle = false`, and
@@ -375,6 +408,127 @@ The fail-closed boundary is therefore **shim publication and command routing**.
 Package contents may already have been materialized; the conflict must not be
 described as a globally rolled-back installation transaction.
 
+## Global install-script diagnosis
+
+`GlobalDiagnosticContext::from_owner` initializes effective global mode for both managed and System entries, in CLI, environment, user, global and builtin order, preserving explicit `--no-global`. Source capture and post-install diagnosis share this rule. `native` additionally resolves native directories; managed entries retain their shared prefix.
+
+Package inventory is shared through `backend::npm_package`'s `InstalledNpmPackage`
+and `scan_node_modules`. Each record carries the install key, manifest name and
+version, link/alias markers, install-script declarations, and validated bin
+metadata. npm migration reads its prefix's `node_modules` directly; pnpm's bounded
+layout walk only locates `node_modules` directories before using the same reader.
+`manifest_bin_entries` accepts packages without bins; the controlled-install
+`package_bin_entries` wrapper requires at least one command. Migration promotes
+any package parse error to a whole-operation error, while diagnosis records it in
+`unknowns` and continues with other packages. Exact-version validation and the
+native-package migration guard remain in the migration entry point.
+
+The `global_scripts` module in `osdk-core` is the single read-only inspection.
+The shim calls it after a global install, update, or remove exits, and
+`osdk doctor` reuses the same entry point for existing packages. It adds no
+`Backend` trait method and no install-only dependency. The inspection code does
+reach the shim: on a Linux release build the shim grew from 5,145,080 to
+5,218,328 bytes (+1.4%) and the CLI from 17,842,216 to 17,907,304 bytes (+0.4%),
+well below the 10% size budget.
+
+Inputs are the actual manager identity (its version is read from the executable's
+own `package.json`; Unix symlinks are resolved, and both
+`<node>/lib/node_modules/npm` and the Windows `<node>/node_modules/npm` layout
+are accepted), the invocation classification, the complete child environment,
+and the global layout. Per package the output separates three facts: declared
+script kinds (including implicit node-gyp from `binding.gyp`), the current
+policy, and bin-target observations (missing, `ExeShellText`, unreadable).
+Execution history is always unknown; a declared script or a present target does
+not by itself prove the install succeeded.
+
+Manager package roots use `dunce::canonicalize` to simplify Windows verbatim
+paths. Config-source descriptions omit the `\\?\` prefix and retain the
+`\\server\share` spelling for UNC paths; file access keeps native path semantics.
+
+npm 12 resolves policy from CLI/environment, user, global, and builtin layers and
+skips the project layer for global installs; `ignore-scripts` wins over the
+allowlist. Allow entries may be a package name, `name@*`, an exact version, or
+several exact versions joined by `||`; ranges and dist-tags are ignored. Lists
+split on commas only, matching npm's parser. Entries are matched against the
+resolved source from an npm lock, a verified osdk source record, or a link (a registry tarball URL, a
+`file:`/`directory:` path, or a link target), not the package's self-reported
+manifest name: a local tarball or directory is allowed by its recorded path, an
+alias by the real package name, and a missing resolved source downgrades the
+conclusion to unknown instead of trusting the self-reported name. Repair hints
+use that same recorded source: a file path for a local package and the real
+name for an alias. Registry reinstall targets use the version in the resolved
+URL. Unknown sources retain inspection locations and ask the user to verify the
+permission identity before adding the flag to the original command; no registry
+target is inferred. pnpm 9 runs
+builds by default; 10/11 reject unapproved builds and read `allow-build` and
+`only-built-dependencies`. An unreadable config file downgrades the conclusion
+to unknown and lists its path. Builtin configuration supplies the initial file
+paths, then CLI/environment and user configuration take precedence when
+selecting `userconfig`, `globalconfig`, and `prefix`. Global installs skip project
+configuration. `${VAR}` expands from the complete child environment, with
+`${VAR?}` defaulting to empty and backslash escaping preserved. An unresolved
+required variable keeps the conclusion unknown and identifies its config file.
+
+Native npm global installs do not save a hidden lock. Before installation, the shim reads an explicitly requested local tarball. Afterwards it reads only the relevant npm cache packument and archive, verifies cache checksums and registry integrity, and compares the archive manifest with the installed manifest. The actual prefix contains `.osdk-script-sources.json`, holding resolved sources, manager identities and file bindings; argv, environments, script bodies and credentials are not retained. `doctor` reuses verified sources only while their bindings match the current installed files; changed files require verification again.
+
+A global mutation invalidates the affected install keys before execution and retains their previous verified sources and file bindings in memory. Completion prefers newly verified sources. If the command fails or no new source can be verified, the old record is restored only when the current file binding exactly matches the previous binding. No-op updates/rebuilds and failed reinstalls therefore preserve the original diagnosis; changed installations keep an unknown source. A nonzero exit establishes no new source. Records bind the prefix, manager path/version, install key, complete manifest, and directory/bin file identities, timestamps and observation digests. Short locks protect only state reads and writes, never the npm subprocess; overlapping commands may update a record only while they own its current transaction.
+
+Capture supports explicit local tarballs, exact registry/alias requests and named remote tarballs. Directory links continue to use their actual link targets. Missing verifiable metadata, archives or request identities produce an unknown result and a hint to inspect the original command. No npm lock is synthesized and no package code is executed.
+
+
+`GlobalRequestedPolicy` is the single controlled-build policy model. Option
+parsing, native install arguments and post-install diagnosis use the same type.
+`receipt_identity` writes `deny`, `allow-all` or `packages:...`; doctor reads it
+with `from_receipt`, preserving unrecognized old or future receipt values as Unknown.
+
+An osdk-owned global install takes its policy from validated options during
+installation and from the receipt's `build_policy` during later inspection,
+rather than re-deriving it from a user npmrc, because its isolated environment
+ran with empty user/global npmrc files and explicit flags. Its remedy is
+therefore `osdk use -g ... -o allow_builds=...`, not a native `npm config set`.
+Links, aliases, and local tarballs are never turned into invented registry
+reinstall specs.
+
+Controlled `use/upgrade -g npm:` captures the manager identity, argv, complete
+isolated environment, and npm/pnpm layout at the actual `run_native_installer`
+boundary, then reuses `inspect_osdk_global_packages`. Policy comes from the
+validated install options, so failures can be inspected before a receipt exists.
+Manager or later artifact-validation failures emit advisories before
+`StagedInstall` cleanup, without recording a temporary installation identity.
+Successful installs wait for publication, switch the diagnostic layout to the
+final root while retaining the real execution parameters, and record the final
+installation observation. Artifact paths in successful advisories therefore refer to the published installation root. Reusing an existing install adds no scan. Diagnostics
+do not decide the install result, publication rollback, or cleanup.
+
+System and managed shims share global-mutation classification, scan scope, inspection
+and deduplication, while each entrypoint retains its own unknown-item hints. The
+managed shim constructs its context once before starting the child; source capture
+and post-exit diagnosis use that same manager, invocation and environment.
+
+`run_and_sync_global` keeps the child's real exit code and triggers the check
+only for global, non-dry-run install/update/remove invocations. Explicit install/update
+targets narrow the scan; calls without named targets inspect the full layout. Remove
+always reads the full layout before clearing disappeared keys under that root,
+preserving the records of other packages whose observations are unchanged. Deduplication
+state lives in `<data>/global/.script-diagnostics.toml`, keyed by manager,
+global root, and install identity, and stores only an observation fingerprint
+(no argv, environment, token, or config text). An unchanged observation is not
+repeated, a policy or artifact change is reported again, and removed packages
+drop their keys; non-installing commands such as `npm --version` do no package
+scan. All diagnosis lines go to stderr and every failure is advisory.
+States and reasons are translated at the display boundary, including an
+unrecognized receipt `build_policy`. Raw policy values, package names, and paths
+remain unchanged; switching language does not change the stored observation fingerprint.
+
+`doctor` rebuilds the context from the current executable and environment and
+uses the same package-manager route as the shim: an explicitly selected
+standalone npm/pnpm or a `System` execution source wins, otherwise the selected
+Node's bundled npm is inspected; an installed but unselected manager is reported
+only as a labeled candidate, never as the current one. osdk-owned tools come
+from the install inventory and their receipts; a missing receipt or unreadable
+manifest marks only that package unknown. One failing manager or package does not suppress the rest of doctor's
+output.
+
 ## Main verification points
 
 Unit and contract tests cover namespaced/scoped parsing, option normalization,
@@ -390,7 +544,7 @@ suite.
 
 ## Native global-command routing
 
-Direct native global installs are separate from dynamic npm receipts. The shim scans known shared bin directories; npm/pnpm/Yarn applications use the shared Managed/System Node resolver, without resolving or requiring the package-manager installation. Missing selection or a broken selected host fails before executing the launcher; installed-version inventory is never a default. System hosts restore injected locator variables using a complete child environment. Selected host bins precede global bins. Recognized native executable headers skip runtime selection, and direct env shebangs can select Bun/Deno. Native wrappers and absolute interpreters are preserved, not parsed into a replacement install plan.
+Direct native global installs are separate from dynamic npm receipts. The shim scans known shared bin directories; npm/pnpm/Yarn applications use the shared Managed/System Node resolver, without resolving or requiring the package-manager installation. Missing selection or a broken selected host fails before executing the launcher; installed-version inventory is never a default. System hosts restore injected locator variables using a complete child environment. With a managed Node host, `execution::node_child_path` orders the child PATH: explicit tool directories listed after the first Node directory and the shared npm bin move ahead of the full Node directory, so ordinary commands there win over legacy globals. When one of those directories carries a runtime name, osdk adds an earlier cached directory containing the selected Node's launchers only for the colliding names (`node`, `npm`, `npx` or `corepack`). The original directories and shared launchers remain available to the child. Node shims, dynamic npm tools, npm/pnpm/Yarn shims (including system package managers paired with managed Node) and `osdk exec --tool` share this rule; external Node directories keep their order. Recognized native executable headers skip runtime selection, and direct env shebangs can select Bun/Deno. Native wrappers and absolute interpreters are preserved, not parsed into a replacement install plan.
 
 Yarn Classic discovery scans `node_modules/.bin`. Go/Cargo output directories also participate in global discovery; their application shims do not resolve compiler versions. Rust SDK binaries and reserved/identity-verified rustup proxies stay in toolchain ownership. `reshim` discovers these native applications without creating managed receipts or portable locks. Native package removal remains the native manager's responsibility.
 
@@ -430,6 +584,18 @@ and migrated artifacts pass verification, their original link text is restored
 before publication. Occupied link paths or symlinked parent directories abort
 publication. External projects are never copied or written; relative links resolve
 to their original targets once published at the original location.
+
+`--keep-shared --package NAME` holds both the shared migration lock and the osdk
+global npm state lock. It checks installation keys, real directories, bin targets
+and launcher ownership using symlinks on Unix and batch and existing shell
+wrappers on Windows. An unselected link into a legacy package stops cleanup.
+After confirming the retained commands can route through osdk shims, it moves
+owned launchers and then package directories into a same-volume directory under
+the source prefix. Failed moves roll back in reverse order. If a live path is
+occupied during rollback, osdk reports the quarantine path and preserves it.
+After interruption, the `.npm-keep-shared-*` directory records the original
+relative paths of moved entries. The shared prefix stays read-only and neither
+cleanup nor rollback runs npm. Direct npm processes do not take osdk's locks.
 
 Node-to-Node migration (`--to`) also pins prefixes explicitly, independent of
 activation variables and builtin defaults. Before installing, it resolves the
@@ -480,3 +646,15 @@ files remain detectable.
 `reshim` maintains npm defaults before execution-target and ownership selection,
 enumerating installed Node/npm separately. Selecting a system target therefore
 does not skip managed installations or modify the external target.
+
+System global diagnosis reuses managed invocation initialization and then resolves its separate native directory: the selected manager, restored child_env and effective native prefix/global-dir feed the shared read-only inspection together. Native directory resolution reuses the script policy configuration layers. An unknown directory produces a query location rather than an osdk shared-directory fallback. Version queries skip the added package inspection; post-install hints retain the child exit code.
+
+On Linux, supply Node and npm 12 to test upgrades, reinstalls, script policy
+and diagnostic deduplication. Add `--pnpm-root` to check pnpm 11 global build
+permissions. The tests use local archives and retain exit codes and installed files.
+
+```bash
+osdk run npm-shim-global-mode --shim target/debug/osdk-shim \
+  --node /path/to/node --npm-root /path/to/npm-12 \
+  --pnpm-root /path/to/pnpm-11 --work-dir /path/to/new-state
+```

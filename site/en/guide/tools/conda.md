@@ -65,6 +65,33 @@ Channel names must be plain names (`conda-forge`, `nvidia`, `bioconda`). URLs,
 path traversal, and names containing whitespace are rejected, because the
 channel name becomes part of a download URL.
 
+## Use your Conda channels
+
+osdk reads Conda configuration from `CONDARC`, `~/.condarc`,
+`~/.config/conda/condarc`, and other Conda locations. `channel_alias` supplies
+the base URL for a named channel, `custom_channels` can override the base per
+channel, and `default_channels` defines the channels in `defaults`. When
+`default_channels` is set and no channels are selected, osdk uses `defaults`.
+Only `channel_alias`, `default_channels`, or `custom_channels` activates native
+routing. File `channels` does not change tool installation: a file containing
+only `channels: [defaults]` retains conda-forge and the original mirrors.
+Named channels fall back to `https://conda.anaconda.org` only when they are absent
+from `custom_channels` and no `channel_alias` is configured.
+`CONDA_CHANNEL_ALIAS`, `CONDA_DEFAULT_CHANNELS`, and `CONDA_CUSTOM_CHANNELS`
+override files. Once native routing is active, comma-separated `CONDA_CHANNELS`
+selects channels; the tool's `channels` option wins. Default channel lists merge
+and deduplicate with environment and later file entries first; maps merge by name.
+Unsupported related `#!final` / `#!top` / `#!bottom` directives warn and use
+normal precedence. Directives on unrelated settings do not affect installation.
+
+Version lookup, dependency solving, and package downloads use these channels
+exclusively. Use anonymous HTTP(S) URLs. URLs with credentials and unsupported
+settings such as `custom_multichannels` stop the operation with a warning.
+To override, add a custom source with `osdk source add conda:<package>` and
+select it with `--source <id>` or `osdk source pin conda:<package> <id>`.
+Built-in and custom pins override native routing; `source list` remains manageable
+regardless of native configuration. Unpin restores native routing.
+
 ## Mirrors
 
 osdk ships anaconda.org upstream plus three mirrors (TUNA, BFSU, NJU), managed
@@ -93,7 +120,9 @@ each solved package URL is rebased across the ranked sources with per-candidate
 download and SHA-256 verification.
 
 If you explicitly `osdk source pin` a mirror, osdk respects that choice and
-downloads the full repodata from it.
+downloads the full repodata from it. An installed version is reused only when its
+recorded channels match the selected source. Switching sources installs a new prefix;
+missing old provenance is revalidated, and a failed switch leaves the old prefix intact.
 
 ## Versions
 
@@ -162,9 +191,18 @@ Use `expose` to recover (additive, only ever adds), and the per-tool
 [Choosing which commands reach PATH](../basics/path-control).
 :::
 
-Metapackages need `expose` in particular. A package like `conda:m2-base` installs
-only a few files of its own and owns none of the commands in the prefix, so nothing
-is shimmed by default:
+There are two kinds of metapackage. `conda:mysql` owns no commands itself, but its
+direct dependencies `mysql-server` and `mysql-client` start with `mysql-`, so
+`mysqld`, `mysql` and `mysqladmin` are published by default and are usable right
+after install. Only the solved main package's direct `depends` count: the closure
+is not searched recursively, no package name is special-cased, prefix filenames
+are not scanned, and extra `with` packages are not a qualification. `conda:m2-base`
+depends on `m2-coreutils`, which does not start with `m2-base-`, so nothing is
+published for it on that basis.
+
+A metapackage without same-prefix components (`conda:m2-base`) installs only a
+few files of its own and owns none of the commands in the prefix, so nothing is
+shimmed by default and you expose what you need:
 
 ```bash
 osdk config set shims.conda:m2-base.expose "make,sh,bash,tr,awk"
@@ -172,7 +210,54 @@ osdk reshim
 ```
 
 `make` is then callable directly, while the `ls` and `test` you did not list stay
-out of the way of their Windows namesakes.
+out of the way of their Windows namesakes. If the tool was installed globally with
+`osdk use -g`, add `-g` to `config set`; a project-level expose does not apply to a
+global install:
+
+```bash
+osdk config set -g shims.conda:m2-base.expose "make,sh,bash,tr,awk"
+osdk reshim
+```
+
+A package that already has commands of its own (`postgresql`, `ruff`) is not
+widened; its behavior is unchanged.
+
+An older install of `conda:mysql` did not save component ownership or the main
+package's direct dependencies, so it cannot be backfilled in place. Reinstall it
+once; existing `expose` / `exclude` settings are kept.
+
+The reinstall inherits the **currently effective** `[tools]` entry: `@8.0.33`
+pins only the version, not `channels` or `with`. A same-name project entry
+overrides the global one, so outside the original scope or after a one-off
+option change the shorthand `osdk install --force conda:mysql@8.0.33` builds a
+different identity and leaves the original global prefix's ownership stale. Read
+the original `channels` / `with` from the selecting `[tools]` entry (`osdk config
+path` prints the user config location) or from `identity.material_options` in
+that prefix's `.osdk-install.json`, and carry them into the request when a
+project override or one-off option exists:
+
+```bash
+osdk install --force "conda:mysql[channels='conda-forge',with='ruff']@8.0.33"
+osdk reshim
+```
+
+Omitting a field is only safe when the **currently inherited value is absent
+too**. If the original install had no `with` but the current project sets
+`with = "jq"`, an explicit request still inherits `jq` and builds yet another
+identity. Leave the directory that carries that tool's project override (return
+to the original selection scope, or any directory without that project entry)
+before reinstalling. Do not pass `with=''` to clear it: config validation
+rejects an empty `with` as a typo.
+
+Only with the default channel, no `with`, and no override for this tool in the
+current scope can you use `osdk install --force conda:mysql@8.0.33` directly.
+Run the reinstall in the original selection scope, and confirm there that the
+entries are published and runnable:
+
+```bash
+osdk where --bins conda:mysql
+mysqld --version
+```
 
 All three lists accept `*` and `?` globs, and `exclude` is applied last so a broad
 list can be trimmed. These rules are shared by every backend, not specific to
@@ -191,10 +276,16 @@ osdk config unset shims.conda:clang.expose              # back to default
 and execute nothing. See
 [Which keys require trust](../config/trust#which-keys-require-trust).
 
-::: tip When paths.json is missing
-A few packages ship without that manifest. osdk then exports the whole prefix
-rather than nothing: a handful of extra commands can be narrowed afterwards,
-whereas publishing none would make the install useless.
+::: tip A missing record is not an empty one
+When reading back an installed prefix, only a missing osdk-written
+`.osdk-conda-paths.json` counts as unknown ownership: the old strategy then
+exports the whole prefix rather than nothing, and extra commands can be narrowed
+afterwards. At install time, once the main package is matched, a missing or
+unparseable in-package `info/paths.json` is the other case: ownership is known to
+be empty (`Known(empty)`), the package itself has no commands, and a metapackage
+follows the same-prefix component rule above, staying empty when no component
+matches. It does not fall back to the whole prefix. A record that exists but is
+empty likewise means ownership is known and there are no commands.
 :::
 
 ## Lifecycle commands

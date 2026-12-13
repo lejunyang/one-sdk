@@ -54,6 +54,40 @@ fn system_source_is_opt_in_and_current_does_not_probe() {
 
 #[cfg(unix)]
 #[test]
+fn where_rejects_invalid_inline_options_with_system_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bin = host_node(root);
+    let path = bin.to_str().unwrap();
+    let run =
+        |operand| run_isolated_in_with_env(root, root, &["where", operand], &[("PATH", path)]);
+    configure(root, "['system', 'osdk']", "prefer");
+
+    let system = run("node");
+    assert!(system.status.success(), "{system:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(system.stdout).unwrap().trim_end()),
+        bin.join("node")
+    );
+    let explicit = run("node@22");
+    assert!(!explicit.status.success(), "{explicit:?}");
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("node@22 is not installed"));
+
+    for order in ["['system', 'osdk']", "['osdk']"] {
+        configure(root, order, "prefer");
+        let invalid = run("node[version=22]");
+        assert!(!invalid.status.success(), "{order}: {invalid:?}");
+        assert!(invalid.stdout.is_empty(), "{order}: {invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr)
+                .contains("unsupported option `version` for fixed backend `node`"),
+            "{order}: {invalid:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn system_source_exec_never_records_or_deletes_external_installations() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

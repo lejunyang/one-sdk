@@ -527,6 +527,25 @@ to resolve rather than falling back to a looser tier. `osdk list-remote
 android-platforms` prints the resolved API level on each line, so you can check
 before committing a pin.
 
+In a project, a bare query and activation use the same selection: only when the
+current-platform lock entry matches the current project declaration do they
+look up the complete package name recorded by the lock, such as `android-36`:
+
+```bash
+osdk where android-platforms
+```
+
+After removing `android-36`, the bare query reports it missing even if
+`android-36.1` is still installed. Keep the `=` when explicitly querying a
+character-for-character package name too:
+
+```bash
+osdk where 'android-platforms@=android-36'
+```
+
+`osdk where android-platforms@android-36` remains a prefix query; when
+`android-36` is missing, it can return an installed `android-36.1` instead.
+
 #### Previews are not identified by channel
 
 Google publishes the platform families' previews **on the stable channel**:

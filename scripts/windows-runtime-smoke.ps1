@@ -107,7 +107,9 @@ try {
     Get-ChildItem Env: |
         Where-Object {
             $_.Name -like 'OSDK_ORIG_*' -or
-            $_.Name -in @('OSDK_ORIGINAL_PATH', 'OSDK_ORIGINAL_PATH_SET', 'OSDK_ADDED_PATH', 'OSDK_MANAGED_ENV')
+            $_.Name -in @('OSDK_ORIGINAL_PATH', 'OSDK_ORIGINAL_PATH_SET', 'OSDK_ADDED_PATH',
+                'OSDK_ADDED_PATH_MATCH', 'OSDK_ZSH_PATH_MOVED', 'OSDK_ZSH_PATH_PENDING',
+                'OSDK_MANAGED_ENV')
         } |
         ForEach-Object { Remove-Item ("Env:" + $_.Name) }
 
@@ -168,19 +170,22 @@ exit /b 23
             Assert-ContractOutput "Windows" $exitCode $stdout $stderr
         }
 
+        $bashCommandInfo = Get-Command bash.exe -ErrorAction SilentlyContinue
+        # WSL/Store bash stubs can shadow Git Bash on PATH.
+        $bashPath = if ($bashCommandInfo -and
+            $bashCommandInfo.Source -notmatch '[\\/](System32|SysWOW64|WindowsApps)[\\/]') {
+            $bashCommandInfo.Source
+        } else {
+            Join-Path $env:ProgramFiles "Git\bin\bash.exe"
+        }
+        # Git's bin wrapper may prepend directories to the test PATH. Use
+        # the MSYS shell itself when both entry points are installed.
+        $msysBash = Join-Path (Split-Path -Parent $bashPath) '..\usr\bin\bash.exe'
+        if (Test-Path -LiteralPath $msysBash -PathType Leaf) {
+            $bashPath = (Resolve-Path -LiteralPath $msysBash).Path
+        }
+        Assert-True (Test-Path -LiteralPath $bashPath -PathType Leaf) "Git Bash is unavailable"
         Invoke-Stage "Git Bash shim contract" {
-            $bashCommandInfo = Get-Command bash.exe -ErrorAction SilentlyContinue
-            # This stage exercises Git for Windows' MSYS bash (it understands
-            # C:/ paths and the extension-less sh wrapper). On machines where the
-            # WSL/Store bash stub shadows Git under System32 or WindowsApps, fall
-            # back to the installed Git Bash instead of driving WSL.
-            $bashPath = if ($bashCommandInfo -and
-                $bashCommandInfo.Source -notmatch '[\\/](System32|SysWOW64|WindowsApps)[\\/]') {
-                $bashCommandInfo.Source
-            } else {
-                Join-Path $env:ProgramFiles "Git\bin\bash.exe"
-            }
-            Assert-True (Test-Path -LiteralPath $bashPath -PathType Leaf) "Git Bash is unavailable"
             $stdout = Join-Path $root "git-bash.stdout"
             $stderr = Join-Path $root "git-bash.stderr"
             $toBashPath = {
@@ -192,6 +197,59 @@ exit /b 23
             & $bashPath --noprofile --norc -c $bashCommand
             $exitCode = $LASTEXITCODE
             Assert-ContractOutput "Git Bash" $exitCode $stdout $stderr
+        }
+
+        Invoke-Stage "Git Bash releases the PATH inherited from osdk exec" {
+            $outside = Join-Path $root "outside the project"
+            New-Item -ItemType Directory -Force -Path $outside | Out-Null
+            $left = Join-Path $root "before shims"
+            $right = Join-Path $root "after shims"
+            $shims = Join-Path $data "shims"
+            $childProgram = @'
+set -eu
+trap 'printf "exec handoff failed at line %s, PATH=%s\n" "$LINENO" "$PATH" >&2' ERR
+# The fixture paths are absolute drive paths. Use Bash builtins so this also
+# runs with Git installations that omit cygpath.
+msys_path() {
+    local value=${1//\\//} drive=${1:0:1}
+    printf '/%s%s' "${drive,,}" "${value:2}"
+}
+cli=$(msys_path "$1")
+outside=$(msys_path "$2")
+shim=$(msys_path "$3")
+left=$(msys_path "$4")
+right=$(msys_path "$5")
+test "$(command -v node)" = "$shim/node"
+case "$6" in
+    deactivate) eval "$("$cli" deactivate bash)" ;;
+    refresh) eval "$("$cli" --offline activate bash)"; cd "$outside"; _osdk_hook ;;
+esac
+test "$PATH" = "$left:$shim:$right"
+test "$(command -v node)" = "$shim/node"
+'@
+            # Windows command-line quoting changes Bash backslashes in -c
+            # programs. Keep the script bytes independent of argv and Git EOL.
+            $bashScript = Join-Path $root 'exec-handoff.sh'
+            [IO.File]::WriteAllText($bashScript, $childProgram.Replace("`r`n", "`n"))
+            $savedPath = $env:PATH
+            try {
+                $env:PATH = "$left;$shims;$right"
+                foreach ($action in 'deactivate', 'refresh') {
+                    $childArgs = @('--noprofile', '--norc', $bashScript,
+                        $osdk, $outside, $shims, $left, $right, $action)
+                    & $osdk --offline exec --no-deps -- $bashPath @childArgs
+                    Assert-True ($LASTEXITCODE -eq 0) "Git Bash $action did not restore the inherited PATH"
+                }
+            }
+            finally {
+                $env:PATH = $savedPath
+            }
+        }
+
+        Invoke-Stage "Git Bash activation hands its inserted segment to PowerShell" {
+            # The handoff intentionally excludes System32 from PATH. Put the
+            # launcher outside the Unicode fixture so it needs no chcp.exe.
+            & (Join-Path $PSScriptRoot 'test-git-bash-powershell-handoff.ps1') -Osdk $osdk -Shim $sourceShim -Bash $bashPath -ParentDirectory (Split-Path -Parent $root)
         }
 
         $originalPath = $env:PATH

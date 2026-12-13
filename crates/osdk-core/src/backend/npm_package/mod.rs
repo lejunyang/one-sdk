@@ -25,6 +25,7 @@ const GLOBAL_INSTALL_NAMESPACE: &str = "npm-global";
 const PROJECT_DIR: &str = "project";
 const NPM_DIR: &str = "npm";
 const NPM_CACHE_VERSION: &str = "v1";
+const NATIVE_NPMRC_SOURCE: &str = "npmrc";
 const CACHE_DIR: &str = "cache";
 const NPM_LOCKFILE_NAME: &str = "package-lock.json";
 /// Installer recorded by isolated (synthetic-project) installs.
@@ -227,6 +228,75 @@ struct IdentityPackage {
 }
 
 impl NpmPackageBackend {
+    #[cfg(feature = "install")]
+    pub async fn resolve_delegated_version(
+        &self,
+        ctx: &Ctx,
+        req: &ToolRequest,
+    ) -> Result<ToolVersion> {
+        self.resolve_with_sources(ctx, req, true).await
+    }
+
+    #[cfg(feature = "install")]
+    async fn resolve_with_sources(
+        &self,
+        ctx: &Ctx,
+        req: &ToolRequest,
+        delegated: bool,
+    ) -> Result<ToolVersion> {
+        crate::backend::dynamic::validate_options(self.id(), &req.options)?;
+        let sources = if delegated {
+            // Native project and global delegates decide their own registry policy.
+            let sources = crate::source::select::effective_sources(ctx, self);
+            crate::source::select::ranked_source_candidates(ctx, self, sources).await?
+        } else {
+            crate::source::select::ranked_source_list(ctx, self).await?
+        };
+        let mut version = self.registry_result(
+            &sources,
+            crate::npm::resolve_package_version(ctx, &sources, &self.package, self.id(), req).await,
+        )?;
+        let scope = self
+            .selected_scope(ctx, &version)?
+            .unwrap_or(ToolScope::Project);
+        if !delegated && scope == ToolScope::Project {
+            if let Some(source) = ctx
+                .config
+                .tool_sources(self.id())
+                .and_then(|cfg| cfg.pin.as_deref())
+                .and_then(|pin| sources.iter().find(|source| source.id == pin))
+            {
+                version.options.insert(
+                    "__osdk_npm_registry".into(),
+                    source.download_url.trim_end_matches('/').into(),
+                );
+            }
+        }
+        if let Some(node_version) = selected_node_version_for(ctx, scope) {
+            version
+                .options
+                .entry(LOCKED_NPM_NODE_VERSION_OPTION.into())
+                .or_insert(node_version);
+        }
+        Ok(version)
+    }
+
+    fn registry_result<T>(&self, sources: &[Source], result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            if sources.iter().any(|source| {
+                source.kind == crate::source::SourceKind::Mirror && source.id == NATIVE_NPMRC_SOURCE
+            }) {
+                Error::other(format!(
+                    "{}: anonymous npmrc registry access failed: {error}. \
+                     Add an anonymous custom registry in `[sources]` and select it with `--source`",
+                    self.id
+                ))
+            } else {
+                error
+            }
+        })
+    }
+
     pub fn from_id(id: &str) -> Option<Self> {
         let id = crate::inventory::canonical_dynamic_id(id).ok()?;
         let package = id.strip_prefix("npm:")?.to_string();
@@ -254,6 +324,18 @@ impl NpmPackageBackend {
             identity: None,
         }];
         let mut materials = BTreeMap::new();
+        if scope == ToolScope::Project {
+            let registry = tv.options.get("__osdk_npm_registry").cloned().or_else(|| {
+                let pin = ctx.config.tool_sources(self.id())?.pin.as_deref()?;
+                crate::source::select::effective_sources(ctx, self)
+                    .into_iter()
+                    .find(|source| source.id == pin)
+                    .map(|source| source.download_url.trim_end_matches('/').to_string())
+            });
+            if let Some(registry) = registry {
+                materials.insert("registry".into(), registry);
+            }
+        }
         if let Some(digest) = tv.options.get(LOCKED_NPM_LOCK_SHA256_OPTION) {
             materials.insert("lock-graph-sha256".into(), digest.to_ascii_lowercase());
         }
@@ -603,6 +685,13 @@ impl NpmPackageBackend {
                 candidate
             };
             candidate.version = install.manifest.identity.version.clone();
+            if let (ToolScope::Project, Some(registry)) =
+                (scope, install.manifest.identity.materials.get("registry"))
+            {
+                candidate
+                    .options
+                    .insert("__osdk_npm_registry".into(), registry.clone());
+            }
             candidate
                 .options
                 .insert(LOCKED_NPM_SCOPE_OPTION.into(), scope.as_str().into());
@@ -1084,10 +1173,11 @@ impl NpmPackageBackend {
             );
         }
         let _ = std::fs::remove_file(&lockfile_path);
-        Err(last_error.unwrap_or_else(|| Error::NoUsableSource {
+        let error = last_error.unwrap_or_else(|| Error::NoUsableSource {
             tool: self.id().to_string(),
             tried: sources.len(),
-        }))
+        });
+        self.registry_result(&sources, Err(error))
     }
 
     fn write_project_npmrc(project_dir: &Path, url: Option<&str>) -> Result<()> {
@@ -1279,9 +1369,61 @@ impl Backend for NpmPackageBackend {
     }
 
     #[cfg(feature = "install")]
+    fn restrict_sources(&self, ctx: &Ctx, sources: Vec<Source>) -> Result<Vec<Source>> {
+        // A synthetic install records the pinned registry in its identity.
+        if let Some(source) = ctx
+            .config
+            .tool_sources(self.id())
+            .and_then(|cfg| cfg.pin.as_deref())
+            .and_then(|pin| sources.iter().find(|source| source.id == pin))
+        {
+            return Ok(vec![source.clone()]);
+        }
+        // Like the global preflight, resolve user configuration outside the
+        // invoking project. The synthetic project's own npmrc is written later.
+        let cwd = ctx.dirs.data.join("npm-registry-preflight");
+        match crate::package_registry::isolated_native_npm_registry(ctx, &cwd) {
+            Ok(Some(url)) => Ok(vec![Source::mirror(NATIVE_NPMRC_SOURCE, &url, 0)]),
+            Ok(None) => Ok(sources),
+            Err(error) => Err(Error::config(format!(
+                "{}: cannot use native npm configuration in an isolated install ({error}). \
+                 Add an anonymous custom registry in `[sources]` and select it with `--source`",
+                self.id
+            ))),
+        }
+    }
+
+    #[cfg(feature = "install")]
+    fn install_matches_source(
+        &self,
+        _ctx: &Ctx,
+        _tv: &ToolVersion,
+        root: &Path,
+        identity: &InstallIdentity,
+        source: &Source,
+    ) -> Result<bool> {
+        if let Some(registry) = identity.materials.get("registry") {
+            return Ok(registry == source.download_url.trim_end_matches('/'));
+        }
+        // Old installs retain the synthetic installer's exact registry setting.
+        let Ok(npmrc) = std::fs::read_to_string(root.join(PROJECT_DIR).join(".npmrc")) else {
+            return Ok(false);
+        };
+        Ok(npmrc
+            .lines()
+            .find_map(|line| line.strip_prefix("registry="))
+            .is_some_and(|registry| {
+                registry.trim_end_matches('/') == source.download_url.trim_end_matches('/')
+            }))
+    }
+
+    #[cfg(feature = "install")]
     async fn list_remote_versions(&self, ctx: &Ctx) -> Result<Vec<VersionInfo>> {
         let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-        let versions = crate::npm::list_versions(ctx, &sources, &self.package).await?;
+        let versions = self.registry_result(
+            &sources,
+            crate::npm::list_versions(ctx, &sources, &self.package).await,
+        )?;
         Ok(versions
             .into_iter()
             .map(|version| VersionInfo {
@@ -1294,21 +1436,11 @@ impl Backend for NpmPackageBackend {
 
     #[cfg(feature = "install")]
     async fn resolve_version(&self, ctx: &Ctx, req: &ToolRequest) -> Result<ToolVersion> {
-        crate::backend::dynamic::validate_options(self.id(), &req.options)?;
-        let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-        let mut version =
-            crate::npm::resolve_package_version(ctx, &sources, &self.package, self.id(), req)
-                .await?;
-        let scope = self
-            .selected_scope(ctx, &version)?
-            .unwrap_or(ToolScope::Project);
-        if let Some(node_version) = selected_node_version_for(ctx, scope) {
-            version
-                .options
-                .entry(LOCKED_NPM_NODE_VERSION_OPTION.into())
-                .or_insert(node_version);
-        }
-        Ok(version)
+        let delegated = req
+            .options
+            .get(LOCKED_NPM_SCOPE_OPTION)
+            .is_some_and(|scope| scope == ToolScope::Global.as_str());
+        self.resolve_with_sources(ctx, req, delegated).await
     }
 
     #[cfg(feature = "install")]
@@ -1359,7 +1491,10 @@ impl Backend for NpmPackageBackend {
         }
         let unlocked_resolution = if locked_graph.is_none() {
             let sources = crate::source::select::ranked_source_list(ctx, self).await?;
-            let dist = crate::npm::resolve_dist(ctx, &sources, &self.package, &tv.version).await?;
+            let dist = self.registry_result(
+                &sources,
+                crate::npm::resolve_dist(ctx, &sources, &self.package, &tv.version).await,
+            )?;
             let root_checksum = dist.checksum.ok_or_else(|| {
                 Error::other(crate::t!(
                     "err.npm_package_sri_missing",
@@ -1432,7 +1567,7 @@ impl Backend for NpmPackageBackend {
             }
             if let Some(error) = last_error {
                 let _ = std::fs::remove_dir_all(&install_root);
-                return Err(error);
+                return self.registry_result(&resolution.sources, Err(error));
             }
         }
 
@@ -1635,7 +1770,9 @@ impl BuildPolicy {
     }
 }
 
+mod installed;
 mod project_bin;
+pub use installed::*;
 mod validate;
 // Re-export with pub use (not pub(crate)): each item keeps its own
 // visibility, so pub fns like publish_project_bin_generation /
@@ -2968,6 +3105,77 @@ scope = "project"
     }
 
     #[test]
+    fn pinned_registry_is_material_only_for_project_npm_installs() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = offline_test_ctx(temp.path());
+        let backend = NpmPackageBackend::from_id("npm:prettier").unwrap();
+        ctx.config.sources.per_tool.insert(
+            backend.id().into(),
+            crate::config::ToolSources {
+                pin: Some("npm".into()),
+                ..Default::default()
+            },
+        );
+        let mut tv = npm_test_version(&backend, "3.6.2");
+        for (recorded, expected) in [
+            (None, "https://registry.npmjs.org"),
+            (
+                Some("https://recorded.example.test"),
+                "https://recorded.example.test",
+            ),
+        ] {
+            if let Some(registry) = recorded {
+                tv.options
+                    .insert("__osdk_npm_registry".into(), registry.into());
+            }
+            let global = backend
+                .install_identity(&ctx, &tv, ToolScope::Global)
+                .unwrap();
+            assert!(global.materials.is_empty());
+            let project = backend
+                .install_identity(&ctx, &tv, ToolScope::Project)
+                .unwrap();
+            assert_eq!(project.materials.get("registry").unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn explicit_source_reuse_checks_legacy_npmrc_and_registry_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = offline_test_ctx(temp.path());
+        let backend = NpmPackageBackend::from_id("npm:prettier").unwrap();
+        let tv = npm_test_version(&backend, "3.6.2");
+        let mut identity = backend
+            .install_identity(&ctx, &tv, ToolScope::Project)
+            .unwrap();
+        let source = Source::official("npm", "https://registry.npmjs.org/");
+        assert!(!backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+        std::fs::create_dir(temp.path().join(PROJECT_DIR)).unwrap();
+        std::fs::write(
+            temp.path().join(PROJECT_DIR).join(".npmrc"),
+            "registry=https://registry.npmjs.org/\n",
+        )
+        .unwrap();
+        assert!(backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+        identity
+            .materials
+            .insert("registry".into(), "https://registry.npmjs.org.evil".into());
+        assert!(!backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+        identity
+            .materials
+            .insert("registry".into(), "https://registry.npmjs.org".into());
+        assert!(backend
+            .install_matches_source(&ctx, &tv, temp.path(), &identity, &source)
+            .unwrap());
+    }
+
+    #[test]
     fn unlocked_reuse_validates_persisted_graph_and_root_identity() {
         let temporary = tempfile::tempdir().unwrap();
         let ctx = offline_test_ctx(temporary.path());
@@ -3265,7 +3473,56 @@ scope = "project"
     async fn lock_only_resolution_retries_each_registry_without_running_scripts() {
         use std::os::unix::fs::PermissionsExt;
 
-        let temporary = tempfile::tempdir().unwrap();
+        const CHILD: &str = "OSDK_NPM_LOCK_RETRY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let state = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .env_clear()
+                .args([
+                    "--exact",
+                    "backend::npm_package::tests::lock_only_resolution_retries_each_registry_without_running_scripts",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", "")
+                .current_dir(state.path());
+            for (key, directory) in [
+                ("HOME", "home"),
+                ("USERPROFILE", "home"),
+                ("CARGO_HOME", "cargo"),
+                ("RUSTUP_HOME", "rustup"),
+                ("CARGO_TARGET_DIR", "target"),
+                ("OSDK_DATA_DIR", "data"),
+                ("OSDK_CACHE_DIR", "cache"),
+                ("OSDK_CONFIG_DIR", "config"),
+                ("OSDK_STORE_DIR", "store"),
+                ("OSDK_INSTALL_DIR", "installs"),
+                ("TMPDIR", "tmp"),
+            ] {
+                let path = state.path().join(directory);
+                std::fs::create_dir_all(&path).unwrap();
+                child.env(key, path);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "isolated npm retry test failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let ancestor = tempfile::tempdir().unwrap();
+        // Reading this decoy would replace both fixture registries with one.
+        std::fs::write(
+            ancestor.path().join(".npmrc"),
+            "registry=https://ancestor.example/\n",
+        )
+        .unwrap();
+        let temporary = tempfile::tempdir_in(ancestor.path()).unwrap();
+        crate::package_registry::confine_ancestor_scan(temporary.path());
         let mut ctx = offline_test_ctx(temporary.path());
         ctx.config.settings.offline = false;
         ctx.config.sources.selection = crate::source::Selection::Ordered;

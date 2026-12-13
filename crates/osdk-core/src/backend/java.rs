@@ -373,6 +373,76 @@ impl Backend for JavaBackend {
         Ok(env)
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        // Standard JDK commands span releases. bin_names still publishes the
+        // commands present in a particular release.
+        [
+            "java",
+            "javaw",
+            "javac",
+            "jar",
+            "jarsigner",
+            "jaotc",
+            "javadoc",
+            "javap",
+            "jcmd",
+            "jconsole",
+            "jdb",
+            "jdeprscan",
+            "jdeps",
+            "jfr",
+            "jhsdb",
+            "jimage",
+            "jinfo",
+            "jlink",
+            "jmap",
+            "jmod",
+            "jpackage",
+            "jps",
+            "jrunscript",
+            "jshell",
+            "jstack",
+            "jstat",
+            "jstatd",
+            "jwebserver",
+            "keytool",
+            "rmiregistry",
+            "serialver",
+            // JDK 8 launchers can leave shims after the installation is removed.
+            "appletviewer",
+            "clhsdb",
+            "extcheck",
+            "hsdb",
+            "idlj",
+            "jabswitch",
+            "java-rmi",
+            "java-rmi.cgi",
+            "javah",
+            "jhat",
+            "jjs",
+            "jsadebugd",
+            "kinit",
+            "klist",
+            "ktab",
+            "native2ascii",
+            "orbd",
+            "pack200",
+            "policytool",
+            "rmic",
+            "rmid",
+            "schemagen",
+            "servertool",
+            "tnameserv",
+            "unpack200",
+            "wsgen",
+            "wsimport",
+            "xjc",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         let paths = self.bin_paths(ctx, tv)?;
         let discovered = crate::backend::bin_names_in_dirs(&paths);

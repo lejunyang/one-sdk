@@ -55,6 +55,18 @@ osdk install --include-lazy        # 连同 lazy 工具一起安装
 
 在线 `osdk install` 重放 Go 锁文件时，即使工具已经安装也会核对当前的原生源策略。修改代理或私有模块设置后需重新生成锁文件。离线可复用精确匹配的完整安装。
 
+固定 `go:<module>` 的源后，同源、runtime 匹配的完整安装仍可直接复用；
+`osdk --offline install go:<module>@latest` 无需 proxy metadata 缓存。
+已有多个版本绑定不同 Go runtime 时，只在当前 runtime 兼容的候选中按版本号选择最高版本；
+同样匹配时，1.10.0 优先于 1.9.0。
+精确请求与锁回放仍只接受指定版本。
+项目 lock 回放要求 proxy 和 module root 均匹配；只有其他来源或 module 的同版本安装时，
+在线按锁安装，离线报缺少匹配安装。
+
+`npm:<包名>` 的合成项目读取用户 npmrc 的 `registry`，匿名用于版本查询、锁图
+与未锁定安装。用户凭据留在原配置里。没有原生 registry 时用工具的 `[sources]`。
+原生源不能匿名访问时，可添加自定义源并通过 `--source <id>` 选择。
+
 项目隔离的原生 npm 安装同样保留 NODE_EXTRA_CA_CERTS，并在切换到临时项目目录之前解析其文件路径；其他环境 npm 配置仍保持隔离。
 
 ## 已存在的环境变量告警

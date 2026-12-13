@@ -84,8 +84,27 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
     } else {
         None
     };
+    let rust_selector = if backend.id() == "rust" {
+        osdk_core::tool::ToolSpecParts::parse(&tool)?.selector
+    } else {
+        None
+    };
+    let rust_installed = if backend.id() == "rust" {
+        Some(backend.list_installed(&app.ctx)?)
+    } else {
+        None
+    };
+    let rust_registration = rust_selector.as_deref().and_then(|literal| {
+        osdk_core::version::installed_registration_name(
+            literal,
+            rust_installed.as_deref().unwrap_or_default(),
+        )
+        .map(str::to_owned)
+    });
     let version = if let Some(selected) = selected_npm.as_ref() {
         selected.version.clone()
+    } else if let Some(version) = rust_registration {
+        version
     } else {
         match &req.spec {
             // `java@zulu-21` names a distribution's install, never another
@@ -110,24 +129,61 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
             // Checked against what is installed: `uninstall node@99.0.0`
             // printed "uninstalled" and exited 0, and `java@17.0.10` did the
             // same while leaving the `17.0.10+7` install in place.
-            VersionSpec::Exact(v) => installed_exact_match(&backend.list_installed(&app.ctx)?, v)
-                // An interrupted install has no completion marker and so is
-                // not listed, but removing it is exactly what one wants.
-                .or_else(|| {
-                    app.ctx
-                        .dirs
-                        .install_path(backend.id(), v)
-                        .exists()
-                        .then(|| v.clone())
-                })
-                .ok_or_else(|| {
-                    anyhow!(t!("err.no_installed_match", tool = req.backend, spec = v))
-                })?,
-            VersionSpec::Latest if backend.id() == "rust" => "stable".to_string(),
-            VersionSpec::Prefix(p) => installed_prefix_match(&backend.list_installed(&app.ctx)?, p)
-                .ok_or_else(|| {
+            VersionSpec::Exact(v) => (if backend.id() == "rust" {
+                osdk_core::version::installed_match(
+                    &app.ctx,
+                    "rust",
+                    rust_selector.as_deref().unwrap_or(v),
+                    false,
+                    rust_installed.as_deref().unwrap_or_default(),
+                )
+            } else {
+                installed_exact_match(&backend.list_installed(&app.ctx)?, v)
+            })
+            // An interrupted install has no completion marker and so is
+            // not listed, but removing it is exactly what one wants.
+            .or_else(|| {
+                app.ctx
+                    .dirs
+                    .install_path(backend.id(), v)
+                    .exists()
+                    .then(|| v.clone())
+            })
+            .ok_or_else(|| anyhow!(t!("err.no_installed_match", tool = req.backend, spec = v)))?,
+            // `stable` parses to Latest, but rustup resolves it to a concrete
+            // toolchain root. Match the registered name sharing that root (e.g.
+            // `stable-gnu`) so the marker and the toolchain disappear together;
+            // with nothing installed this errors instead of reporting success.
+            VersionSpec::Latest if backend.id() == "rust" => osdk_core::version::installed_match(
+                &app.ctx,
+                "rust",
+                "stable",
+                false,
+                rust_installed.as_deref().unwrap_or_default(),
+            )
+            .ok_or_else(|| {
+                anyhow!(t!(
+                    "err.no_installed_match",
+                    tool = req.backend,
+                    spec = "stable"
+                ))
+            })?,
+            VersionSpec::Prefix(p) => {
+                let selected = if backend.id() == "rust" {
+                    osdk_core::version::installed_match(
+                        &app.ctx,
+                        "rust",
+                        rust_selector.as_deref().unwrap_or(p),
+                        false,
+                        rust_installed.as_deref().unwrap_or_default(),
+                    )
+                } else {
+                    installed_prefix_match(&backend.list_installed(&app.ctx)?, p)
+                };
+                selected.ok_or_else(|| {
                     anyhow!(t!("err.no_installed_match", tool = req.backend, spec = p))
-                })?,
+                })?
+            }
             other => return Err(anyhow!(t!("err.specify_exact", spec = other))),
         }
     };

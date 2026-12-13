@@ -2,15 +2,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
-#[cfg(not(windows))]
 use std::{io::Write, net::TcpListener, net::TcpStream};
 
 const ISOLATED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+#[path = "support/github_selected_source.rs"]
+mod github_selected_source;
 #[path = "support/source_diagnostics.rs"]
 mod source_diagnostics;
+#[path = "support/source_switch.rs"]
+mod source_switch;
 #[path = "support/system_source.rs"]
 mod system_source;
-#[cfg(not(windows))]
 const FIXTURE_SERVER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn osdk() -> PathBuf {
@@ -426,6 +428,7 @@ fn isolated_command(root: &Path, cwd: &Path, program: &Path) -> Command {
         .current_dir(cwd)
         .env_clear()
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("PATH", "")
         .env("LANG", "C")
         .env("OSDK_DATA_DIR", &data)
@@ -660,6 +663,479 @@ fn accept_fixture_connection(listener: &TcpListener, context: &str) -> TcpStream
             Err(error) => panic!("{context}: accepting loopback request failed: {error}"),
         }
     }
+}
+
+#[cfg(not(windows))]
+fn conda_source_fixture(native: bool, merged_field: Option<&str>) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        format!(
+            r#"
+[sources."conda:fixture-tool"]
+disable = ["anaconda", "tuna", "bfsu", "nju"]
+[[sources."conda:fixture-tool".custom]]
+id = "fallback"
+kind = "custom"
+download_url = "{endpoint}/fallback"
+"#
+        ),
+    )
+    .unwrap();
+    let condarc = root.join("explicit-condarc");
+    let prefix = root.join("environment");
+    if let Some(field) = merged_field {
+        std::fs::create_dir(root.join("home")).unwrap();
+        std::fs::create_dir(&prefix).unwrap();
+        std::fs::write(
+            root.join("home/.condarc"),
+            format!("{field}: [{endpoint}/private/tools, {endpoint}/private/tools]\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            prefix.join(".condarc"),
+            format!("{field}: [{endpoint}/private/deps, {endpoint}/private/deps]\n"),
+        )
+        .unwrap();
+    }
+    let selected = if native {
+        if merged_field.is_none() {
+            std::fs::write(&condarc, format!("channel_alias: {endpoint}/private\n")).unwrap();
+        }
+        "private"
+    } else {
+        "fallback"
+    };
+    let archive = include_bytes!("fixtures/conda-local-source.tar.bz2");
+    let checksum =
+        osdk_core::pipeline::verify::hash_bytes(archive, osdk_core::pipeline::HashAlgo::Sha256);
+    let package = "fixture-tool-1.2.3-0.tar.bz2";
+    let repodata = serde_json::json!({
+        "info": { "subdir": "noarch" },
+        "packages": { (package): {
+            "name": "fixture-tool", "version": "1.2.3", "build": "0", "build_number": 0,
+            "subdir": "noarch", "depends": [], "sha256": checksum, "size": archive.len(),
+        } },
+    })
+    .to_string();
+    let dependency_archive = {
+        let encoder = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, content) in [
+            ("info/index.json", br#"{"name":"fixture-dep","version":"1.0.0","build":"0","build_number":0,"subdir":"noarch","depends":[]}"#.as_slice()),
+            ("info/files", b"lib/fixture-dep.txt\n".as_slice()),
+            ("lib/fixture-dep.txt", b"dependency from the higher-priority channel\n".as_slice()),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, path, content).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    };
+    let dependency_package = "fixture-dep-1.0.0-0.tar.bz2";
+    let dependency_repodata = serde_json::json!({"packages": {(dependency_package): {
+        "name": "fixture-dep", "version": "1.0.0", "build": "0", "build_number": 0,
+        "subdir": "noarch", "depends": [], "size": dependency_archive.len(),
+        "sha256": osdk_core::pipeline::verify::hash_bytes(&dependency_archive, osdk_core::pipeline::HashAlgo::Sha256),
+    }}}).to_string();
+    let mut repodata: serde_json::Value = serde_json::from_str(&repodata).unwrap();
+    if merged_field.is_some() {
+        repodata["packages"][package]["depends"] = serde_json::json!(["fixture-dep >=1"]);
+    }
+    if merged_field == Some("default_channels") {
+        // Strict priority must pick deps/1.0.0, not the newer tools/2.0.0.
+        let mut shadow: serde_json::Value = serde_json::from_str(&dependency_repodata).unwrap();
+        let mut shadow = shadow["packages"][dependency_package].take();
+        shadow["version"] = serde_json::json!("2.0.0");
+        repodata["packages"]["fixture-dep-2.0.0-0.tar.bz2"] = shadow;
+    }
+    let repodata = repodata.to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        while !server_stop.load(Ordering::Relaxed) {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(error) => panic!("{error}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(FIXTURE_SERVER_TIMEOUT))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+            let mut line = request.split_whitespace();
+            let method = line.next().unwrap();
+            let path = line.next().unwrap();
+            requests.push(path.to_string());
+            let (status, body): (&str, &[u8]) = if path == "/private/deps/noarch/repodata.json" {
+                ("200 OK", dependency_repodata.as_bytes())
+            } else if path.ends_with("/noarch/repodata.json") {
+                ("200 OK", repodata.as_bytes())
+            } else if path.ends_with("/repodata.json") {
+                ("200 OK", br#"{"packages":{}}"#)
+            } else if path.ends_with(dependency_package) {
+                ("200 OK", &dependency_archive)
+            } else if path.ends_with(package) {
+                ("200 OK", archive)
+            } else {
+                ("404 Not Found", b"")
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            if method != "HEAD" {
+                stream.write_all(body).unwrap();
+            }
+        }
+        requests
+    });
+
+    let mut env = vec![("CONDARC", condarc.to_str().unwrap())];
+    if let Some(field) = merged_field {
+        std::fs::write(&condarc, format!("channel_alias: {endpoint}/private\n")).unwrap();
+        if field == "channels" {
+            env.push(("CONDA_CHANNELS", "tools,deps"));
+        }
+        env.push(("CONDA_PREFIX", prefix.to_str().unwrap()));
+    }
+    let listed = run_isolated_in_with_env(root, root, &["list-remote", "conda:fixture-tool"], &env);
+    let installed =
+        run_isolated_in_with_env(root, root, &["install", "conda:fixture-tool@1.2.3"], &env);
+    stop.store(true, Ordering::Relaxed);
+    let requests = server.join().unwrap();
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("1.2.3"));
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let channel = if merged_field.is_some() {
+        "/private/tools/".to_string()
+    } else {
+        format!("/{selected}/conda-forge/")
+    };
+    if merged_field.is_some() {
+        assert!(
+            requests
+                .iter()
+                .all(|path| path.starts_with("/private/tools/")
+                    || path.starts_with("/private/deps/")),
+            "{requests:?}"
+        );
+        let metadata = requests
+            .iter()
+            .filter(|path| path.ends_with("/noarch/repodata.json"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            metadata.len(),
+            4,
+            "each of the lookup and install processes must query both channels once: {requests:?}"
+        );
+        assert!(
+            metadata
+                .iter()
+                .any(|path| path.as_str() == "/private/deps/noarch/repodata.json"),
+            "{requests:?}"
+        );
+        assert!(
+            metadata
+                .iter()
+                .any(|path| path.as_str() == "/private/tools/noarch/repodata.json"),
+            "{requests:?}"
+        );
+        // Query downloads are concurrent; selected package origin proves priority.
+        assert!(
+            !requests
+                .iter()
+                .any(|path| path.contains("fixture-dep-2.0.0")),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&"/private/deps/noarch/fixture-dep-1.0.0-0.tar.bz2".to_string()),
+            "{requests:?}"
+        );
+        assert!(walkdir::WalkDir::new(root.join("installs"))
+            .into_iter()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_type().is_file()
+                && entry.path().ends_with("lib/fixture-dep.txt")));
+    } else {
+        assert!(
+            requests.iter().all(|path| path.starts_with(&channel)),
+            "{requests:?}"
+        );
+    }
+    assert!(
+        requests.contains(&format!("{channel}noarch/repodata.json")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.contains(&format!("{channel}noarch/{package}")),
+        "{requests:?}"
+    );
+    assert!(walkdir::WalkDir::new(root.join("installs"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_type().is_file() && entry.path().ends_with("bin/fixture-tool")));
+}
+
+#[test]
+fn native_source_configuration_does_not_hide_pin_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join(".cargo")).unwrap();
+    std::fs::write(
+        home.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='corp'\n[source.corp]\ndirectory='/unsupported'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".condarc"),
+        "channel_alias: https://user:secret@example.test\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".npmrc"),
+        "registry=https://user:secret@example.test\n",
+    )
+    .unwrap();
+    let mut errors = Vec::new();
+    for (tool, builtin) in [
+        ("cargo:ripgrep", "crates-io"),
+        ("conda:ripgrep", "anaconda"),
+        ("npm:prettier", "npm"),
+    ] {
+        for args in [
+            vec!["source", "list", tool],
+            vec!["source", "pin", tool, builtin],
+        ] {
+            let output = run_isolated(root, &args);
+            if !output.status.success() {
+                errors.push(format!(
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn native_condarc_routes_version_queries_and_verified_install() {
+    conda_source_fixture(true, None);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn absent_condarc_preserves_osdk_conda_sources() {
+    conda_source_fixture(false, None);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn native_condarc_merges_home_and_environment_channels_for_the_full_closure() {
+    conda_source_fixture(true, Some("channels"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn native_condarc_merges_default_channels_and_removes_duplicates() {
+    conda_source_fixture(true, Some("default_channels"));
+}
+
+#[cfg(not(windows))]
+fn github_release_transport_fixture(token: Option<&str>) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        format!(
+            r#"
+[sources."github:private-owner/private-repo"]
+disable = ["github", "ghproxy"]
+[[sources."github:private-owner/private-repo".custom]]
+id = "third-party"
+kind = "custom"
+index_url = "{endpoint}/relay/"
+download_url = "{endpoint}/relay/"
+"#
+        ),
+    )
+    .unwrap();
+    let server = std::thread::spawn(move || {
+        let mut stream = accept_fixture_connection(&listener, "GitHub transport fixture");
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let request = String::from_utf8(request).unwrap();
+        if request.starts_with("CONNECT ") {
+            // Do not tunnel traffic outside the fixture. A failed direct
+            // connection must end the request, including its mirror fallback.
+            stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+        } else {
+            let body = r#"[{"tag_name":"v1.2.3"}]"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        (listener, request)
+    });
+    let mut env = vec![("HTTPS_PROXY", endpoint.as_str())];
+    if let Some(token) = token {
+        env.push(("OSDK_GITHUB_TOKEN", token));
+    }
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &["list-remote", "github:private-owner/private-repo"],
+        &env,
+    );
+    let (listener, request) = server.join().unwrap();
+    assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+    let _ = listener;
+    assert!(
+        request.starts_with("GET /relay/repos/private-owner/private-repo/releases?"),
+        "{request}"
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1.2.3"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn github_token_custom_catalog_and_artifact_are_requested_without_authorization() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let artifact = b"#!/bin/sh\nexit 0\n";
+    let checksum =
+        osdk_core::pipeline::verify::hash_bytes(artifact, osdk_core::pipeline::HashAlgo::Sha256);
+    let catalog = serde_json::json!({"schema":1,"releases":[{"tag":"v1.2.3","prerelease":false,"assets":[{"name":"fixture-tool","url":format!("{endpoint}/artifact"),"checksum":format!("sha256:{checksum}"),"os":"linux","arch":"x64","libc":"gnu"}]}]}).to_string();
+    let digest = osdk_core::pipeline::verify::hash_bytes(
+        catalog.as_bytes(),
+        osdk_core::pipeline::HashAlgo::Sha256,
+    );
+    let server = std::thread::spawn(move || {
+        for expected in ["/catalog", "/artifact"] {
+            let mut stream = accept_fixture_connection(&listener, "token catalog");
+            let mut bytes = Vec::new();
+            let mut byte = [0];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                bytes.push(byte[0]);
+            }
+            let request = String::from_utf8(bytes).unwrap();
+            assert!(
+                request.starts_with(&format!("GET {expected} ")),
+                "{request}"
+            );
+            assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+            let body = if expected == "/catalog" {
+                catalog.as_bytes()
+            } else {
+                artifact.as_slice()
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    let location = format!("catalog-url={endpoint}/catalog");
+    let digest = format!("catalog-sha256={digest}");
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &[
+            "install",
+            "github:fixture/tool@latest",
+            "-o",
+            &location,
+            "-o",
+            &digest,
+            "-o",
+            "os=linux",
+            "-o",
+            "arch=x64",
+            "-o",
+            "libc=gnu",
+        ],
+        &[("GITHUB_TOKEN", "fixture-token")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    assert!(walkdir::WalkDir::new(root.join("installs"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .any(|entry| entry.file_type().is_file()
+            && std::fs::read(entry.path()).is_ok_and(|bytes| bytes == artifact)));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn github_release_transport_with_token_keeps_explicit_relay_without_credentials() {
+    github_release_transport_fixture(Some("fixture-github-token"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn github_release_transport_without_token_keeps_the_configured_mirror() {
+    github_release_transport_fixture(None);
 }
 
 #[test]
@@ -1256,6 +1732,792 @@ fn task_path_drops_entries_an_outer_activation_added() {
     assert!(!stdout.contains(&added), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+fn bash_activation_preserves_existing_shims_on_deactivation_and_refresh() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project_a, project_b) = activation_go_projects(root);
+
+    let shims = root.join("data/shims");
+    let original = std::env::join_paths([
+        root.join("left"),
+        shims.clone(),
+        root.join("middle"),
+        shims,
+        root.join("right"),
+    ])
+    .unwrap();
+    let program = r#"
+set -eu
+osdk=$1
+shims="$OSDK_DATA_DIR/shims"
+go_bin="$OSDK_INSTALL_DIR/go/1.22.5/bin"
+original=$PATH
+test "$(command -v go)" = "$shims/go"
+test "$(go version)" = osdk-trial-go-1.22.5
+
+# With an unwritable TMPDIR Bash can fall back to /tmp. Block temporary
+# writes in that directory too, without requiring a read-only mount.
+temp_limit=$(ulimit -Sf)
+limit_temp_writes() {
+  if [ "${TMPDIR-}" = /proc ]; then
+    trap '' XFSZ
+    ulimit -Sf 0
+  fi
+}
+limit_temp_writes
+eval "$("$osdk" --offline activate bash)"
+test "$PATH" = "$shims:$go_bin:$original"
+test "$OSDK_ADDED_PATH" = "$shims:$go_bin"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+test "$(command -v go)" = "$shims/go"
+_osdk_hook
+_osdk_hook
+test "$PATH" = "$shims:$go_bin:$original"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+
+if [ "$2" = deactivate ]; then
+  eval "$("$osdk" deactivate bash)"
+  hash -r
+  test "$(go version)" = osdk-trial-go-1.22.5
+else
+  if [ "${TMPDIR-}" = /proc ]; then ulimit -Sf "$temp_limit"; fi
+  cd ../B
+  # Run as children of the still-activated shell, before the first B prompt.
+  "$osdk" --offline env --format json > path.json
+  "$osdk" --offline env --format dotenv > path.env
+  "$osdk" --offline exec --no-deps -- /bin/sh -c 'printf "%s" "$PATH"' > path.exec
+  "$osdk" --offline run --no-deps show-path > path.run
+  limit_temp_writes
+  _osdk_hook
+  _osdk_hook
+fi
+printf 'PATH=%s\n' "$PATH"
+test "$PATH" = "$original"
+test "$(command -v go)" = "$shims/go"
+test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}"
+"#;
+    for trigger in ["deactivate", "refresh"] {
+        let bash = activation_test_shell("bash").expect("Bash required for activation");
+        let mut bash = isolated_command(root, &project_a, &bash);
+        bash.args(["--noprofile", "--norc", "-c", program, "test"])
+            .arg(osdk())
+            .arg(trigger)
+            .env("PATH", &original)
+            .env("OSDK_OFFLINE", "true")
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &project_b);
+        // Bash 5.0 uses temporary files for here-strings even with a short
+        // PATH. Linux's /proc rules out creating one, including as root.
+        if cfg!(target_os = "linux") {
+            bash.env("BASH_COMPAT", "5.0").env("TMPDIR", "/proc");
+        }
+        let output = run_with_timeout(bash, ISOLATED_COMMAND_TIMEOUT);
+        assert!(
+            output.status.success(),
+            "{trigger}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let read = |name| std::fs::read_to_string(project_b.join(name)).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&read("path.json")).unwrap();
+    let original = original.to_str().unwrap();
+    assert_eq!(json["PATH"].as_str(), Some(original));
+    let dotenv = read("path.env");
+    assert_eq!(
+        dotenv.lines().find_map(|line| line.strip_prefix("PATH=")),
+        Some(original)
+    );
+    assert_eq!(read("path.exec"), original);
+    assert_eq!(read("path.run"), original);
+}
+
+#[cfg(unix)]
+fn activation_go_projects(root: &Path) -> (PathBuf, PathBuf) {
+    let project_a = root.join("A");
+    let project_b = root.join("B");
+    for project in [&project_a, &project_b] {
+        std::fs::create_dir(project).unwrap();
+    }
+    std::fs::write(project_a.join("osdk.toml"), "[tools]\ngo = \"1.22.5\"\n").unwrap();
+    std::fs::write(
+        project_b.join("osdk.toml"),
+        r#"[tasks.show-path]
+run = [{ argv = ["/bin/sh", "-c", 'printf "%s" "$PATH"'] }]
+"#,
+    )
+    .unwrap();
+    let install = root.join("installs/go/1.22.5");
+    write_executable(
+        &install.join("bin/go"),
+        "#!/bin/sh\nprintf 'osdk-trial-go-1.22.5\\n'\n",
+    );
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+
+    let reshim = run_isolated_in(root, &project_a, &["--offline", "reshim"]);
+    assert!(
+        reshim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reshim.stderr)
+    );
+
+    (project_a, project_b)
+}
+
+#[cfg(unix)]
+fn activation_test_shell(name: &str) -> Option<PathBuf> {
+    std::env::var_os(format!("OSDK_TEST_{}", name.to_ascii_uppercase()))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_activation_restores_unique_path_for_shells_and_native_children() {
+    let Some(zsh) = activation_test_shell("zsh") else {
+        eprintln!("skipping Zsh: not available");
+        return;
+    };
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project_a, project_b) = activation_go_projects(root);
+    let program = r#"
+set -e
+osdk=$1 root=$2 variant=$3 action=$4
+shims="$OSDK_DATA_DIR/shims"
+go_bin="$OSDK_INSTALL_DIR/go/1.22.5/bin"
+left="$root/left" right="$root/right" extra="$root/extra" tail="$root/tail"
+if [ "$variant" = scalar ]; then
+  typeset -U PATH
+  path=("$left" "$shims" "$right" "$shims" "$left" "" "")
+  active="$shims:$go_bin:$left:$right:"
+elif [ "$variant" = scalar-remove-middle ]; then
+  typeset -U PATH
+  path=("$left" "$shims" "$root/middle" "$right" "$root/middle")
+  active="$shims:$go_bin:$left:$root/middle:$right"
+else
+  typeset -U PATH path
+  PATH="$left:$shims:$right"
+  active="$shims:$go_bin:$left:$right"
+fi
+original=$PATH
+test "$(command -v go)" = "$shims/go"
+eval "$("$osdk" --offline activate zsh)"
+test "$PATH" = "$active"
+test "$OSDK_ADDED_PATH" = "$shims:$go_bin"
+test "$OSDK_ADDED_PATH_MATCH" = 1/1
+test "$(command -v go)" = "$shims/go"
+test "$(go version)" = osdk-trial-go-1.22.5
+_osdk_hook
+_osdk_hook
+test "$PATH" = "$active"
+
+case $variant in
+  scalar-remove-middle)
+    path=( "${(@)path:#$root/middle}" )
+    original="$left:$shims:$right"
+    ;;
+  adjacent)
+    # Delete the previous anchor, while also adding entries on both sides.
+    PATH="$extra:$shims:$go_bin:$right:$tail"
+    original="$extra:$shims:$right:$tail"
+    ;;
+  bash)
+    "$5" --noprofile --norc -e -c '
+      osdk=$1 left=$2 shims=$3 right=$4 action=$5
+      eval "$("$osdk" deactivate bash)"
+      printf "%s" "$PATH" > child-deactivated
+      PATH="$left:$right"
+      eval "$("$osdk" --offline activate bash)"
+      cd ../B
+      "$osdk" --offline env --format json > path.json
+      if [ "$action" = deactivate ]; then
+        eval "$("$osdk" deactivate bash)"
+      else
+        _osdk_hook
+      fi
+      printf "%s" "$PATH" > path.shell
+      test -z "${OSDK_ZSH_PATH_MOVED+x}"
+    ' test "$osdk" "$left" "$shims" "$right" "$action"
+    exit
+    ;;
+esac
+
+# Check native consumers in B before any hook has refreshed the shell.
+(
+  cd ../B
+  "$osdk" --offline env --format json > path.json
+  "$osdk" --offline env --format dotenv > path.env
+  "$osdk" --offline exec --no-deps -- /bin/sh -c 'printf "%s" "$PATH"' > path.exec
+  "$osdk" --offline run --no-deps show-path > path.run
+)
+if [ "$action" = deactivate ]; then
+  eval "$("$osdk" deactivate zsh)"
+  eval "$("$osdk" deactivate zsh)"
+  test "$(go version)" = osdk-trial-go-1.22.5
+else
+  cd ../B
+  _osdk_hook
+  _osdk_hook
+fi
+printf "%s" "$PATH" > "$root/B/path.shell"
+test "$PATH" = "$original"
+test "$(command -v go)" = "$shims/go"
+test -z "${OSDK_ADDED_PATH+x}${OSDK_ADDED_PATH_MATCH+x}${OSDK_ZSH_PATH_MOVED+x}"
+"#;
+
+    let read = |name| std::fs::read_to_string(project_b.join(name)).unwrap();
+    let path = |entries| {
+        std::env::join_paths(entries)
+            .unwrap()
+            .into_string()
+            .unwrap()
+    };
+    let left = root.join("left");
+    let shims = root.join("data/shims");
+    let right = root.join("right");
+    for (variant, expected) in [
+        (
+            "both",
+            path(vec![left.clone(), shims.clone(), right.clone()]),
+        ),
+        (
+            "adjacent",
+            path(vec![
+                root.join("extra"),
+                shims.clone(),
+                right.clone(),
+                root.join("tail"),
+            ]),
+        ),
+        (
+            "scalar",
+            path(vec![
+                left.clone(),
+                shims.clone(),
+                right.clone(),
+                shims.clone(),
+                left.clone(),
+                PathBuf::new(),
+                PathBuf::new(),
+            ]),
+        ),
+        (
+            "scalar-remove-middle",
+            path(vec![left.clone(), shims.clone(), right.clone()]),
+        ),
+        ("bash", path(vec![left.clone(), right.clone()])),
+    ] {
+        for action in ["deactivate", "refresh"] {
+            let mut command = isolated_command(root, &project_a, &zsh);
+            command
+                .args(["-f", "-c", program, "test"])
+                .arg(osdk())
+                .arg(root)
+                .args([variant, action])
+                .arg(activation_test_shell("bash").expect("Bash required for handoff"))
+                .env("OSDK_OFFLINE", "true")
+                .env("OSDK_TRUSTED_CONFIG_PATHS", &project_b);
+            let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+            assert!(
+                output.status.success(),
+                "{variant}/{action}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let json: serde_json::Value = serde_json::from_str(&read("path.json")).unwrap();
+            assert_eq!(
+                json["PATH"].as_str(),
+                Some(expected.as_str()),
+                "{variant}/{action} env"
+            );
+            assert_eq!(read("path.shell"), expected, "{variant}/{action} shell");
+            if variant == "bash" {
+                let stopped = std::fs::read_to_string(project_a.join("child-deactivated")).unwrap();
+                assert_eq!(
+                    stopped,
+                    path(vec![left.clone(), shims.clone(), right.clone()])
+                );
+            } else {
+                assert_eq!(
+                    read("path.env")
+                        .lines()
+                        .find_map(|line| line.strip_prefix("PATH=")),
+                    Some(expected.as_str()),
+                    "{variant}/{action} dotenv"
+                );
+                assert_eq!(read("path.exec"), expected, "{variant}/{action} exec");
+                assert_eq!(read("path.run"), expected, "{variant}/{action} task");
+            }
+        }
+    }
+    eprintln!("verified real Zsh unique PATH, native inheritance, and Bash child reactivation");
+}
+
+#[cfg(unix)]
+#[test]
+fn zsh_activation_path_handoff_preserves_shims_and_repetitions() {
+    let Some(zsh) = activation_test_shell("zsh") else {
+        eprintln!("skipping activation handoff: Zsh not available");
+        return;
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let config = project.join("osdk.toml");
+    let mut contents = std::fs::read_to_string(&config).unwrap();
+    contents.push_str(
+        r#"
+[tasks.nested]
+run = [{ argv = ["/bin/sh", "-c", 'cd ../B; "$OSDK_HANDOFF_CLI" --offline env --format json'] }]
+
+[tasks.nested-lua]
+lua = """
+assert(os.getenv("OSDK_ZSH_PATH_MOVED") == nil)
+local result = exec { "/bin/sh", "-c", 'cd ../B; "$OSDK_HANDOFF_CLI" --offline env --format json', check = true }
+print(result.stdout)
+"""
+"#,
+    );
+    std::fs::write(config, contents).unwrap();
+
+    let fish_program = r#"
+set -l cli $argv[1]
+set -l root $argv[2]
+if test "$argv[4]" = child-remove-middle
+    set -l middle_index (contains -i -- "$root/middle" $PATH); or exit 1
+    set -e PATH[$middle_index]
+    not contains -- "$root/middle" $PATH; or exit 1
+end
+if test "$argv[3]" = deactivate
+    "$cli" deactivate fish | source; or exit 1
+else
+    if test "$argv[4]" = child-remove-middle
+        cd "$root/B"; or exit 1
+    end
+    "$cli" --offline activate fish | source; or exit 1
+    cd "$root/B"; or exit 1
+    _osdk_hook; or exit 1
+end
+test (command -s go) = "$root/data/shims/go"; or exit 1
+if test "$argv[4]" = child-remove-middle
+    /bin/sh -ec 'cd "$1"; go version' test "$root/A"; or exit 1
+end
+set -q OSDK_ZSH_PATH_MOVED; and exit 1
+string join : $PATH
+"#;
+    let powershell_program = root.join("handoff.ps1");
+    std::fs::write(
+        &powershell_program,
+        r#"
+param($Cli, $Root, $Action, $Form)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+foreach ($name in 'IsWindows', 'IsLinux', 'IsMacOS') {
+    if (Test-Path "Variable:$name") { Remove-Variable -Name $name -Force }
+}
+# Unix PowerShell prepends its own installation directory when it starts.
+$hostPrefix = "$PSHOME" + [IO.Path]::PathSeparator
+if ($env:PATH.StartsWith($hostPrefix, [StringComparison]::Ordinal)) {
+    $env:PATH = $env:PATH.Substring($hostPrefix.Length)
+}
+if ($Form -eq 'child-remove-middle') {
+    $entries = $env:PATH.Split(':')
+    if (@($entries -ceq "$Root/middle").Count -ne 1) { throw "expected one middle: $env:PATH" }
+    $env:PATH = ($entries -cne "$Root/middle") -join ':'
+}
+if ($Action -eq 'deactivate') {
+    & $Cli deactivate powershell | Out-String | Invoke-Expression
+} else {
+    if ($Form -eq 'child-remove-middle') { Set-Location -LiteralPath "$Root/B" }
+    & $Cli --offline activate powershell | Out-String | Invoke-Expression
+    Set-Location -LiteralPath "$Root/B"
+    Invoke-OsdkHook
+}
+if ((Get-Command go).Source -cne "$Root/data/shims/go") { throw "shim missing from PATH: $env:PATH" }
+if ($Form -eq 'child-remove-middle') {
+    & /bin/sh -ec 'cd "$1"; go version' test "$Root/A"
+    if ($LASTEXITCODE -ne 0) { throw 'Go shim failed' }
+}
+if (Test-Path Env:OSDK_ZSH_PATH_MOVED) { throw 'stale PATH record' }
+[Console]::WriteLine($env:PATH)
+"#,
+    )
+    .unwrap();
+    let zsh_child = r#"
+set -e
+cli=$1 root=$2 action=$3 form=$4
+shim="$OSDK_DATA_DIR/shims"
+test "$(command -v go)" = "$shim/go"
+if [ "$form" = remove-middle ]; then
+    path=( "${(@)path:#$root/middle}" )
+fi
+case "$action" in
+    env)
+        cd "$root/B"
+        "$cli" --offline env --format json
+        exit
+        ;;
+    deactivate)
+        eval "$("$cli" deactivate zsh)"
+        ;;
+    refresh)
+        eval "$("$cli" --offline activate zsh)"
+        cd "$root/B"
+        _osdk_hook
+        _osdk_hook
+        ;;
+esac
+test "$(command -v go)" = "$shim/go" || {
+    printf 'Go shim disappeared from PATH <%s>\n' "$PATH" >&2
+    exit 1
+}
+test -z "${OSDK_ZSH_PATH_PENDING+x}${OSDK_ZSH_PATH_MOVED+x}"
+printf '%s' "$PATH"
+"#;
+    let program = r#"
+set -e
+cli=$OSDK_HANDOFF_CLI root=$1 form=$2
+shift 2
+shim="$OSDK_DATA_DIR/shims"
+if [ "$form" = scalar ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/right" "$shim" "$root/left")
+elif [ "$form" = remove-middle ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/middle" "$root/right" "$root/middle")
+elif [ "$form" = child-remove-middle ]; then
+    typeset -U PATH
+    path=("$root/left" "$shim" "$root/middle" "$root/right" "$shim" "$root/middle" "$root/right")
+else
+    typeset -U PATH path
+    PATH="$root/left:$shim:$root/right"
+    if [ "$form" = segment ]; then
+        PATH="$root/left:$shim:$OSDK_INSTALL_DIR/go/1.22.5/bin:$root/right"
+    fi
+fi
+original=$PATH
+eval "$("$cli" --offline activate zsh)"
+test "$(command -v go)" = "$shim/go"
+test -n "$OSDK_ZSH_PATH_MOVED"
+if [ "$1" = native ]; then
+    ( cd ../B; "$cli" --offline env --format json ) > "$root/direct.json"
+    "$cli" --offline exec --no-deps -- /bin/sh -c '
+        test -z "${OSDK_ZSH_PATH_MOVED+x}" || exit 7
+        cd ../B
+        "$OSDK_HANDOFF_CLI" --offline env --format json
+    ' > "$root/exec.json"
+    task=$2
+    "$cli" --offline run --no-deps "$task" > "$root/task.json"
+elif [ "$1" = exec-zsh ]; then
+    shift
+    "$cli" --offline exec --no-deps -- "$@" > "$root/zsh.out"
+else
+    actual=$("$@")
+    if [ "$form" = child-remove-middle ]; then
+        # The skipped record sits between displaced shims and a collapsed
+        # copy of right, which must still be restored in order.
+        case "$OSDK_ZSH_PATH_MOVED" in
+            *":$shim:"*":$root/middle:"*":$root/right:") ;;
+            *) printf 'unexpected displacement record <%s>\n' "$OSDK_ZSH_PATH_MOVED" >&2; exit 1 ;;
+        esac
+        original=$(printf 'osdk-trial-go-1.22.5\n%s' "$root/left:$shim:$root/right:$shim:$root/right")
+        printf '%s\n' "$actual"
+    fi
+    if [ "$actual" != "$original" ]; then
+        printf 'expected PATH <%s>, got <%s>\n' "$original" "$actual" >&2
+        exit 1
+    fi
+fi
+"#;
+
+    let run = |form: &str, args: &[&std::ffi::OsStr]| {
+        let mut zsh = isolated_command(root, &project, &zsh);
+        zsh.args(["-f", "-c", program, "test"])
+            .arg(root)
+            .arg(form)
+            .args(args)
+            .env("OSDK_HANDOFF_CLI", osdk())
+            .env("OSDK_TRUSTED_CONFIG_PATHS", &project);
+        let result = run_with_timeout(zsh, ISOLATED_COMMAND_TIMEOUT);
+        assert!(
+            result.status.success(),
+            "{form} {args:?}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr),
+        );
+    };
+    let path_json = |name| {
+        let raw = std::fs::read(root.join(name)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        json["PATH"].as_str().unwrap().to_owned()
+    };
+    for form in ["both", "scalar"] {
+        for task in ["nested", "nested-lua"] {
+            if task == "nested-lua" && !cfg!(feature = "scripts") {
+                continue;
+            }
+            run(form, &["native".as_ref(), task.as_ref()]);
+            let direct = path_json("direct.json");
+            let left = root.join("left");
+            let shims = root.join("data/shims");
+            let right = root.join("right");
+            let mut entries = vec![&left, &shims, &right];
+            if form == "scalar" {
+                entries.extend([&shims, &left]);
+            }
+            assert_eq!(
+                std::ffi::OsStr::new(&direct),
+                std::env::join_paths(entries).unwrap()
+            );
+            assert_eq!(path_json("exec.json"), direct, "exec {form}");
+            assert_eq!(path_json("task.json"), direct, "{task} {form}");
+        }
+    }
+    for form in ["both", "scalar", "child-remove-middle"] {
+        for action in ["deactivate", "refresh"] {
+            if let Some(fish) = activation_test_shell("fish") {
+                run(
+                    form,
+                    &[
+                        fish.as_os_str(),
+                        "--no-config".as_ref(),
+                        "-c".as_ref(),
+                        fish_program.as_ref(),
+                        osdk().as_os_str(),
+                        root.as_os_str(),
+                        action.as_ref(),
+                        form.as_ref(),
+                    ],
+                );
+            }
+            if let Some(pwsh) = activation_test_shell("pwsh") {
+                run(
+                    form,
+                    &[
+                        pwsh.as_os_str(),
+                        "-NoProfile".as_ref(),
+                        "-NonInteractive".as_ref(),
+                        "-File".as_ref(),
+                        powershell_program.as_os_str(),
+                        osdk().as_os_str(),
+                        root.as_os_str(),
+                        action.as_ref(),
+                        form.as_ref(),
+                    ],
+                );
+            }
+        }
+    }
+    let left = root.join("left");
+    let shims = root.join("data/shims");
+    let right = root.join("right");
+    let tool = root.join("installs/go/1.22.5/bin");
+    for (form, entries) in [
+        ("both", vec![&left, &shims, &right]),
+        ("scalar", vec![&left, &shims, &right, &shims, &left]),
+        ("segment", vec![&left, &shims, &tool, &right]),
+        ("remove-middle", vec![&left, &shims, &right]),
+    ] {
+        let expected = std::env::join_paths(entries).unwrap();
+        for action in ["env", "deactivate", "refresh"] {
+            run(
+                form,
+                &[
+                    "exec-zsh".as_ref(),
+                    zsh.as_os_str(),
+                    "-fc".as_ref(),
+                    zsh_child.as_ref(),
+                    "test".as_ref(),
+                    osdk().as_os_str(),
+                    root.as_os_str(),
+                    action.as_ref(),
+                    form.as_ref(),
+                ],
+            );
+            let actual = if action == "env" {
+                path_json("zsh.out")
+            } else {
+                std::fs::read_to_string(root.join("zsh.out")).unwrap()
+            };
+            assert_eq!(std::ffi::OsStr::new(&actual), expected, "{form}/{action}");
+        }
+    }
+    eprintln!(
+        "verified Zsh -> exec/run and exec -> Zsh; Fish available={}, PowerShell available={}",
+        activation_test_shell("fish").is_some(),
+        activation_test_shell("pwsh").is_some(),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_path_removal_preserves_manual_directory_deletions() {
+    let Some(bash) = activation_test_shell("bash") else {
+        eprintln!("skipping manual PATH edit: Bash not available");
+        return;
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let program = r#"
+set -eu
+cli=$1 root=$2 action=$3 source=$4 edit=$5
+shims="$OSDK_DATA_DIR/shims"
+if [[ $source == activate ]]; then
+    eval "$("$cli" --offline activate bash)"
+fi
+test "${PATH#"$shims:$OSDK_INSTALL_DIR/go/1.22.5/bin:"}" != "$PATH"
+test "$(command -v go)" = "$shims/go"
+edited=":$PATH:"
+# Bash 3.2 treats slashes in a quoted substitution pattern as delimiters.
+pair=":$root/right:$root/middle:"
+edited="${edited%%"$pair"*}:$root/right:${edited#*"$pair"}"
+if [[ $edit == remove-shim ]]; then
+    pair=":$root/left:$shims:"
+    edited="${edited%%"$pair"*}:$root/left:${edited#*"$pair"}"
+fi
+edited="${edited#:}"
+export PATH="${edited%:}"
+case "$action" in
+    env) cd "$root/B"; "$cli" --offline env --format json; exit ;;
+    deactivate) eval "$("$cli" deactivate bash)" ;;
+    refresh)
+        cd "$root/B"
+        if [[ $source == activate ]]; then
+            _osdk_hook; _osdk_hook
+        else
+            eval "$("$cli" --offline hook-env --shell bash)"
+        fi ;;
+esac
+hash -r
+if [[ $edit == remove-shim ]]; then
+    if command -v go >/dev/null; then
+        printf 'Unexpected Go entry: %s\n' "$(command -v go)" >&2
+        exit 1
+    fi
+else
+    test "$(command -v go)" = "$shims/go"
+fi
+printf '%s' "$PATH"
+"#;
+    for (edit, extra_dirs, source) in [
+        ("keep-shim", 0, "activate"),
+        ("remove-shim", 165, "activate"),
+        ("remove-shim", 165, "exec"),
+    ] {
+        let shim = root.join("data/shims");
+        let mut entries = vec![
+            root.join("left"),
+            shim.clone(),
+            root.join("middle"),
+            root.join("right"),
+            root.join("middle"),
+        ];
+        entries.extend(
+            (0..extra_dirs)
+                .map(|index| PathBuf::from(format!("/long-dir-{index:03}-{}", "x".repeat(89)))),
+        );
+        let initial = std::env::join_paths(&entries).unwrap();
+        entries.remove(4);
+        if edit == "remove-shim" {
+            assert!(initial.len() > 16 * 1024);
+            entries.remove(1);
+        }
+        let expected = std::env::join_paths(&entries).unwrap();
+        for action in ["env", "deactivate", "refresh"] {
+            let mut command = if source == "exec" {
+                let mut command = isolated_command(root, &project, &osdk());
+                command
+                    .args(["--offline", "exec", "--no-deps", "--"])
+                    .arg(&bash);
+                command
+            } else {
+                isolated_command(root, &project, &bash)
+            };
+            command
+                .env("PATH", &initial)
+                .args(["--noprofile", "--norc", "-c", program, "test"])
+                .arg(osdk())
+                .arg(root)
+                .args([action, source, edit]);
+            let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+            assert!(
+                output.status.success(),
+                "{source}/{edit}/{action}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let actual = if action == "env" {
+                let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                json["PATH"].as_str().unwrap().to_owned()
+            } else {
+                stdout
+            };
+            assert_eq!(
+                std::ffi::OsStr::new(&actual),
+                expected,
+                "{source}/{edit}/{action}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_starts_with_a_long_path_with_repeated_directories() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let (project, _) = activation_go_projects(root);
+    let repeated: Vec<_> = (0..150)
+        .map(|index| PathBuf::from(format!("existing-bin-{index:03}-with-path")))
+        .collect();
+    let left = PathBuf::from("l".repeat(512));
+    let right = PathBuf::from("r".repeat(512));
+    let shim = root.join("data/shims");
+    let path = std::env::join_paths(
+        repeated
+            .iter()
+            .chain([&shim, &left])
+            .chain(&repeated)
+            .chain([&right]),
+    )
+    .unwrap();
+    let mut command = isolated_command(root, &project, &osdk());
+    command.env("PATH", &path).args([
+        "--offline",
+        "exec",
+        "--no-deps",
+        "--",
+        "/bin/sh",
+        "-c",
+        r#"test -z "${OSDK_ZSH_PATH_PENDING+x}" && printf '%s' "$PATH""#,
+    ]);
+    let output = run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT);
+    assert!(
+        output.status.success(),
+        "PATH length {}: {}",
+        path.len(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = std::env::join_paths(
+        [shim, root.join("installs/go/1.22.5/bin")]
+            .into_iter()
+            .chain(std::env::split_paths(&path)),
+    )
+    .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(std::ffi::OsStr::new(&stdout), expected);
+}
+
 /// One pinned tool that is not installed (a fresh clone, a `.nvmrc` moved by a
 /// pull) used to leave the whole directory unactivated. The hook now activates
 /// the rest and names the missing tool -- once, not above every prompt -- while
@@ -1454,6 +2716,92 @@ fn where_runs_the_locked_version_of_a_project_declaration() {
     );
 }
 
+#[test]
+fn where_and_activation_require_the_exact_locked_android_package() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let installs = root.join("installs/android-platforms");
+    for version in ["android-36", "android-36.1"] {
+        let install = installs.join(version);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    }
+    let config = project.join("osdk.toml");
+    std::fs::write(&config, "[tools]\nandroid-platforms = '=android-36'\n").unwrap();
+    let key = platform_key();
+    std::fs::write(
+        project.join("osdk.lock"),
+        format!(
+            "schema = 4\n[platforms.{key}.tools.android-platforms]\nrequest = '=android-36'\nversion = 'android-36'\n"
+        ),
+    )
+    .unwrap();
+    let query = || run_isolated_in(root, &project, &["where", "android-platforms"]);
+    let alias = run_isolated_in(
+        root,
+        &project,
+        &[
+            "alias",
+            "set",
+            "android-platforms",
+            "=android-36",
+            "=android-36.1",
+        ],
+    );
+    assert!(alias.status.success(), "{alias:?}");
+    let installed = query();
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(installed.stdout).unwrap().trim_end()),
+        installs.join("android-36")
+    );
+    let active = run_isolated_in(root, &project, &["hook-env", "--shell", "bash"]);
+    assert!(active.status.success(), "{active:?}");
+    let script = String::from_utf8_lossy(&active.stdout);
+    assert!(script.contains("android-36"), "{script}");
+    assert!(!script.contains("android-36.1"), "{script}");
+
+    let removed = run_isolated_in(
+        root,
+        &project,
+        &["--yes", "uninstall", "android-platforms@android-36"],
+    );
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!installs.join("android-36").exists());
+    assert!(installs.join("android-36.1/.osdk-complete").is_file());
+    let missing = query();
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("android-platforms is not installed"),
+        "{missing:?}"
+    );
+    let hook = run_isolated_in(root, &project, &["hook-env", "--shell", "bash"]);
+    assert!(hook.status.success(), "{hook:?}");
+    assert!(
+        String::from_utf8_lossy(&hook.stderr).contains("android-platforms@=android-36"),
+        "{hook:?}"
+    );
+
+    std::fs::remove_file(project.join("osdk.lock")).unwrap();
+    let alias_without_lock = query();
+    assert!(
+        alias_without_lock.status.success(),
+        "{alias_without_lock:?}"
+    );
+    assert!(String::from_utf8_lossy(&alias_without_lock.stdout)
+        .trim_end()
+        .ends_with("android-36.1"));
+    std::fs::write(&config, "[tools]\nandroid-platforms = 'android-36'\n").unwrap();
+    let unpinned = query();
+    assert!(unpinned.status.success(), "{unpinned:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(unpinned.stdout).unwrap().trim_end()),
+        installs.join("android-36.1")
+    );
+}
+
 /// `java = "temurin-21"` must run a Temurin JDK even when a Zulu one with a
 /// higher number is installed, and `zulu-21` the Zulu one.
 #[test]
@@ -1514,6 +2862,49 @@ java = \"temurin-21\"
         assert!(String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .ends_with("21.0.5+11"));
+    }
+}
+
+#[test]
+fn where_reads_the_selector_after_an_inline_option_containing_at() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = run_isolated(
+        temp.path(),
+        &["where", "github:acme/tool[asset-regex='asset@linux']@1.2.3"],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("github:acme/tool@1.2.3 is not installed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn hook_and_where_select_the_requested_python_implementation() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(project.join("osdk.toml"), "[tools]\npython = 'pypy-3.11'\n").unwrap();
+    for version in ["3.11.15", "pypy-3.11.15"] {
+        let install = temp.path().join("installs/python").join(version);
+        std::fs::create_dir_all(install.join("bin")).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    }
+
+    for args in [
+        &["hook-env", "--shell", "bash"][..],
+        &["where", "python"],
+        &["where", "python@pypy-3.11"],
+    ] {
+        let output = run_isolated_in(temp.path(), &project, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("pypy-3.11.15"), "{args:?}: {stdout}");
     }
 }
 
@@ -3901,6 +5292,249 @@ fn read_only_commands_see_the_project_config_they_report_on() {
     );
 }
 
+#[test]
+fn task_add_preserves_metadata_and_execution_order() {
+    let shell_path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+    } else {
+        PathBuf::from("/usr/bin:/bin")
+    };
+    let original = r#"[tasks.prepare]
+run = "echo prepare"
+
+[tasks.ci]
+# Steps run after prepare.
+run  =  "echo ci-v1" # main command
+depends = ["prepare"]
+description = "CI checks"
+alias = ["check"]
+run_post = "echo cleanup"
+"#;
+    for (extra, saved_run, expected) in [
+        (
+            &[][..],
+            r#""echo ci-v2""#,
+            &["prepare", "ci-v2", "cleanup"][..],
+        ),
+        (
+            &["--run", "echo second"][..],
+            r#"["echo ci-v2", "echo second"]"#,
+            &["prepare", "ci-v2", "second", "cleanup"][..],
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("osdk.toml");
+        std::fs::write(&config, original).unwrap();
+
+        let cli = |args: &[&str]| {
+            let output = run_isolated_in_with_env(
+                temp.path(),
+                temp.path(),
+                args,
+                &[("PATH", &shell_path.to_string_lossy())],
+            );
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let mut args = vec!["task", "add", "ci", "--run", "echo ci-v2"];
+        args.extend_from_slice(extra);
+        cli(&args);
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            original.replace(r#""echo ci-v1""#, saved_run)
+        );
+        let info = cli(&["task", "info", "ci"]);
+        let info: toml::Table = toml::from_str(&info).unwrap();
+        assert_eq!(info["description"].as_str(), Some("CI checks"));
+        assert_eq!(info["run_post"].as_str(), Some("echo cleanup"));
+        assert_eq!(
+            cli(&["task", "deps", "ci"]).lines().collect::<Vec<_>>(),
+            ["1. prepare", "2. ci"]
+        );
+        for task in ["ci", "check"] {
+            assert_eq!(cli(&["run", task]).lines().collect::<Vec<_>>(), expected);
+        }
+    }
+}
+
+#[test]
+fn task_add_replaces_explicit_options_in_tables() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    let original = r#"[tasks]
+first = "echo first"
+second = "echo second"
+old = "echo old"
+ci = { run="echo before", depends = ["old"], description = "Old", alias = ["check"], when = { os = "macos" }, run_windows = "echo windows" } # platform task
+
+[tasks.regular]
+run = "echo before"
+# Run these prerequisites.
+depends  =  ["old"] # prerequisite list
+# List help.
+description  =  "Old" # summary
+alias = ["other"]
+"#;
+    std::fs::write(&config, original).unwrap();
+    for name in ["ci", "regular"] {
+        let output = run_isolated(
+            temp.path(),
+            &[
+                "task",
+                "add",
+                name,
+                "--run",
+                "echo after",
+                "--desc",
+                "New",
+                "--depends",
+                "first",
+                "--depends",
+                "second",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(
+        saved,
+        original
+            .replace("\"echo before\"", "\"echo after\"")
+            .replace("[\"old\"]", "[\"first\", \"second\"]")
+            .replace("\"Old\"", "\"New\"")
+    );
+}
+
+#[test]
+fn task_add_uses_shorthand_only_for_new_single_command_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    std::fs::write(
+        &config,
+        r#"[tasks]
+plain = "echo old" # keep this comment
+steps = ["echo old", "echo step"]
+with-desc = "echo old"
+
+[tools]
+node = "20"
+
+# CI 任务说明
+[[tasks.ci]]
+cmd = "echo ci-v1"
+
+[[tasks.ci]]
+cmd = "echo finish"
+"#,
+    )
+    .unwrap();
+    for (name, extra) in [
+        ("new", &[][..]),
+        ("plain", &[][..]),
+        ("steps", &["--run", "echo step"][..]),
+        ("with-desc", &["--desc", "help"][..]),
+        ("ci", &[][..]),
+    ] {
+        let mut args = vec!["task", "add", name, "--run", "echo new"];
+        args.extend_from_slice(extra);
+        let output = run_isolated(temp.path(), &args);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let saved = std::fs::read_to_string(&config).unwrap();
+    let doc: toml::Table = toml::from_str(&saved).unwrap();
+    let tasks = &doc["tasks"];
+    assert_eq!(tasks["new"].as_str(), Some("echo new"));
+    assert_eq!(tasks["plain"]["run"].as_str(), Some("echo new"));
+    assert!(saved.contains("} # keep this comment"));
+    let steps = tasks["steps"]["run"].as_array().unwrap();
+    assert_eq!(
+        steps,
+        &[
+            toml::Value::from("echo new"),
+            toml::Value::from("echo step")
+        ]
+    );
+    assert_eq!(tasks["with-desc"]["run"].as_str(), Some("echo new"));
+    assert_eq!(tasks["with-desc"]["description"].as_str(), Some("help"));
+    // The array-of-tables shorthand is promoted to a task table while keeping
+    // its header comment and its position relative to the surrounding tables.
+    assert_eq!(tasks["ci"]["run"].as_str(), Some("echo new"));
+    assert!(
+        saved.contains("# CI 任务说明"),
+        "header comment lost: {saved}"
+    );
+    assert!(
+        saved.contains("[tasks.ci]"),
+        "not promoted to a table: {saved}"
+    );
+    assert!(
+        !saved.contains("[[tasks.ci]]"),
+        "array header kept: {saved}"
+    );
+    let tools_pos = saved.find("[tools]").expect("tools table kept");
+    let ci_pos = saved.find("[tasks.ci]").expect("ci table present");
+    assert!(tools_pos < ci_pos, "table order changed: {saved}");
+
+    let shell_path = if cfg!(windows) {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+    } else {
+        PathBuf::from("/usr/bin:/bin")
+    };
+    let output = run_isolated_in_with_env(
+        temp.path(),
+        temp.path(),
+        &["run", "ci"],
+        &[("PATH", &shell_path.to_string_lossy())],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "new");
+}
+
+#[test]
+fn task_add_rejects_a_conflicting_body_before_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("osdk.toml");
+    for (field, value) in [
+        ("file", "ci.sh"),
+        #[cfg(feature = "scripts")]
+        ("lua", "return 0"),
+    ] {
+        let original = format!("[tasks.ci]\n{field} = \"{value}\"\n");
+        std::fs::write(&config, &original).unwrap();
+        let output = run_isolated(temp.path(), &["task", "add", "ci", "--run", "echo new"]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("`run` and `{field}`")), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+        for run in ["", " \t "] {
+            let output = run_isolated(temp.path(), &["task", "add", "ci", "--run", run]);
+            assert!(!output.status.success(), "accepted {run:?} for {field}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("empty command"), "{stderr}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+        }
+    }
+}
+
 /// The exemption must not become a silent widening of trust.
 ///
 /// Loading the project config for read-only commands is only safe while the
@@ -6232,6 +7866,80 @@ esac
 #[cfg(unix)]
 #[test]
 fn go_tool_use_publishes_locks_reuses_offline_and_uninstalls_exact_identity() {
+    go_tool_use_fixture(GoToolReuse::Unpinned);
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_go_tool_reuses_install_without_resolving_again() {
+    go_tool_use_fixture(GoToolReuse::Pinned { latest: false });
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_go_tool_reuses_latest_offline_without_metadata_cache() {
+    go_tool_use_fixture(GoToolReuse::Pinned { latest: true });
+}
+
+#[cfg(unix)]
+#[test]
+fn pinned_go_latest_skips_a_higher_version_built_with_another_runtime() {
+    go_tool_use_fixture(GoToolReuse::MixedRuntime);
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum GoToolReuse {
+    Unpinned,
+    MixedRuntime,
+    Pinned { latest: bool },
+    Locked { offline: bool, other_proxy: bool },
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_go_tool_installs_from_bound_proxy_instead_of_reusing_another_source() {
+    go_tool_use_fixture(GoToolReuse::Locked {
+        offline: false,
+        other_proxy: true,
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_go_tool_rejects_other_proxy_offline() {
+    go_tool_use_fixture(GoToolReuse::Locked {
+        offline: true,
+        other_proxy: true,
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_go_tool_installs_bound_module_instead_of_reusing_another_module() {
+    go_tool_use_fixture(GoToolReuse::Locked {
+        offline: false,
+        other_proxy: false,
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn locked_go_tool_rejects_other_module_offline() {
+    go_tool_use_fixture(GoToolReuse::Locked {
+        offline: true,
+        other_proxy: false,
+    });
+}
+
+#[cfg(unix)]
+fn go_tool_use_fixture(scenario: GoToolReuse) {
+    let initial_version = if matches!(scenario, GoToolReuse::MixedRuntime) {
+        "1.9.0"
+    } else {
+        "1.2.3"
+    };
+    let initial_tool = format!("go:example.com/acme/tool/cmd/tool@{initial_version}");
     let temporary = tempfile::tempdir().unwrap();
     let project = temporary.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
@@ -6239,7 +7947,13 @@ fn go_tool_use_publishes_locks_reuses_offline_and_uninstalls_exact_identity() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
-        for request_number in 0..3 {
+        let versions = if matches!(scenario, GoToolReuse::MixedRuntime) {
+            vec![initial_version, "1.10.0", "2.0.0"]
+        } else {
+            vec![initial_version]
+        };
+        for request_number in 0..versions.len() * 3 {
+            let version = versions[request_number / 3];
             let mut stream = accept_fixture_connection(&listener, "Go proxy fixture server");
             let mut request = Vec::new();
             let mut buffer = [0u8; 2048];
@@ -6251,23 +7965,24 @@ fn go_tool_use_publishes_locks_reuses_offline_and_uninstalls_exact_identity() {
                 request.extend_from_slice(&buffer[..read]);
             }
             let request = String::from_utf8(request).unwrap();
-            let expected = match request_number {
-                0 => "/example.com/acme/tool/cmd/tool/@v/v1.2.3.info",
-                1 => "/example.com/acme/tool/cmd/@v/v1.2.3.info",
-                _ => "/example.com/acme/tool/@v/v1.2.3.info",
+            let module = match request_number % 3 {
+                0 => "example.com/acme/tool/cmd/tool",
+                1 => "example.com/acme/tool/cmd",
+                _ => "example.com/acme/tool",
             };
+            let expected = format!("/{module}/@v/v{version}.info");
             assert!(
                 request.starts_with(&format!("GET {expected} ")),
                 "{request}"
             );
-            if request_number < 2 {
+            if request_number % 3 < 2 {
                 stream
                     .write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .unwrap();
             } else {
-                let body = r#"{"Version":"v1.2.3","Time":"2026-01-01T00:00:00Z"}"#;
+                let body = format!(r#"{{"Version":"v{version}","Time":"2026-01-01T00:00:00Z"}}"#);
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -6298,27 +8013,35 @@ download_url = {endpoint:?}
     .unwrap();
 
     let runtime = temporary.path().join("installs/go/1.24.0");
-    std::fs::create_dir_all(runtime.join("pkg/tool")).unwrap();
-    std::fs::create_dir_all(runtime.join("src/runtime")).unwrap();
     let calls = temporary.path().join("go-provider.log");
-    write_executable(
+    let runtime_versions = if matches!(scenario, GoToolReuse::MixedRuntime) {
+        vec!["1.24.0", "1.25.0"]
+    } else {
+        vec!["1.24.0"]
+    };
+    for runtime_version in runtime_versions {
+        let runtime = temporary.path().join("installs/go").join(runtime_version);
+        std::fs::create_dir_all(runtime.join("pkg/tool")).unwrap();
+        std::fs::create_dir_all(runtime.join("src/runtime")).unwrap();
+        write_executable(
         &runtime.join("bin/go"),
         &format!(
             "#!/bin/sh\nset -eu\nmkdir -p \"$GOBIN\"\nprintf '#!/bin/sh\nprintf go-tool-ok\\n\n' > \"$GOBIN/tool\"\nchmod +x \"$GOBIN/tool\"\nprintf '%s|%s|%s|%s|%s\\n' \"$*\" \"$GOROOT\" \"$GOPROXY\" \"$GOTOOLCHAIN\" \"$CGO_ENABLED\" >> '{}'\n",
             calls.display()
         ),
     );
-    write_executable(&runtime.join("bin/gofmt"), "#!/bin/sh\nexit 0\n");
-    write_executable(&runtime.join("pkg/tool/compile"), "#!/bin/sh\nexit 0\n");
-    std::fs::write(runtime.join("src/runtime/runtime.go"), "package runtime\n").unwrap();
-    std::fs::write(runtime.join("VERSION"), "go1.24.0\n").unwrap();
-    std::fs::write(runtime.join("go.env"), "GOTOOLCHAIN=local\n").unwrap();
-    std::fs::write(runtime.join(".osdk-complete"), b"").unwrap();
+        write_executable(&runtime.join("bin/gofmt"), "#!/bin/sh\nexit 0\n");
+        write_executable(&runtime.join("pkg/tool/compile"), "#!/bin/sh\nexit 0\n");
+        std::fs::write(runtime.join("src/runtime/runtime.go"), "package runtime\n").unwrap();
+        std::fs::write(runtime.join("VERSION"), format!("go{runtime_version}\n")).unwrap();
+        std::fs::write(runtime.join("go.env"), "GOTOOLCHAIN=local\n").unwrap();
+        std::fs::write(runtime.join(".osdk-complete"), b"").unwrap();
+    }
 
     let output = run_isolated_in_with_env(
         temporary.path(),
         &project,
-        &["use", "go:example.com/acme/tool/cmd/tool@1.2.3"],
+        &["use", &initial_tool],
         &[
             ("PATH", "/usr/bin:/bin"),
             ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
@@ -6330,10 +8053,60 @@ download_url = {endpoint:?}
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    if matches!(scenario, GoToolReuse::MixedRuntime) {
+        for (tool_version, runtime_version) in [("1.10.0", "1.24.0"), ("2.0.0", "1.25.0")] {
+            let higher = run_isolated_in_with_env(
+                temporary.path(),
+                &project,
+                &[
+                    "install",
+                    &format!("go@{runtime_version}"),
+                    &format!("go:example.com/acme/tool/cmd/tool@{tool_version}"),
+                ],
+                &[
+                    ("PATH", "/usr/bin:/bin"),
+                    ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
+                ],
+            );
+            assert!(
+                higher.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&higher.stdout),
+                String::from_utf8_lossy(&higher.stderr)
+            );
+        }
+        let report = osdk_core::inventory::scan_installs_for_tool(
+            &temporary.path().join("installs"),
+            "go:example.com/acme/tool/cmd/tool",
+            &osdk_core::inventory::ScanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.installs.len(), 3);
+        for (version, runtime) in [
+            (initial_version, "1.24.0"),
+            ("1.10.0", "1.24.0"),
+            ("2.0.0", "1.25.0"),
+        ] {
+            let identity = &report
+                .installs
+                .iter()
+                .find(|install| install.manifest.identity.version == version)
+                .unwrap()
+                .manifest
+                .identity;
+            assert_eq!(identity.materials.get("proxy"), Some(&endpoint));
+            assert!(identity
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.id == "go" && dependency.version == runtime));
+        }
+    }
     server.join().unwrap();
 
     let config = std::fs::read_to_string(project.join("osdk.toml")).unwrap();
-    assert!(config.contains("\"go:example.com/acme/tool/cmd/tool\" = \"1.2.3\""));
+    assert!(config.contains(&format!(
+        "\"go:example.com/acme/tool/cmd/tool\" = {initial_version:?}"
+    )));
     let lock = std::fs::read_to_string(project.join("osdk.lock")).unwrap();
     for expected in [
         "schema = 4",
@@ -6346,10 +8119,267 @@ download_url = {endpoint:?}
     }
     let provider_calls = std::fs::read_to_string(&calls).unwrap();
     assert!(provider_calls.contains(&format!(
-        "install example.com/acme/tool/cmd/tool@v1.2.3|{}|{}|local|0",
+        "install example.com/acme/tool/cmd/tool@v{initial_version}|{}|{}|local|0",
         runtime.display(),
         endpoint
     )));
+
+    if matches!(
+        scenario,
+        GoToolReuse::Pinned { .. } | GoToolReuse::MixedRuntime
+    ) {
+        let latest = !matches!(scenario, GoToolReuse::Pinned { latest: false });
+        let pin = run_isolated_in_with_env(
+            temporary.path(),
+            &project,
+            &[
+                "source",
+                "pin",
+                "go:example.com/acme/tool/cmd/tool",
+                "fixture",
+            ],
+            &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+        );
+        assert!(
+            pin.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pin.stderr)
+        );
+        // The proxy has stopped and all metadata is gone. A successful reuse
+        // must come from the published install, not cached version resolution.
+        std::fs::remove_dir_all(temporary.path().join("cache")).unwrap();
+        let args = if latest {
+            vec![
+                "--offline",
+                "install",
+                "go:example.com/acme/tool/cmd/tool@latest",
+            ]
+        } else {
+            vec!["install", &initial_tool]
+        };
+        let reused = run_isolated_in_with_env(
+            temporary.path(),
+            &project,
+            &args,
+            &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+        );
+        assert!(
+            reused.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&reused.stdout),
+            String::from_utf8_lossy(&reused.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&reused.stdout);
+        assert!(
+            stdout.contains(if matches!(scenario, GoToolReuse::MixedRuntime) {
+                "go:example.com/acme/tool/cmd/tool@1.10.0"
+            } else {
+                &initial_tool
+            }) && stdout.contains("already installed"),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), provider_calls);
+        if matches!(scenario, GoToolReuse::MixedRuntime) {
+            assert_eq!(provider_calls.lines().count(), 3, "{provider_calls}");
+            let replay = run_isolated_in_with_env(
+                temporary.path(),
+                &project,
+                &["--offline", "install"],
+                &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+            );
+            assert!(
+                replay.status.success(),
+                "{}",
+                String::from_utf8_lossy(&replay.stderr)
+            );
+            assert!(String::from_utf8_lossy(&replay.stdout).contains(&initial_tool));
+            assert_eq!(
+                std::fs::read_to_string(project.join("osdk.lock")).unwrap(),
+                lock
+            );
+            let exact = run_isolated_in_with_env(
+                temporary.path(),
+                &project,
+                &[
+                    "--offline",
+                    "install",
+                    "go:example.com/acme/tool/cmd/tool@1.2.4",
+                ],
+                &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+            );
+            assert!(
+                !exact.status.success(),
+                "an exact request must not reuse either installed version"
+            );
+            assert!(
+                String::from_utf8_lossy(&exact.stderr)
+                    .contains("offline Go install requires an already complete matching install"),
+                "{}",
+                String::from_utf8_lossy(&exact.stderr)
+            );
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), provider_calls);
+        }
+
+        std::fs::write(
+            project.join("osdk.toml"),
+            format!("{config}\n[tasks.verify]\nrun = [{{ argv = [\"tool\"] }}]\ntools = [\"go:example.com/acme/tool/cmd/tool\"]\n"),
+        ).unwrap();
+        for args in [
+            vec!["--offline", "run", "verify"],
+            vec!["--offline", "use", &initial_tool],
+            vec![
+                "--offline",
+                "exec",
+                "--tool",
+                "go:example.com/acme/tool/cmd/tool@latest",
+                "--",
+                "tool",
+            ],
+        ] {
+            let reused = run_isolated_in_with_env(
+                temporary.path(),
+                &project,
+                &args,
+                &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+            );
+            assert!(
+                reused.status.success(),
+                "stdout={}\nstderr={}",
+                String::from_utf8_lossy(&reused.stdout),
+                String::from_utf8_lossy(&reused.stderr)
+            );
+            if args.contains(&"exec") || args.contains(&"run") {
+                let stdout = String::from_utf8_lossy(&reused.stdout);
+                assert!(stdout.contains("go-tool-ok"), "{stdout}");
+                assert!(!stdout.contains("installing task tools"), "{stdout}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&calls).unwrap(), provider_calls);
+
+        let gofmt = runtime.join("bin/gofmt");
+        let original = std::fs::read(&gofmt).unwrap();
+        std::fs::write(&gofmt, "#!/bin/sh\nexit 1\n").unwrap();
+        let changed_runtime = run_isolated_in_with_env(
+            temporary.path(),
+            &project,
+            &[
+                "--offline",
+                "install",
+                "go:example.com/acme/tool/cmd/tool@latest",
+            ],
+            &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
+        );
+        assert!(!changed_runtime.status.success());
+        assert!(String::from_utf8_lossy(&changed_runtime.stderr)
+            .contains("offline Go proxy metadata cache miss"));
+        std::fs::write(&gofmt, original).unwrap();
+    }
+
+    if let GoToolReuse::Locked {
+        offline,
+        other_proxy,
+    } = scenario
+    {
+        let locked_proxy = if other_proxy {
+            format!("{endpoint}/locked")
+        } else {
+            endpoint.clone()
+        };
+        let locked_module = if other_proxy {
+            "example.com/acme/tool"
+        } else {
+            "example.com/acme/tool/cmd"
+        };
+        let lock = lock
+            .replace(
+                &format!("source = {endpoint:?}"),
+                &format!("source = {locked_proxy:?}"),
+            )
+            .replace(
+                "module = \"example.com/acme/tool\"",
+                &format!("module = {locked_module:?}"),
+            );
+        assert!(lock.contains(&format!("source = {locked_proxy:?}")));
+        assert!(lock.contains(&format!("module = {locked_module:?}")));
+        std::fs::write(project.join("osdk.lock"), &lock).unwrap();
+        std::fs::remove_dir_all(temporary.path().join("cache")).unwrap();
+        let args = if offline {
+            vec!["--offline", "install"]
+        } else {
+            vec!["install"]
+        };
+        let replay = run_isolated_in_with_env(
+            temporary.path(),
+            &project,
+            &args,
+            &[
+                ("PATH", "/usr/bin:/bin"),
+                ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
+            ],
+        );
+        let stdout = String::from_utf8_lossy(&replay.stdout);
+        let stderr = String::from_utf8_lossy(&replay.stderr);
+        assert!(
+            !stdout
+                .lines()
+                .any(|line| line.starts_with("go:") && line.contains("already installed")),
+            "{stdout}"
+        );
+        let report = osdk_core::inventory::scan_installs_for_tool(
+            &temporary.path().join("installs"),
+            "go:example.com/acme/tool/cmd/tool",
+            &osdk_core::inventory::ScanOptions::default(),
+        )
+        .unwrap();
+        if offline {
+            assert!(!replay.status.success(), "stdout={stdout}\nstderr={stderr}");
+            assert!(
+                stderr.contains("offline Go install requires an already complete matching install"),
+                "{stderr}"
+            );
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), provider_calls);
+            assert_eq!(report.installs.len(), 1);
+        } else {
+            assert!(replay.status.success(), "stdout={stdout}\nstderr={stderr}");
+            let calls = std::fs::read_to_string(&calls).unwrap();
+            assert_eq!(calls.lines().count(), 2, "{calls}");
+            assert!(
+                calls
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains(&format!("|{locked_proxy}|local|0")),
+                "{calls}"
+            );
+            assert_eq!(report.installs.len(), 2);
+            let installed = report
+                .installs
+                .iter()
+                .find(|installed| {
+                    installed.manifest.identity.materials.get("proxy") == Some(&locked_proxy)
+                        && installed
+                            .manifest
+                            .identity
+                            .materials
+                            .get("module-root")
+                            .map(String::as_str)
+                            == Some(locked_module)
+                })
+                .expect("published install must retain both locked materials");
+            assert!(installed.install_root.join("bin/tool").is_file());
+            let resolution: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(installed.install_root.join("go-resolution.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(resolution["proxy"], locked_proxy);
+            assert_eq!(resolution["module_root"], locked_module);
+        }
+        assert_eq!(
+            std::fs::read_to_string(project.join("osdk.lock")).unwrap(),
+            lock
+        );
+        return;
+    }
 
     let offline = run_isolated_in_with_env(
         temporary.path(),
@@ -6371,7 +8401,7 @@ download_url = {endpoint:?}
     let location = run_isolated_in_with_env(
         temporary.path(),
         &project,
-        &["where", "go:example.com/acme/tool/cmd/tool@1.2.3"],
+        &["where", &initial_tool],
         &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
     );
     assert!(
@@ -6385,11 +8415,7 @@ download_url = {endpoint:?}
     let uninstall = run_isolated_in_with_env(
         temporary.path(),
         &project,
-        &[
-            "--yes",
-            "uninstall",
-            "go:example.com/acme/tool/cmd/tool@1.2.3",
-        ],
+        &["--yes", "uninstall", &initial_tool],
         &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
     );
     assert!(
@@ -6422,11 +8448,7 @@ download_url = {endpoint:?}
         let uninstall = run_isolated_in_with_env(
             temporary.path(),
             &project,
-            &[
-                "--yes",
-                "uninstall",
-                "go:example.com/acme/tool/cmd/tool@1.2.3",
-            ],
+            &["--yes", "uninstall", &initial_tool],
             &[("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap())],
         );
         assert!(uninstall.status.success(), "{uninstall:?}");
@@ -6916,6 +8938,176 @@ fn write_fake_managed_npm(root: &Path, version: &str, script: &str) {
     let npm = bin.join("npm");
     std::fs::write(&npm, script).unwrap();
     std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn isolated_npm_registry_fixture_with_policy(native: bool, policy: Option<&str>) {
+    isolated_npm_registry_fixture(native, policy, false);
+}
+
+#[cfg(unix)]
+fn isolated_npm_registry_fixture(native: bool, policy: Option<&str>, prefix: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let fallback = format!("http://{address}/fallback/");
+    let private = format!("http://{address}/private/");
+    let (base, path) = if native {
+        (&private, "/private/")
+    } else {
+        (&fallback, "/fallback/")
+    };
+    let tarball = format!("{base}fixture-tool/-/fixture-tool-1.2.3.tgz");
+    let integrity = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let server = std::thread::spawn({
+        let tarball = tarball.clone();
+        move || {
+            for (suffix, body) in [
+                (
+                    "",
+                    r#"{"dist-tags":{"latest":"1.2.3"},"versions":{"1.2.3":{}}}"#.to_string(),
+                ),
+                (
+                    "/1.2.3",
+                    serde_json::json!({ "dist": { "tarball": tarball, "integrity": integrity } })
+                        .to_string(),
+                ),
+            ] {
+                let mut stream = accept_fixture_connection(&listener, "synthetic npm registry");
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                assert!(
+                    request.starts_with(&format!("GET {path}fixture-tool{suffix} ")),
+                    "{request}"
+                );
+                assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        format!(
+            r#"
+[tools]
+node = "20.0.0"
+[sources]
+selection = "{selection}"
+[sources."npm:fixture-tool"]
+disable = ["npm", "npmmirror"]
+[[sources."npm:fixture-tool".custom]]
+id = "fallback"
+kind = "custom"
+download_url = "{fallback}"
+index_url = "{fallback}probe"
+"#,
+            selection = if native { "auto" } else { "ordered" }
+        ),
+    )
+    .unwrap();
+    let npmrc = format!("registry={private}\n//{address}/private/:_authToken=fixture-no-copy\n");
+    if let Some(policy) = policy {
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::write(root.join("home/.npmrc"), policy).unwrap();
+    }
+    let native_config = if prefix {
+        root.join("npm-prefix/etc/npmrc")
+    } else {
+        root.join("home/.npmrc")
+    };
+    if native {
+        std::fs::create_dir_all(native_config.parent().unwrap()).unwrap();
+        std::fs::write(&native_config, &npmrc).unwrap();
+    }
+    write_fake_managed_npm(
+        root,
+        "20.0.0",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+test ! -s "$NPM_CONFIG_USERCONFIG"
+test ! -s "$NPM_CONFIG_GLOBALCONFIG"
+test -z "${{NPM_TOKEN:-}}"
+selected=
+for arg do
+  if [ "$arg" = '--registry={base}' ]; then selected=yes; fi
+done
+test "$selected" = yes
+/usr/bin/grep -Fx 'registry={base}' .npmrc
+mkdir -p node_modules/.bin node_modules/fixture-tool
+printf '%s' '{{"name":"fixture-tool","version":"1.2.3","bin":{{"fixture-tool":"cli.js"}}}}' > node_modules/fixture-tool/package.json
+printf '#!/bin/sh\nexit 0\n' > node_modules/fixture-tool/cli.js
+chmod +x node_modules/fixture-tool/cli.js
+ln -s ../fixture-tool/cli.js node_modules/.bin/fixture-tool
+printf '%s' '{{"lockfileVersion":3,"packages":{{"node_modules/fixture-tool":{{"version":"1.2.3","resolved":"{tarball}","integrity":"{integrity}"}}}}}}' > package-lock.json
+"#
+        ),
+    );
+    let prefix_path = root.join("npm-prefix");
+    let mut extra = vec![("PATH", "/usr/bin:/bin"), ("NPM_TOKEN", "fixture-no-copy")];
+    if prefix {
+        extra.push(("NPM_CONFIG_PREFIX", prefix_path.to_str().unwrap()));
+    }
+    let installed =
+        run_isolated_in_with_env(root, root, &["install", "npm:fixture-tool@1"], &extra);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    server.join().unwrap();
+    let installer_config = walkdir::WalkDir::new(root.join("installs/npm/fixture-tool"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_name() == ".npmrc")
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(installer_config.path())
+            .unwrap()
+            .trim(),
+        format!("registry={base}")
+    );
+    if native {
+        assert_eq!(std::fs::read_to_string(&native_config).unwrap(), npmrc);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_npm_uses_prefix_registry_for_lookup_and_install() {
+    isolated_npm_registry_fixture(true, None, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_npm_policy_only_keeps_default_install_route() {
+    for policy in [
+        "@scope:registry=https://scope.example.test/\n",
+        "proxy=http://proxy.example.test\n",
+        "cafile=/private/ca.pem\n",
+        "strict-ssl=false\n",
+    ] {
+        isolated_npm_registry_fixture_with_policy(false, Some(policy));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_npm_uses_native_registry_for_lookup_and_install_without_credentials() {
+    isolated_npm_registry_fixture_with_policy(true, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn synthetic_npm_without_native_registry_uses_osdk_sources() {
+    isolated_npm_registry_fixture_with_policy(false, None);
 }
 
 #[cfg(unix)]
@@ -7474,6 +9666,721 @@ fn rust_override_import_writes_the_external_project_bundle() {
 
 #[cfg(unix)]
 #[test]
+fn exec_passes_the_registered_rust_toolchain_to_the_cargo_proxy() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let linked = root.join("local-sysroot");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(linked.join("bin")).unwrap();
+    write_fake_rustup(root, &project, "local-dev").expect("the unix fixture is always available");
+    let link = run_isolated(
+        root,
+        &[
+            "rust",
+            "toolchain",
+            "link",
+            "local-dev",
+            linked.to_str().unwrap(),
+        ],
+    );
+    assert!(link.status.success(), "{:?}", link);
+    std::fs::write(project.join("osdk.toml"), "[tools]\nrust = 'local-dev'\n").unwrap();
+    write_executable(
+        &root.join("data/cargo/bin/cargo"),
+        "#!/bin/sh\nprintf '%s|%s\\n' \"$RUSTUP_TOOLCHAIN\" \"$*\"\n",
+    );
+
+    let output = run_isolated_in_with_env(
+        root,
+        &project,
+        &["exec", "--", "cargo", "build", "--offline"],
+        &[("RUSTUP_TOOLCHAIN", "stable")],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "local-dev|build --offline\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_rust_repairs_a_completion_marker_without_a_toolchain() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let marker = root.join("installs/rust/1.98.0");
+    let cargo_home = root.join("data/cargo");
+    let toolchains = root.join("data/rustup/toolchains");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::create_dir_all(toolchains.join("1.98.0-decoy")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = '1.98.0'\n").unwrap();
+    write_executable(
+        &cargo_home.join("bin/rustup"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+[ "$*" = 'toolchain install 1.98.0 --profile minimal' ]
+bin="$RUSTUP_HOME/toolchains/1.98.0-{host}/bin"
+/bin/mkdir -p "$bin"
+printf '#!/bin/sh\nexit 0\n' > "$bin/rustc"
+printf '#!/bin/sh\nprintf "cargo 1.98.0\\n"\n' > "$bin/cargo"
+/bin/chmod +x "$bin/rustc" "$bin/cargo"
+printf '%s\n' "$*" > "$RUSTUP_HOME/install-called"
+"#
+        ),
+    );
+    write_executable(
+        &cargo_home.join("bin/cargo"),
+        &format!(
+            "#!/bin/sh\n[ \"$RUSTUP_TOOLCHAIN\" = '1.98.0' ] || exit 99\nexec \"$RUSTUP_HOME/toolchains/1.98.0-{host}/bin/cargo\" \"$@\"\n"
+        ),
+    );
+    let reshim = run_isolated(root, &["reshim"]);
+    assert!(reshim.status.success(), "{reshim:?}");
+    let shim = root.join("data/shims/cargo");
+    let run_shim = || {
+        let mut command = isolated_command(root, root, &shim);
+        command
+            .arg("--version")
+            .env("OSDK_OFFLINE", "true")
+            .env("RUSTUP_AUTO_INSTALL", "1");
+        run_with_timeout(command, ISOLATED_COMMAND_TIMEOUT)
+    };
+    let absent = run_shim();
+    assert_eq!(absent.status.code(), Some(1), "{absent:?}");
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("rust@1.98.0` is not installed"));
+    assert!(!root.join("data/rustup/install-called").exists());
+
+    let installed = run_isolated(
+        root,
+        &[
+            "--source",
+            "official",
+            "install",
+            "rust@1.98.0",
+            "-o",
+            "profile=minimal",
+        ],
+    );
+    assert!(installed.status.success(), "{installed:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("data/rustup/install-called")).unwrap(),
+        "toolchain install 1.98.0 --profile minimal\n"
+    );
+    assert!(marker.join(".osdk-complete").is_file());
+    let recovered = run_shim();
+    assert!(recovered.status.success(), "{recovered:?}");
+    assert_eq!(recovered.stdout, b"cargo 1.98.0\n");
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn install_rust_short_name_materializes_requested_components_and_targets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+    let marker = root.join("installs/rust/stable-gnu/.osdk-complete");
+    let rustfmt = toolchain.join("bin/rustfmt");
+    let target_std = toolchain.join("lib/rustlib/wasm32-unknown-unknown/lib/libstd.rlib");
+    write_executable(
+        &root.join("data/cargo/bin/rustup"),
+        &format!(
+            r#"#!/bin/sh
+set -eu
+root="$RUSTUP_HOME/toolchains/stable-{host}"
+rustlib="$root/lib/rustlib"
+/bin/mkdir -p "$RUSTUP_HOME"
+printf '%s\n' "$*" >> "$RUSTUP_HOME/install-calls"
+case "$*" in
+  'toolchain install stable --profile minimal')
+    /bin/mkdir -p "$root/bin" "$rustlib"
+    /bin/touch "$root/bin/rustc"
+    printf '[[components]]\npkg = "rustc"\ntarget = "{host}"\n' > "$rustlib/multirust-config.toml"
+    ;;
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$root/bin/rustc"
+    ;;
+  'toolchain install stable-gnu --profile minimal --component rustfmt --target wasm32-unknown-unknown')
+    /bin/sed -i 's/old-stable-commit/new-stable-commit/' "$root/bin/rustc"
+    /bin/touch "$RUSTUP_HOME/updated-compiler"
+    /bin/touch "$root/bin/rustfmt"
+    /bin/mkdir -p "$rustlib/wasm32-unknown-unknown/lib"
+    /bin/touch "$rustlib/wasm32-unknown-unknown/lib/libstd.rlib"
+    ;;
+  'component add rustfmt --toolchain stable-gnu')
+    if [ "${{INCOMPLETE_INSTALL:-}}" = 1 ]; then
+      exit 0
+    fi
+    /bin/touch "$root/bin/rustfmt"
+    printf '[[components]]\npkg = "rustfmt-preview"\ntarget = "{host}"\n' >> "$rustlib/multirust-config.toml"
+    printf '[renames.rustfmt]\nto = "rustfmt-preview"\n' > "$rustlib/multirust-channel-manifest.toml"
+    ;;
+  'target add wasm32-unknown-unknown --toolchain stable-gnu')
+    /bin/mkdir -p "$rustlib/wasm32-unknown-unknown/lib"
+    /bin/touch "$rustlib/wasm32-unknown-unknown/lib/libstd.rlib"
+    printf '[[components]]\npkg = "rust-std"\ntarget = "wasm32-unknown-unknown"\n' >> "$rustlib/multirust-config.toml"
+    ;;
+  *) exit 99 ;;
+esac
+"#
+        ),
+    );
+    let minimal = run_isolated(
+        root,
+        &[
+            "--source",
+            "official",
+            "install",
+            "rust@stable",
+            "-o",
+            "profile=minimal",
+        ],
+    );
+    assert!(minimal.status.success(), "{minimal:?}");
+    assert!(toolchain.join("bin/rustc").is_file());
+    assert!(!marker.exists());
+    assert!(!rustfmt.exists());
+    assert!(!target_std.exists());
+    write_executable(
+        &toolchain.join("bin/rustc"),
+        "#!/bin/sh\nprintf 'rustc 1.97.1 (old-stable-commit 2026-01-01)\\nbinary: rustc\\ncommit-hash: old-stable-commit\\n'\n",
+    );
+    let compiler_before = Command::new(toolchain.join("bin/rustc"))
+        .arg("-vV")
+        .output()
+        .unwrap();
+
+    let args = [
+        "--source",
+        "official",
+        "install",
+        "rust@stable-gnu",
+        "-o",
+        "profile=minimal",
+        "-o",
+        "components=rustfmt",
+        "-o",
+        "targets=wasm32-unknown-unknown",
+    ];
+    let incomplete = run_isolated_in_with_env(root, root, &args, &[("INCOMPLETE_INSTALL", "1")]);
+    assert!(!incomplete.status.success(), "{incomplete:?}");
+    assert!(!marker.exists());
+
+    let installed = run_isolated(root, &args);
+    assert!(installed.status.success(), "{installed:?}");
+    assert!(marker.is_file());
+    assert!(rustfmt.is_file());
+    assert!(target_std.is_file());
+    let compiler_after = Command::new(toolchain.join("bin/rustc"))
+        .arg("-vV")
+        .output()
+        .unwrap();
+    assert_eq!(compiler_after.stdout, compiler_before.stdout);
+    assert!(!root.join("data/rustup/updated-compiler").exists());
+    let calls = std::fs::read_to_string(root.join("data/rustup/install-calls")).unwrap();
+    assert!(
+        calls.contains("component add rustfmt --toolchain stable-gnu\n"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("target add wasm32-unknown-unknown --toolchain stable-gnu\n"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("toolchain install stable-gnu --profile minimal"),
+        "{calls}"
+    );
+
+    std::fs::remove_dir_all(root.join("installs/rust/stable")).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = 'stable'\n").unwrap();
+    let query = run_isolated(root, &["where", "rust"]);
+    assert!(query.status.success(), "{query:?}");
+    assert_eq!(
+        Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+        root.join("installs/rust/stable-gnu")
+    );
+
+    let offline = run_isolated_in_with_env(root, root, &args, &[("OSDK_OFFLINE", "true")]);
+    assert!(offline.status.success(), "{offline:?}");
+    assert!(
+        String::from_utf8_lossy(&offline.stdout).contains("already installed"),
+        "{offline:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn where_rust_resolves_project_aliases_like_exec() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    write_fake_rustup(root, &project, "local-dev").expect("the unix fixture is always available");
+    for name in ["local-dev", "dev"] {
+        let sysroot = root.join("sysroots").join(name);
+        write_executable(
+            &sysroot.join("bin/rustc"),
+            &format!("#!/bin/sh\nprintf '%s\\n' '{name}'\n"),
+        );
+        let output = run_isolated(
+            root,
+            &["rust", "toolchain", "link", name, sysroot.to_str().unwrap()],
+        );
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let aliases = "[alias.tools.rust]\nlocal-dev = 'dev'\nwork = 'dev'\n";
+    for selector in ["local-dev", "work", "asdf-fallback"] {
+        let config = if selector == "asdf-fallback" {
+            std::fs::write(
+                project.join(".tool-versions"),
+                "rust missing work local-dev\n",
+            )
+            .unwrap();
+            aliases.to_owned()
+        } else {
+            format!("[tools]\nrust = '{selector}'\n{aliases}")
+        };
+        std::fs::write(project.join("osdk.toml"), config).unwrap();
+
+        let query = run_isolated_in(root, &project, &["where", "rust"]);
+        assert!(query.status.success(), "{selector}: {query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            root.join("installs/rust/dev"),
+            "{selector}"
+        );
+        let run = run_isolated_in(root, &project, &["exec", "--", "rustc", "--version"]);
+        assert!(run.status.success(), "{selector}: {run:?}");
+        assert_eq!(run.stdout, b"dev\n", "{selector}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_rust_prefers_the_same_registered_name_as_where() {
+    for (ordinary_name, linked_name) in [("1.98.0", "v1.98.0"), ("stable", "latest")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fake_rustup(root, root, ordinary_name).expect("the unix fixture is always available");
+
+        let ordinary = root.join("installs/rust").join(ordinary_name);
+        std::fs::create_dir_all(&ordinary).unwrap();
+        std::fs::write(ordinary.join(".osdk-complete"), "").unwrap();
+        let toolchains = root.join("data/rustup/toolchains");
+        std::fs::create_dir_all(toolchains.join(ordinary_name).join("bin")).unwrap();
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nrust = '{ordinary_name}'\n"),
+        )
+        .unwrap();
+        let linked = root.join("linked-sysroot");
+        std::fs::create_dir_all(linked.join("bin")).unwrap();
+        let registered = run_isolated(
+            root,
+            &[
+                "rust",
+                "toolchain",
+                "link",
+                linked_name,
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert!(registered.status.success(), "{registered:?}");
+        std::os::unix::fs::symlink(&linked, toolchains.join(linked_name)).unwrap();
+
+        let selector = format!("rust@{linked_name}");
+        let registration = root.join("installs/rust").join(linked_name);
+        let query = run_isolated(root, &["where", &selector]);
+        assert!(query.status.success(), "{query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            registration
+        );
+        let removal = run_isolated(root, &["--yes", "uninstall", &selector]);
+        assert!(removal.status.success(), "{removal:?}");
+        assert!(!registration.exists());
+        assert!(ordinary.join(".osdk-complete").is_file());
+        assert!(linked.join("bin").is_dir());
+        let calls = std::fs::read_to_string(root.join("rustup-calls.log")).unwrap();
+        assert!(
+            calls.contains(&format!("|toolchain uninstall {linked_name}\n")),
+            "{calls}"
+        );
+        assert!(
+            !calls.contains(&format!("|toolchain uninstall {ordinary_name}\n")),
+            "{calls}"
+        );
+
+        let fallback = run_isolated(root, &["where", &selector]);
+        assert!(fallback.status.success(), "{fallback:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(fallback.stdout).unwrap().trim_end()),
+            ordinary
+        );
+    }
+}
+
+#[test]
+fn uninstall_rust_latest_without_an_install_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // No toolchain, no marker: the Latest branch must not print a success for a
+    // `stable` registration that does not exist.
+    for request in [
+        ["--yes", "uninstall", "rust@stable"],
+        ["--yes", "uninstall", "rust"],
+    ] {
+        let output = run_isolated(root, &request);
+        assert!(!output.status.success(), "{request:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("no installed rust version matches `stable`"),
+            "{request:?}: {output:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("uninstalled"),
+            "{request:?}: {output:?}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn uninstall_rust_latest_removes_the_registered_stable_toolchain() {
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    for request in [
+        vec!["--yes", "uninstall", "rust@stable"],
+        vec!["--yes", "uninstall", "rust"],
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+        std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+        // `toolchain_root_exists` only accepts a root whose rustc is a real file.
+        std::fs::write(toolchain.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+        let marker = root.join("installs/rust/stable-gnu");
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        write_executable(
+            &root.join("data/cargo/bin/rustup"),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RUSTUP_HOME/rustup-calls.log"
+case "$*" in
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$RUSTUP_HOME/toolchains/stable-{host}/bin/rustc"
+    ;;
+  'toolchain uninstall stable-gnu')
+    /bin/rm -rf "$RUSTUP_HOME/toolchains/stable-{host}"
+    ;;
+  *) exit 99 ;;
+esac
+"#
+            ),
+        );
+
+        // `where` and `uninstall` must resolve the same registration.
+        let query = run_isolated(root, &["where", "rust@stable"]);
+        assert!(query.status.success(), "{request:?}: {query:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(query.stdout).unwrap().trim_end()),
+            marker,
+            "{request:?}"
+        );
+
+        let removal = run_isolated(root, &request);
+        assert!(removal.status.success(), "{request:?}: {removal:?}");
+        assert!(!marker.exists(), "{request:?}");
+        assert!(!toolchain.exists(), "{request:?}");
+        let calls = std::fs::read_to_string(root.join("data/rustup/rustup-calls.log")).unwrap();
+        assert!(
+            calls.contains("toolchain uninstall stable-gnu\n"),
+            "{request:?}: {calls}"
+        );
+        assert!(
+            !calls.contains("toolchain uninstall stable\n"),
+            "{request:?}: {calls}"
+        );
+        let listed = run_isolated(root, &["list", "rust"]);
+        assert!(listed.status.success(), "{request:?}: {listed:?}");
+        assert!(
+            !String::from_utf8_lossy(&listed.stdout).contains("stable-gnu"),
+            "{request:?}: {listed:?}"
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn uninstall_rust_shared_root_cleanup_follows_the_rustup_result() {
+    let host = osdk_core::platform::Platform::current().llvm_triple();
+    let shared_names = [
+        "stable".to_string(),
+        "stable-gnu".to_string(),
+        format!("stable-{host}"),
+    ];
+    // Remove registrations only after rustup has removed the physical root.
+    for fail_uninstall in [false, true] {
+        for request in [
+            vec!["--yes", "uninstall", "rust@stable"],
+            vec!["--yes", "uninstall", "rust@stable-gnu"],
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let toolchain = root.join(format!("data/rustup/toolchains/stable-{host}"));
+            std::fs::create_dir_all(toolchain.join("bin")).unwrap();
+            std::fs::write(toolchain.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+            // Three ordinary registrations for the same physical root, the shape
+            // left by installing `stable` and then adding targets as `stable-gnu`.
+            for name in &shared_names {
+                let marker = root.join("installs/rust").join(name);
+                std::fs::create_dir_all(&marker).unwrap();
+                std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+            }
+            // An ordinary registration on a different root must survive.
+            let other_root = root.join(format!("data/rustup/toolchains/1.98.0-{host}"));
+            std::fs::create_dir_all(other_root.join("bin")).unwrap();
+            std::fs::write(other_root.join("bin/rustc"), "#!/bin/sh\nexit 0\n").unwrap();
+            let other_marker = root.join("installs/rust/1.98.0");
+            std::fs::create_dir_all(&other_marker).unwrap();
+            std::fs::write(other_marker.join(".osdk-complete"), "").unwrap();
+            // Linked registrations keep their literal identity, including when the
+            // linked directory has already vanished.
+            let linked_sysroot = root.join("sysroots/local-dev");
+            std::fs::create_dir_all(linked_sysroot.join("bin")).unwrap();
+            for (name, target) in [
+                ("local-dev", linked_sysroot.as_path()),
+                ("dangling", root.join("sysroots/gone").as_path()),
+            ] {
+                let marker = root.join("installs/rust").join(name);
+                std::fs::create_dir_all(&marker).unwrap();
+                std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+                std::fs::write(marker.join(".osdk-linked"), target.display().to_string()).unwrap();
+            }
+            let uninstall_case = if fail_uninstall {
+                "echo 'simulated rustup uninstall failure' >&2; exit 1".to_string()
+            } else {
+                format!("/bin/rm -rf \"$RUSTUP_HOME/toolchains/stable-{host}\"")
+            };
+            write_executable(
+                &root.join("data/cargo/bin/rustup"),
+                &format!(
+                    r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RUSTUP_HOME/rustup-calls.log"
+case "$*" in
+  'which --toolchain stable-gnu rustc')
+    [ "$RUSTUP_AUTO_INSTALL" = 0 ]
+    printf '%s\n' "$RUSTUP_HOME/toolchains/stable-{host}/bin/rustc"
+    ;;
+  'toolchain uninstall stable'|'toolchain uninstall stable-gnu'|'toolchain uninstall stable-{host}')
+    {uninstall_case}
+    ;;
+  *) exit 99 ;;
+esac
+"#
+                ),
+            );
+
+            let removal = run_isolated(root, &request);
+            // The CLI really drove the isolated rustup, not a real one on PATH.
+            let calls = std::fs::read_to_string(root.join("data/rustup/rustup-calls.log")).unwrap();
+            assert!(
+                calls
+                    .lines()
+                    .any(|line| line.starts_with("toolchain uninstall ")),
+                "{request:?} (fail={fail_uninstall}): rustup was never asked to uninstall: {calls}"
+            );
+
+            if fail_uninstall {
+                assert!(!removal.status.success(), "{request:?}: {removal:?}");
+                let stderr = String::from_utf8_lossy(&removal.stderr);
+                assert!(
+                    stderr.contains("simulated rustup uninstall failure"),
+                    "{request:?}: {removal:?}"
+                );
+                assert!(
+                    stderr.contains("toolchain uninstall"),
+                    "{request:?}: {removal:?}"
+                );
+                // The physical root and its compiler stay byte-for-byte intact.
+                assert!(toolchain.exists(), "{request:?}");
+                assert_eq!(
+                    std::fs::read_to_string(toolchain.join("bin/rustc")).unwrap(),
+                    "#!/bin/sh\nexit 0\n",
+                    "{request:?}"
+                );
+                // Every ordinary registration sharing the root is retained.
+                for name in &shared_names {
+                    let marker = root.join("installs/rust").join(name);
+                    assert!(
+                        marker.join(".osdk-complete").is_file(),
+                        "{request:?}: marker {name} was removed despite rustup failing"
+                    );
+                }
+                // The other root and its marker, and both linked identities, stay.
+                assert!(other_root.exists(), "{request:?}");
+                assert!(other_marker.join(".osdk-complete").is_file(), "{request:?}");
+                assert!(
+                    root.join("installs/rust/local-dev/.osdk-linked").is_file(),
+                    "{request:?}"
+                );
+                assert!(linked_sysroot.join("bin").is_dir(), "{request:?}");
+                assert!(
+                    root.join("installs/rust/dangling/.osdk-linked").is_file(),
+                    "{request:?}"
+                );
+
+                let listed = run_isolated(root, &["list", "rust"]);
+                assert!(listed.status.success(), "{request:?}: {listed:?}");
+                let listing = String::from_utf8_lossy(&listed.stdout);
+                for name in &shared_names {
+                    assert!(listing.contains(name), "{request:?}: {listing}");
+                }
+                assert!(listing.contains("1.98.0"), "{request:?}: {listing}");
+                assert!(listing.contains("local-dev"), "{request:?}: {listing}");
+                assert!(listing.contains("dangling"), "{request:?}: {listing}");
+
+                // The retained registrations still resolve to the untouched root.
+                let query = run_isolated(root, &["where", "rust@stable-gnu"]);
+                assert!(query.status.success(), "{request:?}: {query:?}");
+                let surviving = run_isolated(root, &["where", "rust@1.98.0"]);
+                assert!(surviving.status.success(), "{request:?}: {surviving:?}");
+                continue;
+            }
+
+            assert!(removal.status.success(), "{request:?}: {removal:?}");
+            // The physical root and every ordinary marker sharing it disappear.
+            assert!(!toolchain.exists(), "{request:?}");
+            for name in &shared_names {
+                assert!(
+                    !root.join("installs/rust").join(name).exists(),
+                    "{request:?}: marker {name} survived"
+                );
+            }
+            // The other root and its marker, and both linked identities, stay.
+            assert!(other_root.exists(), "{request:?}");
+            assert!(other_marker.join(".osdk-complete").is_file(), "{request:?}");
+            assert!(
+                root.join("installs/rust/local-dev/.osdk-linked").is_file(),
+                "{request:?}"
+            );
+            assert!(linked_sysroot.join("bin").is_dir(), "{request:?}");
+            assert!(
+                root.join("installs/rust/dangling/.osdk-linked").is_file(),
+                "{request:?}"
+            );
+
+            let listed = run_isolated(root, &["list", "rust"]);
+            assert!(listed.status.success(), "{request:?}: {listed:?}");
+            let listing = String::from_utf8_lossy(&listed.stdout);
+            assert!(!listing.contains("stable-gnu"), "{request:?}: {listing}");
+            assert!(
+                !listing.contains(&format!("stable-{host}")),
+                "{request:?}: {listing}"
+            );
+            assert!(listing.contains("1.98.0"), "{request:?}: {listing}");
+            assert!(listing.contains("local-dev"), "{request:?}: {listing}");
+            assert!(listing.contains("dangling"), "{request:?}: {listing}");
+
+            let query = run_isolated(root, &["where", "rust@stable-gnu"]);
+            assert!(!query.status.success(), "{request:?}: {query:?}");
+            let surviving = run_isolated(root, &["where", "rust@1.98.0"]);
+            assert!(surviving.status.success(), "{request:?}: {surviving:?}");
+        }
+    }
+}
+
+#[test]
+fn where_rust_does_not_substitute_another_linked_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for (name, missing) in [
+        ("dev", "local-dev"),
+        ("local-dev.1", "local-dev"),
+        ("endor-dev", "vendor-dev"),
+        ("1-dev", "v1-dev"),
+        ("1.98.0-local.1", "1.98.0-local"),
+    ] {
+        let sysroot = root.join("sysroots").join(name);
+        std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+        let marker = root.join("installs/rust").join(name);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(marker.join(".osdk-linked"), sysroot.to_str().unwrap()).unwrap();
+
+        let installed = run_isolated(root, &["where", &format!("rust@{name}")]);
+        assert!(installed.status.success(), "{name}: {installed:?}");
+        let selector = format!("rust@{missing}");
+        let output = run_isolated(root, &["where", &selector]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(&format!("{selector} is not installed")),
+            "{name}: {output:?}"
+        );
+    }
+    for selector in ["v1.98.0-local.1", "v1.98"] {
+        let output = run_isolated(root, &["where", &format!("rust@{selector}")]);
+        assert!(!output.status.success(), "{selector}: {output:?}");
+    }
+    let ordinary = root.join("installs/rust/1.98.0");
+    std::fs::create_dir_all(&ordinary).unwrap();
+    std::fs::write(ordinary.join(".osdk-complete"), "").unwrap();
+    std::fs::create_dir_all(root.join("data/rustup/toolchains/1.98.0")).unwrap();
+    for selector in ["v1.98.0", "v1.98"] {
+        let output = run_isolated(root, &["where", &format!("rust@{selector}")]);
+        assert!(output.status.success(), "{selector}: {output:?}");
+        assert_eq!(
+            Path::new(String::from_utf8(output.stdout).unwrap().trim_end()),
+            ordinary,
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_rust_does_not_substitute_another_linked_name() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let registered = "1.98.0-local.1";
+    let sysroot = root.join("sysroots").join(registered);
+    std::fs::create_dir_all(sysroot.join("bin")).unwrap();
+    let marker = root.join("installs/rust").join(registered);
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(marker.join(".osdk-linked"), sysroot.to_str().unwrap()).unwrap();
+
+    let removal = run_isolated(root, &["--yes", "uninstall", "rust@1.98.0-local"]);
+    assert!(!removal.status.success(), "{removal:?}");
+    assert!(
+        String::from_utf8_lossy(&removal.stderr)
+            .contains("no installed rust version matches `1.98.0-local`"),
+        "{removal:?}"
+    );
+    assert!(marker.join(".osdk-complete").is_file());
+    assert!(marker.join(".osdk-linked").is_file());
+
+    let residue = root.join("installs/rust/1.98.0-local");
+    std::fs::create_dir_all(&residue).unwrap();
+    std::fs::write(residue.join("partial-download"), "").unwrap();
+    let cleanup = run_isolated(root, &["--yes", "uninstall", "rust@1.98.0-local"]);
+    assert!(cleanup.status.success(), "{cleanup:?}");
+    assert!(!residue.exists());
+    assert!(marker.join(".osdk-complete").is_file());
+    assert!(marker.join(".osdk-linked").is_file());
+}
+
+#[cfg(unix)]
+#[test]
 fn locked_npm_installs_independently_and_launcher_uses_managed_node() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -8013,6 +10920,163 @@ fn exec_runs_with_exact_managed_tool_environment() {
     assert!(stdout.contains("node:hello"));
 }
 
+fn managed_rust_with_personal_cargo_home(root: &Path) -> PathBuf {
+    std::fs::write(root.join("osdk.toml"), "[tools]\nrust = '1.91.1'\n").unwrap();
+    let cargo_home = root.join("personal-cargo");
+    std::fs::create_dir(&cargo_home).unwrap();
+    std::fs::write(
+        cargo_home.join("config.toml"),
+        "[source.crates-io]\nreplace-with = 'personal'\n[source.personal]\ndirectory = 'vendor'\n",
+    )
+    .unwrap();
+    let marker = root.join("installs/rust/1.91.1");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), b"").unwrap();
+    let toolchain = root.join("data/rustup/toolchains/1.91.1/bin");
+    std::fs::create_dir_all(&toolchain).unwrap();
+    for name in ["cargo", "rustc"] {
+        let executable = toolchain.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(executable, b"fixture").unwrap();
+    }
+    cargo_home
+}
+
+#[test]
+fn exec_with_managed_rust_preserves_explicit_cargo_registry_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cargo_home = managed_rust_with_personal_cargo_home(root);
+    let binary = osdk();
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &[
+            "exec",
+            "--tool",
+            "rust@1.91.1",
+            "--",
+            binary.to_str().unwrap(),
+            "--offline",
+            "list-remote",
+            "cargo:fixture-tool",
+        ],
+        &[("CARGO_HOME", cargo_home.to_str().unwrap())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Cargo replacement requires a direct registry"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_with_managed_rust_preserves_cargo_home_through_an_interactive_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cargo_home = managed_rust_with_personal_cargo_home(root);
+    let project = root.join("osdk.toml");
+    std::fs::write(&project, "[tools]\nrust = '1.91.1'\n").unwrap();
+    let rc = root.join("bashrc");
+    std::fs::write(
+        &rc,
+        r#"eval "$("$FIXTURE_OSDK" hook-env --shell bash)"
+[[ ",$OSDK_MANAGED_ENV," == *,CARGO_HOME,* ]] || exit 91
+[[ "$CARGO_HOME" == "$OSDK_CACHE_DIR/pkg/cargo" ]] || exit 92
+[[ "$OSDK_ORIG_CARGO_HOME" == "$FIXTURE_CARGO_HOME" ]] || exit 93
+[[ "$OSDK_ORIG_CARGO_HOME_PRESENT" == 1 && "$OSDK_ORIG_CARGO_HOME_SET" == 1 ]] || exit 94
+"#,
+    )
+    .unwrap();
+    let binary = osdk();
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &[
+            "exec",
+            "--tool",
+            "rust@1.91.1",
+            "--",
+            "/bin/bash",
+            "--noprofile",
+            "--rcfile",
+            rc.to_str().unwrap(),
+            "-ic",
+            r#""$FIXTURE_OSDK" use cargo:fixture-tool@1.2.3"#,
+        ],
+        &[
+            ("CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FIXTURE_CARGO_HOME", cargo_home.to_str().unwrap()),
+            ("FIXTURE_OSDK", binary.to_str().unwrap()),
+            ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
+            ("HTTPS_PROXY", "http://127.0.0.1:1"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Cargo replacement requires a direct registry"),
+        "{:?}: {stderr}",
+        output.status
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_with_managed_rust_preserves_cargo_registry_without_hook_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cargo_home = managed_rust_with_personal_cargo_home(root);
+    let binary = osdk();
+    for format in ["json", "dotenv", "bash", "zsh", "fish", "powershell"] {
+        let output = run_isolated_in_with_env(
+            root,
+            root,
+            &["env", "--format", format],
+            &[("CARGO_HOME", cargo_home.to_str().unwrap())],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("OSDK_ORIG_CARGO_HOME"),
+            "{format}: {stdout}"
+        );
+        assert!(!stdout.contains("OSDK_ORIG_CARGO_HOME_SET"), "{stdout}");
+        assert!(!stdout.contains("OSDK_MANAGED_ENV"), "{stdout}");
+    }
+    let mut child = Command::new("/bin/bash");
+    child
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("USERPROFILE", root.join("home"))
+        .env("OSDK_DATA_DIR", root.join("data"))
+        .env("OSDK_CONFIG_DIR", root.join("config"))
+        .env("OSDK_CACHE_DIR", root.join("cache"))
+        .env("OSDK_INSTALL_DIR", root.join("installs"))
+        .env("OSDK_STORE_DIR", root.join("store"))
+        .env("CARGO_HOME", &cargo_home)
+        .env("FIXTURE_CARGO_HOME", &cargo_home)
+        .env("FIXTURE_OSDK", &binary)
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            r#"eval "$("$FIXTURE_OSDK" env --format bash)"
+[[ "$OSDK_ORIG_CARGO_HOME" == "$FIXTURE_CARGO_HOME" ]] || exit 93
+[[ -z "${OSDK_ORIG_CARGO_HOME_SET+x}" ]] || exit 94
+"$FIXTURE_OSDK" use cargo:fixture-tool@1.2.3"#,
+        ]);
+    let output = run_with_timeout(child, ISOLATED_COMMAND_TIMEOUT);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("Cargo replacement requires a direct registry"),
+        "{stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_uses_versioned_manager_native_caches_and_preserves_overrides() {
@@ -8391,6 +11455,72 @@ fn node_only_exec_provides_cache_for_bundled_npm() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let expected = temp.path().join("cache/pkg/npm").display().to_string();
     assert!(stdout.lines().any(|line| line == expected));
+}
+
+/// `exec --tool node@X` keeps that Node authoritative for `node`, yet lets a
+/// shared npm command win over the legacy copy left inside its directory.
+#[cfg(unix)]
+#[test]
+fn node_exec_prefers_shared_npm_commands_over_legacy_node_launchers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // This exercises child lookup. Exclude the optional runtime command from
+    // shim publication so the separate duplicate-shim check permits exec.
+    std::fs::write(
+        root.join("osdk.toml"),
+        "[settings.shims.tools.node]\nexclude = ['corepack']\n",
+    )
+    .unwrap();
+    let write = |path: &Path, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let node_bin = root.join("installs/node/20.0.0/bin");
+    write(&node_bin.join("node"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo SELECTED_NODE; else exec /bin/sh \"$@\"; fi\n");
+    write(
+        &node_bin.join("corepack"),
+        "#!/bin/sh\necho SELECTED_COREPACK\n",
+    );
+    write(&node_bin.join("probe-cmd"), "#!/bin/sh\necho LEGACY\n");
+    std::fs::write(root.join("installs/node/20.0.0/.osdk-complete"), b"").unwrap();
+    let shared = root.join("data/global/npm/bin");
+    write(
+        &shared.join("probe-cmd"),
+        "#!/usr/bin/env node\necho SHARED\n",
+    );
+    let probe = "printf '%s|%s|%s|%s\\n' \"$(node --version)\" \"$(corepack)\" \"$(command -v probe-cmd)\" \"$(probe-cmd)\"";
+    let run = || {
+        let output = run_isolated(
+            root,
+            &[
+                "--offline",
+                "exec",
+                "--tool",
+                "node@20.0.0",
+                "--",
+                "/bin/sh",
+                "-c",
+                probe,
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+    let expected = format!(
+        "SELECTED_NODE|SELECTED_COREPACK|{}|SHARED",
+        shared.join("probe-cmd").display()
+    );
+    assert_eq!(run(), expected);
+    write(&shared.join("corepack"), "#!/bin/sh\necho WRONG_COREPACK\n");
+    assert_eq!(run(), expected);
 }
 
 #[cfg(unix)]
@@ -13284,10 +16414,455 @@ fn doctor_reports_legacy_node_global_packages_and_shared_duplicates() {
         "agentbuddy@1.5.10",
         "other-cli@2.0.0",
         "--to-global",
+        "--keep-shared --package agentbuddy",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
     assert!(first.exists() && second.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_blocked_global_install_scripts_and_missing_bin() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    // Make the fake manager look like npm 12 so the diagnosis uses the
+    // version's allow-scripts policy instead of an older default.
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    // The postinstall would have created bin/cli.js; the script was blocked, so
+    // the declared bin target is missing.
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "blocked-cli@1.0.0",
+        "postinstall",
+        "did not allow them",
+        "--allow-scripts=blocked-cli",
+        "which is missing",
+        "bin/cli.js",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    // The package was installed; the diagnosis must not claim the install failed.
+    assert!(!text.contains("install failed"), "{text}");
+
+    // Positive control: an effective allow entry removes the policy warning,
+    // while the missing artifact stays visible.
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "allow-scripts=blocked-cli\n",
+    )
+    .unwrap();
+    let allowed = run_isolated(temp.path(), &["doctor"]);
+    let allowed_text = String::from_utf8_lossy(&allowed.stdout);
+    assert!(
+        !allowed_text.contains("did not allow them"),
+        "{allowed_text}"
+    );
+    assert!(allowed_text.contains("which is missing"), "{allowed_text}");
+
+    // ignore-scripts wins over the allow list, as npm itself documents.
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "allow-scripts=blocked-cli\nignore-scripts=true\n",
+    )
+    .unwrap();
+    let ignored = run_isolated(temp.path(), &["doctor"]);
+    let ignored_text = String::from_utf8_lossy(&ignored.stdout);
+    assert!(
+        ignored_text.contains("ignore-scripts is enabled"),
+        "{ignored_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_translates_global_script_states_reasons_and_sources() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    let package = temp
+        .path()
+        .join("data/global/npm/lib/node_modules/blocked-cli");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "blocked-cli", "version": "1.0.0",
+            "bin": { "missing": "missing.js", "shell": "shell.exe" },
+            "scripts": { "postinstall": "node install.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(package.join("shell.exe"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::create_dir_all(temp.path().join("home")).unwrap();
+    std::fs::write(temp.path().join("home/.npmrc"), "ignore-scripts=true\n").unwrap();
+    let output = run_isolated(temp.path(), &["--lang", "zh", "doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "已启用 ignore-scripts",
+        "该文件不存在",
+        "是以 .exe 命名的 shell 脚本",
+        "ignore-scripts 会覆盖所有放行规则",
+    ] {
+        assert!(text.contains(expected), "missing {expected}: {text}");
+    }
+    for english in [
+        "which is",
+        "该文件missing",
+        "ignore-scripts is enabled",
+        "manager default",
+        "overrides every allow entry",
+    ] {
+        assert!(!text.contains(english), "untranslated {english}: {text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_follows_a_user_npmrc_globalconfig_redirect() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    // npm 10 runs install scripts by default, so only an `ignore-scripts` read
+    // from the redirected global config can explain a blocked result.
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    let package = temp
+        .path()
+        .join("data/global/npm/lib/node_modules/redirected");
+    std::fs::create_dir_all(package.join("bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "redirected",
+            "version": "1.0.0",
+            "bin": { "redirected": "bin/cli.js" },
+            "scripts": { "postinstall": "node scripts/postinstall.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(package.join("bin/cli.js"), b"#!/usr/bin/env node\n").unwrap();
+
+    let custom = temp.path().join("custom-npmrc");
+    std::fs::write(&custom, "ignore-scripts=true\n").unwrap();
+    std::fs::create_dir_all(temp.path().join("home")).unwrap();
+    std::fs::write(
+        temp.path().join("home/.npmrc"),
+        "globalconfig=${CUSTOM_NPMRC}\n",
+    )
+    .unwrap();
+
+    let custom_value = custom.display().to_string();
+    let output = run_isolated_in_with_env(
+        temp.path(),
+        temp.path(),
+        &["doctor"],
+        &[("CUSTOM_NPMRC", custom_value.as_str())],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("redirected@1.0.0"), "{text}");
+    assert!(text.contains("ignore-scripts is enabled"), "{text}");
+
+    // Negative control: without the variable the placeholder cannot resolve, so
+    // the redirect is not silently treated as the default global config.
+    let unresolved = run_isolated(temp.path(), &["doctor"]);
+    let unresolved_text = String::from_utf8_lossy(&unresolved.stdout);
+    assert!(
+        !unresolved_text.contains("ignore-scripts is enabled"),
+        "{unresolved_text}"
+    );
+}
+
+#[cfg(unix)]
+fn write_fake_standalone_npm(root: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = root.join("installs/npm").join(version);
+    let bin = install.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    std::fs::write(
+        install.join("package.json"),
+        format!(r#"{{"name":"npm","version":"{version}"}}"#),
+    )
+    .unwrap();
+    let npm = bin.join("npm");
+    std::fs::write(&npm, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn write_blocked_global_package(root: &Path) {
+    let package = root.join("data/global/npm/lib/node_modules/blocked-cli");
+    std::fs::create_dir_all(package.join("bin")).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        serde_json::json!({
+            "name": "blocked-cli",
+            "version": "1.0.0",
+            "bin": { "blocked-cli": "bin/cli.js" },
+            "scripts": { "postinstall": "node scripts/postinstall.js" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // npm 12 qualifies the allow-scripts entry by resolved source.
+    std::fs::write(
+        package.parent().unwrap().join(".package-lock.json"),
+        serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": { "node_modules/blocked-cli": {
+                "version": "1.0.0",
+                "resolved": "https://registry.example.test/blocked-cli/-/blocked-cli-1.0.0.tgz"
+            }}
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_the_selected_node_npm_instead_of_an_unselected_standalone_npm() {
+    let temp = tempfile::tempdir().unwrap();
+    // The selected Node bundles npm 10, which runs install scripts by default.
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    // A newer standalone npm is installed but never selected. The shim would
+    // still run the Node-bundled copy, so doctor must not report npm 12's
+    // allow-scripts policy as if it were the current one.
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    // npm 10 allows scripts, so no policy warning may come from npm 12.
+    assert!(!text.contains("did not allow them"), "{text}");
+    assert!(!text.contains("--allow-scripts=blocked-cli"), "{text}");
+    // The missing artifact is still reported on its own.
+    assert!(text.contains("which is missing"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_an_explicitly_selected_standalone_npm_over_the_node_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"10.9.9"}"#,
+    )
+    .unwrap();
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\nnpm = \"12.1.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    // The shim runs the selected npm 12, so doctor must report its policy.
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    assert!(text.contains("did not allow them"), "{text}");
+    assert!(text.contains("--allow-scripts=blocked-cli"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_uses_a_selected_node_bundled_npm_12_over_an_older_standalone_npm() {
+    let temp = tempfile::tempdir().unwrap();
+    // Mirror of the previous case: the selected Node bundles npm 12, while an
+    // older standalone npm is installed but never selected. Doctor must follow
+    // the Node copy the shim would run and report npm 12's blocked policy.
+    write_fake_managed_npm(temp.path(), "20.0.0", "#!/bin/sh\nexit 0\n");
+    let npm_package = temp.path().join("installs/node/20.0.0/node_modules/npm");
+    std::fs::create_dir_all(&npm_package).unwrap();
+    std::fs::write(
+        npm_package.join("package.json"),
+        r#"{"name":"npm","version":"12.1.0"}"#,
+    )
+    .unwrap();
+    write_fake_standalone_npm(temp.path(), "10.9.9");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnode = \"20.0.0\"\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+    assert!(text.contains("did not allow them"), "{text}");
+    assert!(text.contains("--allow-scripts=blocked-cli"), "{text}");
+    assert!(!text.contains("installed but not selected"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_labels_an_unselected_installed_manager_as_a_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    // The shim may find host npm on the original PATH. Doctor must label
+    // this unselected managed policy without predicting the host result.
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(temp.path().join("config/config.toml"), "[tools]\n").unwrap();
+    write_blocked_global_package(temp.path());
+
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("installed but not selected"), "{text}");
+    assert!(text.contains("candidate policy only"), "{text}");
+    assert!(!text.contains("the shim would report"), "{text}");
+    assert!(text.contains("blocked-cli@1.0.0"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_system_npm_checks_its_native_prefix_instead_of_the_managed_prefix() {
+    use std::os::unix::fs::PermissionsExt;
+    for user_config in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let native = root.join("native");
+        std::fs::create_dir_all(native.join("bin")).unwrap();
+        let marker = root.join("executed-manager-or-node");
+        for (name, version) in [("npm", "12.1.0"), ("node", "v24.0.0")] {
+            let executable = native.join("bin").join(name);
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nprintf '%s' '{name}' >> '{}'\nprintf '{version}\\n'\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let metadata = native.join("lib/node_modules/npm");
+        std::fs::create_dir_all(&metadata).unwrap();
+        std::fs::write(
+            metadata.join("package.json"),
+            r#"{"name":"npm","version":"12.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(
+            root.join("config/config.toml"),
+            "[settings.precedence]\ntool_order=['system','osdk']\n",
+        )
+        .unwrap();
+        write_blocked_global_package(root);
+        let prefix = root.join("different native prefix");
+        let package = prefix.join("lib/node_modules/native-only");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(package.join("package.json"), r#"{"name":"native-only","version":"1.0.0","scripts":{"postinstall":"exit 0"},"bin":{"native-only":"bin/cli.js"}}"#).unwrap();
+        std::fs::write(package.join("bin/cli.js"), "console.log('READY')").unwrap();
+        std::fs::write(prefix.join("lib/node_modules/.package-lock.json"), r#"{"packages":{"node_modules/native-only":{"name":"native-only","version":"1.0.0","resolved":"https://registry.npmjs.org/native-only/-/native-only-1.0.0.tgz"}}}"#).unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".npmrc"),
+            if user_config {
+                format!("prefix={}\n", prefix.display())
+            } else {
+                String::new()
+            },
+        )
+        .unwrap();
+        let path = format!("{}:/usr/bin:/bin", native.join("bin").display());
+        let prefix_text = prefix.display().to_string();
+        let mut env = vec![("PATH", path.as_str())];
+        if !user_config {
+            env.push(("npm_config_prefix", prefix_text.as_str()));
+        }
+        let output = run_isolated_in_with_env(root, root, &["doctor"], &env);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!marker.exists(), "doctor executed a host tool");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("native-only@1.0.0"), "{text}");
+        assert!(text.contains("did not allow them"), "{text}");
+        assert!(!text.contains("blocked-cli@1.0.0"), "{text}");
+    }
 }
 
 #[cfg(unix)]
@@ -13327,6 +16902,10 @@ fn shared_node_migration_plans_duplicates_without_changing_packages() {
     );
     assert!(
         text.contains("\n    select Node: --package agentbuddy\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("keep shared: --keep-shared --package agentbuddy"),
         "{text}"
     );
     assert!(!text.contains(&*source.to_string_lossy()), "{text}");
@@ -13521,6 +17100,256 @@ fi
     )
     .unwrap();
     (source, shared)
+}
+
+fn keep_shared_launchers(prefix: &Path, name: &str, target: &str) -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let launcher = prefix.join("bin").join(name);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(Path::new("..").join(target), &launcher).unwrap();
+        vec![launcher]
+    }
+    #[cfg(windows)]
+    {
+        let cmd = prefix.join(format!("{name}.cmd"));
+        let sh = prefix.join(name);
+        let ps1 = prefix.join(format!("{name}.ps1"));
+        let windows_target = target.replace('/', "\\");
+        std::fs::write(
+            &cmd,
+            format!(
+                "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nnode \"%dp0%\\{windows_target}\" %*\r\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &sh,
+            format!("#!/bin/sh\nexec node \"$basedir/{target}\" \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            &ps1,
+            format!("#!/usr/bin/env pwsh\n& \"node$exe\" \"$basedir/{target}\" $args\n"),
+        )
+        .unwrap();
+        vec![cmd, sh, ps1]
+    }
+}
+
+fn keep_shared_launcher_contents(launchers: &[PathBuf]) -> Vec<Vec<u8>> {
+    launchers
+        .iter()
+        .map(|launcher| {
+            if launcher.is_symlink() {
+                std::fs::read_link(launcher)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .to_vec()
+            } else {
+                std::fs::read(launcher).unwrap()
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn shared_node_migration_keep_shared_only_cleans_owned_legacy_entries() {
+    use osdk_core::store::dirlink;
+
+    let modules = if cfg!(windows) {
+        "node_modules"
+    } else {
+        "lib/node_modules"
+    };
+    for problem in [
+        "",
+        "missing shared",
+        "same version",
+        "unowned shared",
+        "unowned legacy",
+        "missing package",
+        "linked package",
+        "unselected alias",
+        "unrelated shim",
+    ] {
+        let temp = tempfile::Builder::new()
+            .prefix("Node 迁移 ")
+            .tempdir()
+            .unwrap();
+        let root = temp.path();
+        let old = write_legacy_global_package(root, "20.0.0", "agentbuddy", "1.7.11");
+        add_npm_install_script(&old);
+        let other_version = write_legacy_global_package(root, "22.0.0", "agentbuddy", "1.7.11");
+        let other_package = write_legacy_global_package(root, "20.0.0", "other-cli", "2.0.0");
+        let old_prefix = root.join("installs/node/20.0.0");
+        let npm = if cfg!(windows) {
+            old_prefix.join("npm.cmd")
+        } else {
+            old_prefix.join("bin/npm")
+        };
+        std::fs::create_dir_all(npm.parent().unwrap()).unwrap();
+        std::fs::write(npm, "exit 99").unwrap();
+
+        let target = format!("{modules}/agentbuddy/bin/cli.js");
+        let other_target = format!("{modules}/other-cli/bin/cli.js");
+        let old_bins = keep_shared_launchers(
+            &old_prefix,
+            "agentbuddy",
+            if problem == "unowned legacy" {
+                &other_target
+            } else {
+                &target
+            },
+        );
+        let other_bins = keep_shared_launchers(&old_prefix, "other-cli", &other_target);
+
+        let shared_prefix = root.join("data/global/npm");
+        let shared_modules = shared_prefix.join(modules);
+        let shared = shared_modules.join("agentbuddy");
+        let cli = shared.join("bin/cli.js");
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        let manifest = serde_json::json!({
+            "name": "agentbuddy",
+            "version": if problem == "same version" { "1.7.11" } else { "2.14.0" },
+            "bin": {"agentbuddy": "bin/cli.js"},
+            "scripts": {"postinstall": "exit 99"},
+        })
+        .to_string();
+        std::fs::write(shared.join("package.json"), &manifest).unwrap();
+        std::fs::write(&cli, "shared fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let external = root.join("local project");
+        std::fs::create_dir_all(external.join("bin")).unwrap();
+        std::fs::write(
+            external.join("package.json"),
+            r#"{"name":"local-cli","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let external_target = external.join("bin/cli.js");
+        std::fs::write(&external_target, "original local project").unwrap();
+        let external_link = shared_modules.join("linked");
+        dirlink::create(&external, &external_link).unwrap();
+        if problem == "linked package" {
+            dirlink::create(&external, &old_prefix.join(modules).join("linked")).unwrap();
+        }
+        if problem == "unselected alias" {
+            dirlink::create(&old, &old_prefix.join(modules).join("another-name")).unwrap();
+        }
+        let shared_bins = match problem {
+            "missing shared" => Vec::new(),
+            "unowned shared" => keep_shared_launchers(
+                &shared_prefix,
+                "agentbuddy",
+                &format!("{modules}/linked/bin/cli.js"),
+            ),
+            _ => keep_shared_launchers(&shared_prefix, "agentbuddy", &target),
+        };
+
+        let shim = root
+            .join("data/bin")
+            .join(format!("osdk-shim{}", std::env::consts::EXE_SUFFIX));
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        std::fs::write(shim, "fixture shim").unwrap();
+        let command_shim = root.join("data/shims/agentbuddy");
+        if problem == "unrelated shim" {
+            std::fs::create_dir_all(command_shim.parent().unwrap()).unwrap();
+            std::fs::write(&command_shim, "unrelated").unwrap();
+        }
+        let name = match problem {
+            "linked package" => "linked",
+            "missing package" => "missing",
+            _ => "agentbuddy",
+        };
+        let args = [
+            "node",
+            "migrate-packages",
+            "--from",
+            "20.0.0",
+            "--to-global",
+            "--keep-shared",
+            "--package",
+            name,
+        ];
+
+        let old_contents = keep_shared_launcher_contents(&old_bins);
+        let shared_contents = keep_shared_launcher_contents(&shared_bins);
+        let other_contents = keep_shared_launcher_contents(&other_bins);
+        let preview = run_isolated(root, &args);
+        let good = matches!(problem, "" | "same version");
+        assert_eq!(
+            preview.status.success(),
+            good || problem == "unrelated shim",
+            "{problem}: {preview:?}"
+        );
+        assert!(old.exists(), "{problem}");
+        assert_eq!(keep_shared_launcher_contents(&old_bins), old_contents);
+        assert_eq!(keep_shared_launcher_contents(&shared_bins), shared_contents);
+        if good {
+            assert!(String::from_utf8_lossy(&preview.stdout).contains("keep agentbuddy@"));
+        }
+
+        let output = run_isolated(root, &[args.as_slice(), &["--apply"]].concat());
+        assert_eq!(output.status.success(), good, "{problem}: {output:?}");
+        assert_eq!(old.exists(), !good, "{problem}");
+        if good {
+            assert!(old_bins.iter().all(|bin| bin.symlink_metadata().is_err()));
+            assert!(command_shim.is_file());
+            #[cfg(windows)]
+            assert!(command_shim.with_extension("cmd").is_file());
+        } else {
+            assert_eq!(keep_shared_launcher_contents(&old_bins), old_contents);
+        }
+        assert_eq!(
+            std::fs::read_to_string(shared.join("package.json")).unwrap(),
+            manifest
+        );
+        assert_eq!(std::fs::read_to_string(cli).unwrap(), "shared fixture");
+        assert_eq!(keep_shared_launcher_contents(&shared_bins), shared_contents);
+        assert_eq!(keep_shared_launcher_contents(&other_bins), other_contents);
+        assert!(other_version.exists() && other_package.exists());
+        assert!(dirlink::exists(&external_link));
+        assert_eq!(
+            std::fs::read_to_string(external_target).unwrap(),
+            "original local project"
+        );
+        if problem == "unrelated shim" {
+            assert_eq!(std::fs::read_to_string(&command_shim).unwrap(), "unrelated");
+        }
+    }
+}
+
+#[test]
+fn shared_node_migration_keep_shared_requires_names_and_excludes_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = [
+        "node",
+        "migrate-packages",
+        "--from",
+        "24.18.1",
+        "--keep-shared",
+    ];
+    for (args, expected) in [
+        (vec!["--to-global"], "--package"),
+        (vec!["--to", "22.0.0"], "--to-global"),
+        (
+            vec!["--to-global", "--package", "example", "--allow-scripts"],
+            "--allow-scripts",
+        ),
+    ] {
+        let result = run_isolated(temp.path(), &[base.as_slice(), &args].concat());
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{result:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -13960,4 +17789,27 @@ fn reshim_reports_all_conflict_paths_and_still_rebuilds_unrelated_commands() {
             "published conflict {name}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_replace_a_missing_selected_npm_with_an_installed_version() {
+    let temp = tempfile::tempdir().unwrap();
+    write_fake_standalone_npm(temp.path(), "12.1.0");
+    std::fs::create_dir_all(temp.path().join("config")).unwrap();
+    std::fs::write(
+        temp.path().join("config/config.toml"),
+        "[tools]\nnpm='8.19.4'\n",
+    )
+    .unwrap();
+    write_blocked_global_package(temp.path());
+    let output = run_isolated(temp.path(), &["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("did not allow them"), "{text}");
+    assert!(!text.contains("--allow-scripts=blocked-cli"), "{text}");
 }

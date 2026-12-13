@@ -418,7 +418,19 @@ pub fn env(app: &App, format: crate::cli::EnvFormat) -> Result<()> {
     use crate::cli::EnvFormat;
     use osdk_core::activate::Shell;
     let cwd = std::env::current_dir()?;
-    let delta = project_environment(app, &cwd)?;
+    let mut delta = project_environment(app, &cwd)?;
+    if delta.set_vars.contains_key("CARGO_HOME") {
+        if let Some(home) =
+            osdk_core::backend::cargo_package::user_cargo_home_override(&app.ctx, |key| {
+                std::env::var_os(key)
+            })
+        {
+            delta.set_vars.insert(
+                "OSDK_ORIG_CARGO_HOME".into(),
+                home.to_string_lossy().into_owned(),
+            );
+        }
+    }
     let shell = match format {
         EnvFormat::Bash => Some(Shell::Bash),
         EnvFormat::Zsh => Some(Shell::Zsh),
@@ -490,10 +502,56 @@ pub(crate) fn task_environment(
         )));
     }
     warn_missing_tools(cwd, &missing);
+    let mut set_vars = delta.set_vars;
+    if set_vars.contains_key("CARGO_HOME") {
+        capture_original_cargo_home(
+            &mut set_vars,
+            std::env::var_os("CARGO_HOME"),
+            std::env::var_os("OSDK_ORIG_CARGO_HOME_SET").is_some(),
+        );
+    }
     Ok(osdk_core::tasks::runner::TaskEnv {
         path_prepend: delta.path_prepend,
-        set_vars: delta.set_vars,
+        set_vars,
     })
+}
+
+/// Record the caller's Cargo home before the task environment points
+/// `CARGO_HOME` somewhere else.
+///
+/// A task runs with osdk's managed Cargo home, so a source or credential the
+/// contributor configured in their own home would otherwise be invisible to
+/// both Cargo and `scripts/cargo-source.py`. The shell hook already uses this
+/// `OSDK_ORIG_<key>_{PRESENT,SET}` bookkeeping; tasks need the same snapshot.
+/// A caller with no `CARGO_HOME` records `PRESENT=0`, which lets the helper fall
+/// back to the platform default (`~/.cargo`). A caller that already had the
+/// managed home (the Action exports it, a CI step set it) records that path: it
+/// is the caller's effective home, and `prepare` populated it.
+fn capture_original_cargo_home(
+    set_vars: &mut std::collections::BTreeMap<String, String>,
+    original: Option<std::ffi::OsString>,
+    already_recorded: bool,
+) {
+    if already_recorded {
+        // An active hook already saved the caller's value; the child inherits it.
+        return;
+    }
+    let original = original
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    match original {
+        Some(path) => {
+            set_vars.insert(
+                "OSDK_ORIG_CARGO_HOME".to_string(),
+                path.to_string_lossy().into_owned(),
+            );
+            set_vars.insert("OSDK_ORIG_CARGO_HOME_PRESENT".to_string(), "1".into());
+        }
+        None => {
+            set_vars.insert("OSDK_ORIG_CARGO_HOME_PRESENT".to_string(), "0".into());
+        }
+    }
+    set_vars.insert("OSDK_ORIG_CARGO_HOME_SET".to_string(), "1".into());
 }
 
 /// The first missing tool a task declared in `tools`, which unlike any other
@@ -935,31 +993,6 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             description,
             depends,
         } => {
-            // Validate before writing: a config that will not load is worse
-            // than a rejected command, because the next osdk invocation fails
-            // on something the user did not type.
-            let mut probe = osdk_core::tasks::TaskSet::default();
-            let mut entries = std::collections::BTreeMap::new();
-            let spec = if run.len() == 1 {
-                osdk_core::tasks::RunSpec::One(run[0].clone())
-            } else {
-                osdk_core::tasks::RunSpec::Many(
-                    run.iter()
-                        .map(|command| osdk_core::tasks::RunStep::Simple(command.clone()))
-                        .collect(),
-                )
-            };
-            entries.insert(
-                name.clone(),
-                osdk_core::tasks::TaskEntry::Full(Box::new(osdk_core::tasks::TaskDef {
-                    run: Some(spec),
-                    description: description.clone(),
-                    depends: depends.clone(),
-                    ..Default::default()
-                })),
-            );
-            probe.apply(entries)?;
-
             let path = crate::config_edit::set_project_task(
                 &name,
                 &run,
@@ -1652,6 +1685,14 @@ pub fn doctor(app: &App, verify: bool, tool: Option<String>) -> Result<()> {
     println!("  backends     : {}", app.registry.ids().join(", "));
     doctor_proxy_section();
     super::npm_migration::doctor_node_globals(app)?;
+    // Global install-script diagnosis is advisory: a broken package or an
+    // unreadable receipt must not hide the rest of the doctor output.
+    if let Err(error) = super::npm_migration::doctor_global_scripts(app) {
+        println!(
+            "  {}",
+            t!("doctor.global_scripts_failed", error = format!("{error:#}"))
+        );
+    }
     if verify {
         doctor_verify(app, tool.as_deref())?;
     }
@@ -1870,5 +1911,60 @@ mod tests {
             first_required_missing(&absent, &[request("conda:lz4-c")]),
             Some(&absent[0])
         );
+    }
+
+    fn task_vars() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([("CARGO_HOME".to_string(), "/managed/cargo".to_string())])
+    }
+
+    #[test]
+    fn captures_an_explicit_cargo_home_before_the_task_overrides_it() {
+        let mut vars = task_vars();
+        capture_original_cargo_home(
+            &mut vars,
+            Some(std::ffi::OsString::from("/company/cargo")),
+            false,
+        );
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME"], "/company/cargo");
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME_PRESENT"], "1");
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME_SET"], "1");
+        assert_eq!(vars["CARGO_HOME"], "/managed/cargo");
+    }
+
+    #[test]
+    fn an_unset_cargo_home_is_recorded_as_absent() {
+        let mut vars = task_vars();
+        capture_original_cargo_home(&mut vars, None, false);
+        assert!(!vars.contains_key("OSDK_ORIG_CARGO_HOME"));
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME_PRESENT"], "0");
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME_SET"], "1");
+    }
+
+    #[test]
+    fn a_caller_that_already_had_the_managed_home_keeps_it_as_the_original() {
+        // CI: the Action exports CARGO_HOME at osdk's home before the task runs.
+        // That is the caller's effective home, and `prepare` wrote the selection
+        // there, so the helper must keep reading it rather than fall back to
+        // `~/.cargo`.
+        let mut vars = task_vars();
+        capture_original_cargo_home(
+            &mut vars,
+            Some(std::ffi::OsString::from("/managed/cargo")),
+            false,
+        );
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME"], "/managed/cargo");
+        assert_eq!(vars["OSDK_ORIG_CARGO_HOME_PRESENT"], "1");
+    }
+
+    #[test]
+    fn an_active_hook_snapshot_is_kept() {
+        let mut vars = task_vars();
+        capture_original_cargo_home(
+            &mut vars,
+            Some(std::ffi::OsString::from("/company/cargo")),
+            true,
+        );
+        assert!(!vars.contains_key("OSDK_ORIG_CARGO_HOME_SET"));
+        assert_eq!(vars["CARGO_HOME"], "/managed/cargo");
     }
 }

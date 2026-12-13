@@ -7,10 +7,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # .cargo/config.toml points crates.io at a mirror that is fast for contributors in China. From the
-  # hosted runners it sometimes stops answering for a minute or two, and cargo's default of 3 retries
-  # (30 seconds each) then fails the job on a download. The source replacement itself cannot be
-  # overridden from the environment, so give the mirror more tries.
+  # Transient network failures on a hosted runner used to fail a download after Cargo's default of
+  # three retries. Each job now picks a working source once, before its first download, but a mirror
+  # that starts flapping later still depends on these retries.
   CARGO_NET_RETRY: "10"
   # Fail the build on warnings so clippy/rustc lints stay clean.
   RUSTFLAGS: -D warnings
@@ -21,9 +20,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 rustfmt
+      - name: Install Rust through the checked-out Action
+        uses: ./
         with:
-          components: rustfmt
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-rustfmt-v1
+          install-tools: true
+          install-deps: false
       - run: cargo fmt --all --check
       - name: live smoke harness
         run: ./scripts/test-live-smoke.sh
@@ -34,10 +40,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.91.1
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.91.1 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.91.1-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      # Resolve rustup beside the minimal project. In the checkout the
+      # bootstrap shim would select the repository's newer Rust toolchain.
+      - name: Export the minimum toolchain for the cache and build
+        working-directory: ${{ runner.temp }}/osdk-tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo=$(rustup which --toolchain 1.91.1 cargo)
+          bin=$(dirname "$cargo")
+          "$bin/rustc" --version | grep -E '^rustc 1[.]91[.]1 '
+          echo "$bin" >> "$GITHUB_PATH"
+          echo "MSRV_CARGO=$cargo" >> "$GITHUB_ENV"
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: check minimum supported Rust version
-        run: cargo check --locked --workspace
+        run: python scripts/cargo-source.py run --cargo "$MSRV_CARGO" -- check --locked --workspace
 
   installers:
     name: installer smoke (${{ matrix.os }})
@@ -140,7 +170,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: interactive prompt through native PTY
         run: >-
@@ -158,9 +200,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 clippy "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
         with:
-          components: clippy
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-clippy-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: install Fish for execution regressions
         if: runner.os == 'Linux'
@@ -169,21 +221,35 @@ jobs:
         run: cargo clippy --workspace --all-targets
       - name: test
         run: python scripts/test-workspace.py
+      # Same command as the registered `cargo-source-check` task, so the local
+      # gate and this job run the same set. Selection is mocked in the suite:
+      # this gate checks the helper's parsing and process wiring, not that a
+      # live mirror is reachable. The suite itself fails when zero tests ran, so
+      # a renamed or ignored module cannot turn this step green by exiting 0.
+      - name: cargo source selection regression
+        shell: bash
+        run: python scripts/test-cargo-source.py
+      # The suite above stays read-only on Windows: it never rewrites a
+      # contributor's daily osdk config. This dedicated step runs the
+      # write-through case in the disposable runner profile. Clear the Action's
+      # explicit config only at this runner boundary, then call the registered
+      # strict task; the task supplies its opt-in and fails if the check skips.
+      - name: cargo source default-config write check
+        if: runner.os == 'Windows'
+        shell: bash
         env:
-          # Only the generic github: backend needs this. Current tests use local
-          # fixture servers and do not require network access.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          unset OSDK_CONFIG_DIR
+          osdk run cargo-source-windows-config
+      # Keep the Action's tool directories for the task runner. The test
+      # creates a fresh SDK root for each Node installation and migration.
       - name: real npm rollback for Node migration
         if: runner.os == 'Linux'
         timeout-minutes: 10
         shell: bash
         env:
           HOME: ${{ runner.temp }}/node-migration-home
-          OSDK_CONFIG_DIR: ${{ runner.temp }}/node-migration-config
-          OSDK_DATA_DIR: ${{ runner.temp }}/node-migration-data
-          OSDK_CACHE_DIR: ${{ runner.temp }}/node-migration-cache
-          OSDK_STORE_DIR: ${{ runner.temp }}/node-migration-store
-          OSDK_INSTALL_DIR: ${{ runner.temp }}/node-migration-installs
           OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
         run: |
           mkdir -p "$HOME"
@@ -198,9 +264,9 @@ jobs:
       - name: build windows runtime binaries
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}\osdk-ci-target
-        run: cargo build --locked --workspace --bins
+        # Reuse Cargo's test artifacts. The smoke still runs in a fresh SDK,
+        # Cargo home and target directory, with binaries built from this SHA.
+        run: cargo build --locked --workspace --bins --target-dir target
       - name: windows runtime matrix
         if: runner.os == 'Windows'
         timeout-minutes: 20
@@ -216,7 +282,7 @@ jobs:
           CARGO_HOME: ${{ runner.temp }}\osdk-ci-cargo
           RUSTUP_HOME: ${{ runner.temp }}\osdk-ci-rustup
           CARGO_TARGET_DIR: ${{ runner.temp }}\osdk-ci-target
-        run: ./scripts/windows-runtime-smoke.ps1 -BinDir "$env:CARGO_TARGET_DIR\debug"
+        run: ./scripts/windows-runtime-smoke.ps1 -BinDir "$env:GITHUB_WORKSPACE\target\debug"
 
   pypi-native-install:
     name: real pip/uv native source installs
@@ -224,11 +290,23 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
-      - uses: Swatinem/rust-cache@v2
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-pypi-v1
+          install-tools: true
+          install-deps: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
+      - uses: Swatinem/rust-cache@v2
       - name: install real uv oracle
         run: python -m pip install uv==0.13.1
       - name: build task runner
@@ -243,11 +321,6 @@ jobs:
           export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
           export HOME="$RUNNER_TEMP/pypi-native-home"
-          export OSDK_DATA_DIR="$RUNNER_TEMP/pypi-native-data"
-          export OSDK_CACHE_DIR="$RUNNER_TEMP/pypi-native-cache"
-          export OSDK_CONFIG_DIR="$RUNNER_TEMP/pypi-native-config"
-          export OSDK_STORE_DIR="$RUNNER_TEMP/pypi-native-store"
-          export OSDK_INSTALL_DIR="$RUNNER_TEMP/pypi-native-installs"
           export OSDK_TRUSTED_CONFIG_PATHS="$GITHUB_WORKSPACE"
           mkdir -p "$HOME"
           ./target/debug/osdk run pypi-native-install -- \
@@ -259,6 +332,82 @@ jobs:
           name: pypi-native-install
           path: ${{ runner.temp }}/pypi-native-install.json
 
+  conda-metapackage-commands:
+    name: real conda metapackage component commands
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
+      - uses: Swatinem/rust-cache@v2
+      - name: build task runner
+        run: cargo build --locked -p osdk-cli
+      # The task is the single source of truth for the check: it builds the
+      # current binaries, solves the real conda-forge packages, and drives the
+      # shim chain. Do not copy its commands here. The default `both` run also
+      # includes the offline `fixture` group, which serves a local channel and
+      # executes the generated shims directly, so the uploaded artifacts carry
+      # the non-executable-bin, reverse-order, control and Known(empty) evidence.
+      # Only the Python scenarios change OSDK_* roots. The outer task's
+      # build dependency needs the Rust and Python installed by the Action.
+      - name: run registered real conda task
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-metapackage-home
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --artifacts "$RUNNER_TEMP/conda-metapackage-artifacts"
+      # The legacy group installs with the pinned pre-fix release (the script
+      # downloads and checksums it), swaps in the current binaries, and proves
+      # a forced reinstall updates the same prefix while keeping expose/exclude.
+      - name: run registered legacy reinstall group
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-legacy-home
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --group legacy \
+            --artifacts "$RUNNER_TEMP/conda-legacy-artifacts"
+      # The scope group installs globally with non-empty channels/with, puts a
+      # different `with` in a project, and proves the documented shorthand
+      # reinstall lands in another prefix. Carrying the original options
+      # explicitly must reuse the original prefix and keep the project's own
+      # prefix untouched.
+      - name: run registered legacy scope group
+        shell: bash
+        env:
+          HOME: ${{ runner.temp }}/conda-legacy-scope-home
+          OSDK_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+        run: |
+          mkdir -p "$HOME"
+          ./target/debug/osdk run conda-metapackage-commands -- \
+            --group legacy-scope \
+            --artifacts "$RUNNER_TEMP/conda-legacy-scope-artifacts"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: conda-metapackage-commands
+          path: |
+            ${{ runner.temp }}/conda-metapackage-artifacts
+            ${{ runner.temp }}/conda-legacy-artifacts
+            ${{ runner.temp }}/conda-legacy-scope-artifacts
+
   # Explicit Windows cross-checks from Linux. Clippy guards every cfg path,
   # while Wine executes the Windows GNU test binaries against Win32 APIs even
   # before the native Windows/MSVC runner finishes.
@@ -266,10 +415,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 clippy x86_64-pc-windows-gnu 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
         with:
-          components: clippy
-          targets: x86_64-pc-windows-gnu
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-clippy-windows-gnu-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: refresh mingw package index
         timeout-minutes: 5
@@ -311,9 +469,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" x86_64-unknown-linux-musl 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
         with:
-          targets: x86_64-unknown-linux-musl
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-musl-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: install musl linker
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -341,7 +509,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: ci-rust-1.98.0-python-3.12-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
       - name: exercise native container contracts
         run: ./scripts/container-smoke.sh

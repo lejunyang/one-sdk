@@ -62,6 +62,27 @@ SJTU is deliberately excluded: `mirror.sjtu.edu.cn` refuses connections and
 `mirrors.sjtug.sjtu.edu.cn` 404s for anaconda paths, so listing it would only
 spend a probe timeout before failing over.
 
+### Native channel configuration
+
+Conda's system, user, and environment files are loaded in order, with `CONDARC`
+last. Later `channel_alias` values replace earlier ones. `custom_channels` merges
+by channel name, with later values winning for duplicate keys. File `channels`
+does not select tools; only alias/default/custom activates native routing.
+Default lists merge and deduplicate with later entries first. Environment values
+then override scalars and merge lists/maps. `CONDA_CHANNELS` alone does not
+activate native routing; once active it selects channels below tool options.
+Named channels fall back to `https://conda.anaconda.org` only when they are absent
+from `custom_channels` and no `channel_alias` is configured. YAML fragments are
+filename-sorted.
+Related merge directives warn without blocking; unrelated keys and quoted text
+are ignored. Advanced routing such as migrations still fails explicitly.
+Tests inject search roots and environment to isolate system configuration.
+
+Resolved native channel URLs go into a single solve, bypassing built-in source
+probes. Downloads use the URLs from that solve without mirror rewriting. With
+no native declaration, shard-aware metadata fallback and ranked artifact
+mirrors still apply.
+
 ## Install identity when a prefix is N packages
 
 The dynamic install contract is written around one downloaded artifact and wants
@@ -82,6 +103,12 @@ Because the digest is knowable only after solving, every path that needs the
 prefix *without* solving (`bin_paths`, `uninstall`, the shim) recovers it from
 the inventory instead. An ambiguous match is an error rather than a guess:
 guessing wrong would run a different build than the one requested.
+
+## Source-aware reuse
+
+An explicit pin filters persisted solved-channel provenance before reuse. The returned
+tool version carries the selected closure digest so later shim selection and lock writing
+keep the exact prefix after a source switch. Old prefixes without provenance are revalidated.
 
 ## Why finalize_artifact_install is not reused
 
@@ -154,9 +181,28 @@ lets a few installs start fighting over names.
 Conda records every file a package installs in its `info/paths.json`, which
 makes ownership answerable. There is a timing trap, though: every package
 unpacks into the same prefix, so **each package's `info/` overwrites the last**.
-The manifest has to be read inside the extraction loop, the moment the requested
-package lands, and persisted to `.osdk-conda-paths.json`; asking afterwards is
-too late.
+The record is therefore read from **the package's own verified archive**, not
+from the shared prefix after extraction: an archive without `info/paths.json`
+means ownership is known and empty (`Known(empty)`) rather than inheriting the
+previous package's record. Main and component capture share this boundary, and
+the merged list is persisted to `.osdk-conda-paths.json`, so extraction order
+cannot change the result.
+
+Regression cases swap extraction order for both a record-less main package and
+a record-less direct component. Real CLI installation, shim regeneration, bin
+listing and shim execution keep unrelated dependencies withheld; a component
+that ships its record still publishes its own commands.
+
+Metapackages take one more step. When the main package's own command set is
+empty, the owned paths of its one-level direct dependencies whose names start
+with `<package>-` are merged into the record (`mysql` -> `mysql-server` /
+`mysql-client`). Only the solved main package's `depends` count: the closure is
+not searched recursively, prefix filenames are not scanned, and extra `with`
+packages are not a qualification. `m2-base` -> `m2-coreutils` does not match and
+stays empty. A package that already has commands (`postgresql`, `ruff`) is not
+widened. An old prefix saved neither the main package's direct dependencies nor
+component ownership, so it cannot be backfilled in place and needs one
+reinstall.
 
 A path counts as a command when it sits *directly* in one of the bin
 directories. The directory comparison is exact rather than a prefix match: on
@@ -226,9 +272,16 @@ only through shims, whose directory already leads PATH. A shim launching the
 tool still hands the full prefix to that process, which needs it to find its
 libraries. Installs without a closure are unchanged.
 
-When `paths.json` is missing or empty, the fallback is to export the whole
-prefix. The asymmetry is deliberate: extra commands can be narrowed later,
-whereas exporting none makes the install useless.
+Ownership has two different kinds of missing data. When reading back an installed
+prefix, only a missing `.osdk-conda-paths.json` (osdk's own persisted record)
+counts as unknown (`Ownership::Unknown`) and falls back to exporting the whole
+prefix; the asymmetry is deliberate: extra commands can be narrowed later,
+whereas exporting none makes the install useless. At install time, once the main
+package is matched, a missing or unparseable in-package `info/paths.json` is the
+other case: it stays `Known(empty)`, meaning ownership is known and the package
+itself has no commands. A metapackage follows the same-prefix component rule
+above and stays empty when no component matches; it does not fall back to the
+whole prefix.
 
 To recover a dependency's command, use `shims.expose` rather than
 `shims.include`. The difference is scope, not spelling: a non-empty `include` is

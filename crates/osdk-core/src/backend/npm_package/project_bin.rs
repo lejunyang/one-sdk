@@ -15,10 +15,25 @@ pub fn package_bin_entries(
     manifest: &serde_json::Value,
     package: &str,
 ) -> Result<Vec<(String, PathBuf)>> {
+    let entries = manifest_bin_entries(manifest, package)?;
+    if entries.is_empty() {
+        return Err(Error::other(crate::t!(
+            "err.npm_dynamic_no_validated_executables",
+            tool = format!("npm:{package}")
+        )));
+    }
+    Ok(entries)
+}
+
+/// Decode manifest bin metadata, including packages that expose no commands.
+pub fn manifest_bin_entries(
+    manifest: &serde_json::Value,
+    package: &str,
+) -> Result<Vec<(String, PathBuf)>> {
     let mut entries = match manifest.get("bin") {
         Some(serde_json::Value::String(path)) if !path.is_empty() => vec![(
             package.rsplit('/').next().unwrap_or(package).to_string(),
-            PathBuf::from(path),
+            normalize_npm_bin_target(path)?,
         )],
         Some(serde_json::Value::Object(entries)) => entries
             .iter()
@@ -28,7 +43,7 @@ pub fn package_bin_entries(
                         "npm package {package} declares a non-string or empty bin target for `{name}`"
                     ))
                 })?;
-                Ok((name.clone(), PathBuf::from(path)))
+                Ok((name.clone(), normalize_npm_bin_target(path)?))
             })
             .collect::<Result<Vec<_>>>()?,
         Some(_) | None => Vec::new(),
@@ -53,13 +68,26 @@ pub fn package_bin_entries(
             )));
         }
     }
-    if entries.is_empty() {
-        return Err(Error::other(crate::t!(
-            "err.npm_dynamic_no_validated_executables",
-            tool = format!("npm:{package}")
-        )));
-    }
     Ok(entries)
+}
+
+fn normalize_npm_bin_target(target: &str) -> Result<PathBuf> {
+    let normalized = target.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.contains(':') {
+        return Err(Error::other(format!("unsafe npm bin target `{target}`")));
+    }
+    let mut path = PathBuf::new();
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(Error::other(format!("unsafe npm bin target `{target}`"))),
+            part => path.push(part),
+        }
+    }
+    if path.as_os_str().is_empty() {
+        return Err(Error::other(format!("empty npm bin target `{target}`")));
+    }
+    Ok(path)
 }
 
 pub(crate) fn valid_project_bin_name(name: &str) -> bool {
@@ -70,7 +98,7 @@ pub(crate) fn valid_project_bin_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
-        && !name.contains(['/', '\\'])
+        && !name.contains(['/', '\\', ':'])
         && !name.chars().any(char::is_control)
         && !is_windows_reserved_component(name)
         && !name.contains(['%', '!', '^', '&', '|', '<', '>', '(', ')'])
@@ -236,7 +264,7 @@ pub(crate) fn validate_windows_project_launcher(
 }
 
 #[cfg(windows)]
-pub(crate) fn parse_windows_project_wrapper(path: &Path) -> Result<PathBuf> {
+pub fn parse_windows_project_wrapper(path: &Path) -> Result<PathBuf> {
     let metadata = std::fs::metadata(path).map_err(|error| Error::io(path, error))?;
     if !metadata.is_file() || metadata.len() > PROJECT_NPM_LAUNCHER_MAX_BYTES {
         return Err(Error::other(format!(

@@ -148,11 +148,15 @@ impl Backend for DenoBackend {
         Ok(env)
     }
 
+    fn declared_bin_names(&self) -> Vec<String> {
+        vec!["deno".into()]
+    }
+
     fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>> {
         let paths = self.bin_paths(ctx, tv)?;
         let discovered = crate::backend::bin_names_in_dirs(&paths);
         if discovered.is_empty() {
-            Ok(vec!["deno".into()])
+            Ok(self.declared_bin_names())
         } else {
             Ok(discovered)
         }

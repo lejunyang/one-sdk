@@ -30,9 +30,9 @@ dependency order:
 `osdk-cli` and `osdk-shim` both depend on an exact `osdk-core` version, so the
 registry visibility wait is required. Core passes its dry-run before upload;
 both dependents pass `cargo publish --locked --dry-run` together once core is
-visible. The publish job removes the repository build-mirror configuration and
-validates publishable dependencies against the official crates.io index and
-the repository lockfile. The workflow
+visible. The crates.io publishing job validates publishable dependencies against
+the official crates.io index and the repository lockfile; it does not use the
+build-time mirror selection. The workflow
 creates the GitHub tag and Release only after every crate has published, then
 attaches eight platform archives and `SHA256SUMS`: GNU and musl Linux archives
 for x64 and arm64, plus one x64 and one arm64 archive each for macOS and

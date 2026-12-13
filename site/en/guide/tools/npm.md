@@ -232,8 +232,96 @@ afterwards to publish commands.
 
 For legacy packages inside a Node version directory, inspect `osdk doctor` and
 follow the [Node migration workflow](../runtimes/node#move-legacy-node-global-packages-into-the-shared-prefix)
-with `node migrate-packages --from VERSION --to-global`. Differing versions
-require explicit source package selection.
+with `node migrate-packages --from VERSION --to-global`. Use
+`--keep-shared --package NAME` to keep the shared copy and remove the old one.
+Use `--package NAME` alone to replace the shared copy with the Node copy.
+
+### When global install scripts are blocked
+
+Through the npm shim, `global=true` in the user npmrc triggers the same global diagnosis and source recording as `-g`. CLI flags take priority over environment, user, global and builtin configuration. `--no-global` overrides configured global mode and installs into the local project.
+
+From npm 12 on, global installs do not run a package's declared `preinstall`,
+`install`, or `postinstall` scripts by default; from pnpm 10 on, unapproved build
+scripts are skipped. The package is still installed and the command may still
+exit 0, but files those scripts should have produced (native binaries,
+completion scripts) can be missing. After a global install or update through an
+osdk shim, osdk inspects the affected packages read-only and reports which
+package declared which scripts, why the effective policy did not allow them,
+which config file that policy came from, and the remedy available for the
+actual npm/pnpm version.
+
+npm 12 does not save a global lockfile. For installs through its shim, osdk verifies the local archive or npm’s cached resolution metadata and archive, then records the source for `doctor`. A later install or a change to the installed files invalidates the old source. Missing or unverifiable evidence produces an unknown-source hint.
+
+Repeated operations do not repeat a warning when the package version, script policy,
+and command targets are unchanged. Uninstalling package A preserves package B’s
+diagnostic record, so a later `npm rebuild -g B` stays quiet if B is unchanged.
+
+osdk never edits `.npmrc`, never allows or runs package scripts automatically,
+and never changes the command's real exit code. A declared script is not proof
+that the install failed: policy and artifacts are reported separately, and an
+artifact problem is reported only when a target file is actually missing or
+clearly malformed. Whether a script really ran is usually not knowable from
+disk, so osdk does not claim the install failed on that basis.
+
+npm 12 allows scripts per package. With `-g`, only CLI/environment, user,
+global, and builtin configuration is read; a project `.npmrc` or
+`package.json#allowScripts` does not apply, and `npm approve-scripts` is a
+project-scoped command:
+
+```bash
+# Allow scripts and reinstall the package in one global install
+npm install -g --allow-scripts=@scope/native-tool @scope/native-tool
+# Persist the allow entry for the current user
+npm config set allow-scripts=@scope/native-tool --location=user
+```
+
+Entries are matched against a verified resolved source, rather than the package's self-reported name: for a registry
+package write the name, `name@*`, an exact version, or several exact versions
+joined by `||` (npm ignores semver ranges and dist-tags); for a local tarball or
+directory write the `file:` path npm recorded; an alias install is allowed by
+the real package name, not the alias. `ignore-scripts=true` overrides the allow
+list. The command above also reinstalls the package; when it came from a local
+path, link, or alias, add the matching `--allow-scripts=<source>` to the
+original install command instead of substituting a registry package. For an
+unknown source, verify its permission identity in the original install command, an available native lock,
+or `.osdk-script-sources.json` in the prefix, then add the flag to that same command and reinstall.
+
+pnpm 10/11 use their own global policy:
+
+```bash
+pnpm add -g --allow-build=@scope/native-tool @scope/native-tool
+# or approve builds in that version's global configuration
+```
+
+pnpm 11 persists permissions in `allowBuilds` in
+`<PNPM_HOME>/global/v11/pnpm-workspace.yaml`, for example
+`allowBuilds: {"@scope/native-tool": true}`. Set an explicit denial to `false`.
+CLI `--allow-build` overrides the same key; `--ignore-scripts` still takes
+precedence. The post-install hint and `doctor` read this global file; they do
+not treat `allowBuilds` in the calling project or XDG `config.yaml` as global
+permission. Unreadable files or unresolved rules are reported with their location.
+Directory aliases of the same pnpm global group produce a single report.
+
+For a local archive, pnpm 11 requires the dependency path from the global
+group’s `pnpm-lock.yaml`. A package name alone cannot authorize the archive.
+Check the file before adding the exact rule, such as
+`--allow-build=tool@file:../tool.tgz`, to the original install command.
+Keep the original source for links and aliases too.
+
+npm 11 and older run install scripts by default and do not read
+`allow-scripts`, so this warning does not appear. `osdk doctor` reports already
+installed global packages -- including `npm:` tools that osdk installed itself
+-- with the same inspection, for later troubleshooting. `osdk use -g` installs
+in isolation with scripts denied by default and never reads your npmrc; opt in
+with `-o allow_builds=true` (see "Build-script policy" below).
+
+Controlled `osdk use -g npm:PKG` and `osdk upgrade -g npm:PKG` also report
+script and artifact advisories after installation, with remedies expressed as
+osdk `-o allow_builds=...` options. After successful publication, file paths
+refer to the final installation directory. On failure, readable packages and
+files are inspected before staging cleanup; the original error and cleanup
+behavior are preserved. Unchanged policy and artifact observations for the
+same installation are not repeated.
 
 ## Package and version syntax
 
@@ -306,12 +394,19 @@ allow_builds = ["@scope/native-tool", "esbuild"]
 | `["pkg-a", "pkg-b"]` | Allow only named packages where the selected installer supports an allowlist |
 | `true` | Allow scripts throughout the graph; use only after full review |
 
-The one-shot form is `-o allow_builds=esbuild,sharp`. npm has no per-package
-equivalent of pnpm's `onlyBuiltDependencies` -- its `--ignore-scripts` is
-all-or-nothing -- so a named-package allowlist is recorded but treated as deny
-under npm rather than silently allowing the whole graph. Use `true` to allow
-scripts under npm, or select pnpm when a genuine per-package allowlist is
-required.
+The one-shot form is `-o allow_builds=esbuild,sharp`. The current osdk npm
+install adapter does not support a package-name `allow_builds` list; npm 12's
+native command supports per-package `--allow-scripts`, but the managed install
+does not use it yet. A named-package allowlist therefore fails before the
+install under npm rather than silently allowing the whole graph. Use `true` to
+allow scripts in an osdk-managed npm install, or select pnpm when a genuine
+per-package allowlist is required.
+
+`true` is delivered according to the managed installer's actual major version.
+From npm 12 on, install scripts are blocked by default, so osdk also passes
+`--dangerously-allow-all-scripts`; before npm 12 scripts already run by default
+and osdk only drops `--ignore-scripts`. If the managed npm's major version
+cannot be read, `true` fails before the install.
 
 ## Option changes and reinstallation
 
@@ -339,7 +434,12 @@ generation, not by these fingerprinted install roots.
 
 ## Sources and shared storage
 
-Dynamic npm version metadata uses the normal npm source selection across
+`osdk install npm:<package>`, `osdk exec --tool npm:<package>`, and synthetic
+project `osdk lock` use the registry declared in the user's npmrc. Version
+lookup, graph generation, and unlocked installation use that registry alone.
+The installer receives empty user and global npm configuration. If anonymous
+access fails, add a custom `[sources]` entry and select it with `--source <id>`.
+With no registry in npmrc, version metadata uses normal source selection across
 npmmirror and npmjs. This is distinct from the `[registries.npm]` preflight used
 before a managed native npm or pnpm process starts. Project delegates retain the
 documented explicit registry precedence. Global delegates run with isolated
@@ -410,7 +510,19 @@ activation safety checks, see [npm tool implementation](../../internals/npm-tool
 
 Isolated global npm/pnpm installs preserve `NODE_EXTRA_CA_CERTS` as an absolute file path. The additional trust roots do not disable TLS verification or import user npmrc files. Other custom TLS overrides remain subject to isolation checks; registry probes still require trusted HTTPS connections.
 
-Project-isolated native npm installs also preserve NODE_EXTRA_CA_CERTS, resolving it before changing to the staging directory. Other ambient npm configuration remains isolated.
+Project-isolated native npm installs also preserve NODE_EXTRA_CA_CERTS, resolving it before changing to the staging directory.
+Synthetic projects read only the user's default `registry`, including `etc/npmrc`
+under `NPM_CONFIG_PREFIX`, `npm_config_prefix` or `PREFIX`; explicit `GLOBALCONFIG`
+takes precedence over prefix discovery. Scope-only, proxy, cafile,
+strict-ssl and corresponding environment settings keep the original tool sources and
+do not block installation. Registry exports from npm scripts or `osdk exec npm` are
+not new user declarations. `[settings.precedence] npm="osdk"` with `[registries.npm] default`
+overrides the native default; offline skips native preflight. An explicitly selected
+default that cannot be used anonymously fails with an osdk configuration alternative.
+`osdk source pin npm:<package> <id>` or `--source <id>` overrides native routing with
+one explicit built-in/custom source. `source list` always shows manageable osdk sources;
+unpin restores native selection. If switching to a pinned registry fails, the previous
+installation remains intact.
 
 `osdk exec --tool npm:... -- <command>` resolves the published command name from
 the selected install inventory, even when its target has a different filename

@@ -259,13 +259,18 @@ fn global_upgrade_command_rejects_ambiguity_across_backend_namespaces() {
     assert_command(&app, conda, conda);
 }
 
-fn managed_runtime(app: &App, family: NativeToolFamily) {
+fn managed_runtime(app: &App, family: NativeToolFamily, runtime_version: &str) {
     let suffix = app.ctx.platform.os.exe_suffix();
-    let marker = app.ctx.dirs.install_path(family.runtime(), "1.2.3");
+    let marker = app.ctx.dirs.install_path(family.runtime(), runtime_version);
     write_file(&marker.join(".osdk-complete"), b"");
     match family {
         NativeToolFamily::Cargo => {
-            let root = app.ctx.dirs.rustup_home().join("toolchains/1.2.3");
+            let root = app
+                .ctx
+                .dirs
+                .rustup_home()
+                .join("toolchains")
+                .join(runtime_version);
             for name in ["cargo", "rustc"] {
                 executable(&root.join(format!("bin/{name}{suffix}")));
             }
@@ -294,7 +299,10 @@ fn managed_runtime(app: &App, family: NativeToolFamily) {
             }
             executable(&marker.join(format!("pkg/tool/compile{suffix}")));
             write_file(&marker.join("src/runtime/runtime.go"), b"package runtime");
-            write_file(&marker.join("VERSION"), b"go1.2.3\n");
+            write_file(
+                &marker.join("VERSION"),
+                format!("go{runtime_version}\n").as_bytes(),
+            );
             write_file(&marker.join("go.env"), b"GOTOOLCHAIN=local\n");
         }
     }
@@ -315,7 +323,7 @@ async fn global_upgrade_command_cargo_and_go_require_sealed_installs_and_managed
         ),
     ] {
         let (_temporary, app, mut version) = fixture(id, BTreeMap::new());
-        managed_runtime(&app, family);
+        managed_runtime(&app, family, "1.2.3");
         version.options.extend(BTreeMap::from([
             (LOCKED_NATIVE_RUNTIME_OPTION.into(), family.runtime().into()),
             (LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(), "1.2.3".into()),
@@ -331,10 +339,24 @@ async fn global_upgrade_command_cargo_and_go_require_sealed_installs_and_managed
                     serde_json::json!({"schema":1,"backend":id,"version":"1.2.3","source_kind":"registry","source":"sparse+https://index.crates.io/","replay":"version-only"}),
                 )
             }
-            NativeToolFamily::Go => (
-                "go-resolution.json",
-                serde_json::json!({"schema":1,"backend":id,"version":"1.2.3","proxy":"https://proxy.golang.org","module_root":"example.com/acme/tool/cmd/fixture","replay":"version-only"}),
-            ),
+            NativeToolFamily::Go => {
+                let proxy = "https://proxy.golang.org";
+                let module = id.strip_prefix("go:").unwrap();
+                version.options.extend(BTreeMap::from([
+                    (
+                        osdk_core::backend::go_package::LOCKED_GO_PROXY_OPTION.into(),
+                        proxy.into(),
+                    ),
+                    (
+                        osdk_core::backend::go_package::LOCKED_GO_MODULE_OPTION.into(),
+                        module.into(),
+                    ),
+                ]));
+                (
+                    "go-resolution.json",
+                    serde_json::json!({"schema":1,"backend":id,"version":"1.2.3","proxy":proxy,"module_root":module,"replay":"version-only"}),
+                )
+            }
         };
         let identity = app
             .registry
@@ -441,5 +463,114 @@ fn global_upgrade_command_every_registered_static_backend_and_declarative_backen
             }
         }
         assert_command(&app, &id, &id);
+    }
+}
+
+#[tokio::test]
+async fn go_fast_reuse_preserves_locked_proxy_and_module_bindings() {
+    use crate::commands::install::installed_dynamic_match;
+    use osdk_core::backend::go_package::{LOCKED_GO_MODULE_OPTION, LOCKED_GO_PROXY_OPTION};
+    use osdk_core::backend::native_tool::LOCKED_NATIVE_REPLAY_OPTION;
+
+    let id = "go:example.com/acme/tool/cmd/fixture";
+    let (_temporary, app, mut version) = fixture(id, BTreeMap::new());
+    managed_runtime(&app, NativeToolFamily::Go, "1.2.3");
+    version.options.extend(BTreeMap::from([
+        (LOCKED_NATIVE_RUNTIME_OPTION.into(), "go".into()),
+        (LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(), "1.2.3".into()),
+        (LOCKED_NATIVE_REPLAY_OPTION.into(), "version-only".into()),
+        (
+            LOCKED_GO_PROXY_OPTION.into(),
+            "https://proxy.golang.org".into(),
+        ),
+        (
+            LOCKED_GO_MODULE_OPTION.into(),
+            "example.com/acme/tool".into(),
+        ),
+    ]));
+    let backend = app.registry.get(id).unwrap();
+    managed_runtime(&app, NativeToolFamily::Go, "1.3.0");
+    version.version = "1.9.0".into();
+    let mut compatible = version.clone();
+    compatible.version = "1.10.0".into();
+    let mut higher = version.clone();
+    higher.version = "2.0.0".into();
+    higher
+        .options
+        .insert(LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(), "1.3.0".into());
+    for installed_version in [&version, &compatible, &higher] {
+        let identity = backend
+            .dynamic_install_identity(&app.ctx, installed_version)
+            .unwrap()
+            .unwrap();
+        let lifecycle =
+            NativeToolLifecycle::from_identity(&app.ctx.dirs, NativeToolFamily::Go, identity)
+                .unwrap();
+        let NativeToolPreparation::Staged(stage) = lifecycle.prepare(&app.ctx.dirs).await.unwrap()
+        else {
+            panic!("fresh fixture must stage");
+        };
+        executable(
+            &stage
+                .bin_dir()
+                .join(format!("fixture{}", app.ctx.platform.os.exe_suffix())),
+        );
+        write_file(
+        &stage.path().join("go-resolution.json"),
+        &serde_json::to_vec(&serde_json::json!({
+            "schema": 1, "backend": id, "version": installed_version.version, "proxy": "https://proxy.golang.org",
+            "module_root": "example.com/acme/tool", "replay": "version-only"
+        }))
+        .unwrap(),
+    );
+        stage.publish(NativeToolProvider::GoInstall).unwrap();
+    }
+    let request = ToolRequest {
+        backend: id.into(),
+        spec: VersionSpec::Exact(version.version.clone()),
+        options: version.options.clone(),
+    };
+    let matched = installed_dynamic_match(&app, backend.as_ref(), &request).unwrap();
+    assert_eq!(matched.version, version.version);
+    assert_eq!(matched.options, version.options);
+    for (key, value) in [
+        (LOCKED_GO_PROXY_OPTION, "https://goproxy.cn"),
+        (LOCKED_GO_MODULE_OPTION, "example.com/acme/tool/cmd"),
+    ] {
+        let mut locked = request.clone();
+        locked.options.insert(key.into(), value.into());
+        assert!(
+            installed_dynamic_match(&app, backend.as_ref(), &locked).is_none(),
+            "{key}"
+        );
+    }
+    // Unresolved requests borrow the install's materials, while a partial lock
+    // retains whichever binding it supplies.
+    let mut unresolved = request.clone();
+    unresolved.spec = VersionSpec::Latest;
+    unresolved.options.remove(LOCKED_GO_PROXY_OPTION);
+    unresolved.options.remove(LOCKED_GO_MODULE_OPTION);
+    let matched = installed_dynamic_match(&app, backend.as_ref(), &unresolved).unwrap();
+    assert_eq!(matched.version, "1.10.0");
+    assert_eq!(matched.options, compatible.options);
+    let mut exact_higher = unresolved.clone();
+    exact_higher.spec = VersionSpec::Exact("2.0.0".into());
+    assert!(installed_dynamic_match(&app, backend.as_ref(), &exact_higher).is_none());
+    exact_higher
+        .options
+        .insert(LOCKED_NATIVE_RUNTIME_VERSION_OPTION.into(), "1.3.0".into());
+    let matched = installed_dynamic_match(&app, backend.as_ref(), &exact_higher).unwrap();
+    assert_eq!(matched.version, "2.0.0");
+    assert_eq!(matched.options, higher.options);
+    for (key, value) in [
+        (LOCKED_GO_PROXY_OPTION, "https://goproxy.cn"),
+        (LOCKED_GO_MODULE_OPTION, "example.com/acme/tool/cmd"),
+    ] {
+        let mut partial = unresolved.clone();
+        partial.options.insert(key.into(), value.into());
+        assert!(
+            installed_dynamic_match(&app, backend.as_ref(), &partial).is_none(),
+            "{key}"
+        );
     }
 }

@@ -68,6 +68,10 @@ Add-Content -LiteralPath $env:OSDK_ACTION_TEST_LOG -Value ($arguments -join " ")
     $env:OSDK_ACTION_REPOSITORY = "example/osdk"
     $env:OSDK_ACTION_DOWNLOAD_BASE_URL = "https://downloads.example.test"
     $env:OSDK_ACTION_TARGET = "x86_64-pc-windows-msvc"
+    # The runner prepends GITHUB_PATH entries to the job's original PATH, not to
+    # the PATH the export step itself saw. Capture it before the setup step's bin
+    # dir is added so the reconstruction below matches what a later step gets.
+    $jobOriginalPath = $env:PATH
     & (Join-Path $repoRoot "action/setup.ps1")
 
     if (-not (Select-String -Quiet -SimpleMatch "version=9.8.7" $env:GITHUB_OUTPUT)) {
@@ -117,12 +121,32 @@ Add-Content -LiteralPath $env:OSDK_ACTION_TEST_LOG -Value ($arguments -join " ")
     }
 
     & (Join-Path $repoRoot "action/export-env.ps1")
-    $githubPath = @(Get-Content -LiteralPath $env:GITHUB_PATH)
-    foreach ($name in @("managed-one", "managed-two")) {
-        $expected = Join-Path $testRoot $name
-        if ($githubPath -notcontains $expected) {
-            throw "managed PATH does not contain ${expected}: $($githubPath -join '; ')"
-        }
+
+    # Rebuild the PATH a later step receives: the runner appends each GITHUB_PATH
+    # line to a prepend list (deduplicating by moving repeats to the end), then
+    # prepends that list in reverse to the original PATH. The activated
+    # directories must keep their priority here, or a tool's own bin (for
+    # example the npm bundled with Node) shadows the shim that selects the
+    # pinned version.
+    $githubPathLines = @(Get-Content -LiteralPath $env:GITHUB_PATH | Where-Object { $_ -ne "" })
+    $prepend = [System.Collections.Generic.List[string]]::new()
+    foreach ($line in $githubPathLines) {
+        [void]$prepend.Remove($line)
+        $prepend.Add($line)
+    }
+    $ordered = $prepend.ToArray()
+    [array]::Reverse($ordered)
+    $separator = [IO.Path]::PathSeparator
+    $reconstructed = (($ordered -join $separator) + $separator + $jobOriginalPath)
+    $binDir = Join-Path (Join-Path $env:RUNNER_TEMP "osdk") "bin"
+    $expected = @(
+        (Join-Path $testRoot "managed-one"),
+        (Join-Path $testRoot "managed-two"),
+        $binDir,
+        $jobOriginalPath
+    ) -join $separator
+    if ($reconstructed -ne $expected) {
+        throw "later-step PATH lost activated order`nexpected: $expected`nactual:   $reconstructed"
     }
     $githubEnv = Get-Content -Raw -LiteralPath $env:GITHUB_ENV
     if (-not $githubEnv.Contains("CARGO_HOME<<OSDK_")) {

@@ -37,17 +37,10 @@ trait 上每多一个方法就多一条 vtable 条目、链接器无法证明它
 
 ## 为什么不走 shim
 
-最初的想法是通过 osdk 的 shim 调包管理器。实测行不通：
-
-```
-$ <data>/shims/pnpm.cmd install
-osdk-shim: no version of 'pnpm' selected (set one with 'osdk use pnpm@<version>')
-```
-
-shim 要求当前目录已经选定版本，而 `deps` 的典型场景恰恰是「刚把 pnpm 装好、
-项目还没 `use` 过」。所以 `deps` 用 `Backend::bin_paths` 拿真实 bin，
-并把 node 的 bin 目录**前置进子进程 PATH**——后者是必需的，
-依赖的脚本里会直接调 `node`。
+`deps` 会使用它为依赖安装选定的包管理器版本。刚装好的工具版本可能尚未写入项目声明，
+而无声明的 shim 会尝试[原 PATH 上的程序](../guide/config/tool-selection#unselected-shims)。
+因此 `deps` 用 `Backend::bin_paths` 拿实际的包管理器路径，并把关联 Node 的 bin 目录前置
+到子进程 PATH，供依赖脚本直接调用 `node`。
 
 ## 冻结判据由 osdk 自己持有
 
@@ -314,34 +307,20 @@ venv 都从坏缓存复制。换全新 `UV_CACHE_DIR` 后归零。
 
 ### pnpm：收据在 store 里，地址从 lock 算出来
 
-pnpm 的形状**没有一处像 npm**，所以它的读法是实测出来的而不是照 npm 推的
-（pnpm 9.15.1）：
+`node_modules/.modules.yaml` 提供 `storeDir`。osdk 用 YAML 解析器读取它，
+同样接受 pnpm 10 实际写出的 JSON 对象。`storeDir` 按清单原文作为索引路径前缀，
+后缀由本机 `Path` 拼接，因此跨平台读取时可能混用 `/` 和 `\`，不保证是宿主绝对路径。
+逐文件大小和 SHA-512 来自 store 的 JSON 索引，地址由 `pnpm-lock.yaml` 里的包标识
+和 tarball integrity 决定。
 
-- **没有** `node_modules/.package-lock.json`。
-- `node_modules/.modules.yaml` 存在，但只有 `storeDir` / `virtualStoreDir` /
-  `nodeLinker` 这类布局信息，**不含任何逐包数据**——它是定位器，不是收据。
-- `node_modules/<pkg>` 是 junction（Windows）或 symlink，指向
-  `node_modules/.pnpm/<name>@<version>/node_modules/<name>`，其中的文件再硬链接进
-  内容寻址 store。
-- `pnpm-lock.yaml` 记的 integrity 是**tarball** 的摘要，无法用解包后的目录重算。
+- pnpm 9 的 v3 布局是 `files/<前两位>/<其余完整摘要>-index.json`。
+- pnpm 10 的 v10 布局是 `index/<前两位>/<接下来的 62 位>-<包标识>.json`。
+  registry 包标识是 `name@version`，其中 `/` 等路径特殊字符按 pnpm 的规则替换为 `+`。
 
-差点由此得出「pnpm 没有可离线核对的收据」。真正的收据在 store 里：
-`files/<xx>/<...>-index.json`，带**逐文件** `integrity`(sha512) + `size` + `mode`。
-实测 ms@2.1.3 的 4 个文件，每条 sha512 都与磁盘字节完全一致。
-
-关键是索引**不需要搜索**：tarball integrity 的 base64 解出来转成十六进制，第一个
-字节就是子目录名、其余是文件名主干。实测
-`sha512-6Flzub...` 精确映射到 `files/e8/5973b9...-index.json`。这条映射单独有一个
-测试钉住，用的就是实测出的那个真实路径——否则把前缀从 1 字节改成 2 字节这种改动
-不会被任何测试发现。
-
-由此得到一个必须如实说明的限制：**校验链需要两半**——项目里的 lockfile 提供地址，
-本机的 store 提供摘要。从别的机器 clone、或 store 被 prune 过时，只能报
-`ReceiptMissing`。
-
-反过来，pnpm 的收据比 npm 的**更强**：npm 只到包粒度，所以「改动后长度不变」这类
-篡改它抓不到；pnpm 逐文件有摘要，翻转一个字节也会被报出来。这一条单独有测试，因为
-若只测「改内容能被抓到」，尺寸检查就足以让它通过，摘要比较可以被删掉而无人察觉。
+两种布局都将 tarball 的 SHA-512 从 base64 转成十六进制后计算地址。索引中的每条文件记录
+都必须带有效的 SHA-512 摘要。索引缺失、无法读取或解析时，L2 报告完整路径、store 版本和
+原因。其他包仍会按各自的索引检查，输出保留已检查条目的数量。同样长度的文件改动会报告
+实际与记录的 SHA-512。
 
 dispatch 顺序也是承重的：先看 `.pnpm` 目录再回落 npm。一次 npm 安装之后再用 pnpm
 装，旧的 `.package-lock.json` 会留在原地；读它就是在校验一份**已经不是当前安装**的
@@ -533,6 +512,91 @@ Cargo 配置、根清单和成员清单同时参与规划、安装锁内复查�
 所选项目自成工作区且有本地锁时，普通 `deps` 也会保留 `--locked`，由 Cargo 校验。
 Cargo 的 `sources = []` 关闭新鲜度判定。
 
+## npm 工作区锁归属
+
+npm 成员自己没有 `package-lock.json` 时，原生 npm 会用最近的、在 `package.json` 的
+`workspaces` 里声明了它的祖先的根锁。osdk 在规划阶段静态解析这条链：从成员目录向上，
+停在配置 `osdk.toml` 所在目录，找到第一个声明了该成员的祖先即停。`workspaces` 支持
+数组和 `{ "packages": [...] }` 两种写法。npm 先按声明顺序把模式串折叠成最终的包含
+集合和排除集合，再用包含集合展开目录：奇数个 `!` 前缀的条目进入排除集合；后面的
+包含模式只有在其**字符串**匹配某条排除 glob 时才撤销那条排除，否则排除保留。所以
+`['packages/*', '!packages/b', 'packages/?']` 里的 `b` 仍被排除——`packages/?` 与
+`packages/b` 是两个不同的字符串，不会把 `b` 加回来。目录匹配复用 pnpm/uv 的
+`matcher` / `expand` / `check_boundary`，不另写目录扫描。整个判定不起进程，所以 `--dry-run` 和 `--no-install-tools` 与实跑
+得到同一个结论。祖先清单存在但解析失败时报错并指出文件，不静默跳过——跳过会把它
+错误地接到更外层的锁上。没被任何祖先声明过的子目录不借用祖先锁；成员自己带锁时
+保留自己的锁。
+
+归属只决定“哪把锁有效”，不决定“装什么”：命令、cwd、安装范围和 `osdk.lock` 里的
+manifest 仍是成员的。`npm ci` 在成员目录执行，装的是这个成员的范围，不会像 pnpm/uv
+共享安装那样扩成整个 workspace。根锁被移走时冻结检查报错，同时写出成员目录和查过的
+workspace 根；非冻结时降级为 `npm install`，提示会创建或更新锁。
+
+这条归属接在 Cargo 已有的 `NativeLockOwner` 通道上，按 provider 分派。新鲜度输入是
+成员清单、根清单和根锁：provider 默认的 `package-lock.json` 从输入里去掉（成员通常
+没有这个文件），换成根锁路径。`node_modules` 必需产物和 `--verify` 读的
+`node_modules/.package-lock.json` 收据都定位到归属根，因为 npm 把安装提升到根。
+`osdk.lock` 的成员条目记成员 manifest 加根锁相对 `osdk.lock` 的路径（如
+`../../package-lock.json`）、kind 和 sha256，不写 workspace coverage；只有确实无法
+相对表达时才回退到绝对路径。旧记录里的绝对路径在 verify 时按当前归属根重新定位，
+所以移动项目后校验的是新检出，而不是旧目录。发现期的判据（`detect_in`、双锁冲突、
+pnpm 成员其他安装器锁豁免）不变：祖先锁只进入规划期，不会让成员变成“自己有锁”。
+
+多个成员共用一个归属根的 `node_modules`，而 `npm ci` 会整体替换它。归属根因此保存
+**一轮安装证据**：这一轮实际执行过的成员（相对归属根、以 `/` 分隔）、每个成员的
+输入指纹和这次实际使用的执行配置。单成员安装只记该成员；根安装只记 `.`（根自己）；
+同一次调用选中多个成员时合并成一条带 `--workspace=<成员>` 的 `npm ci`，按实际执行的
+计划记录每个成员，不逐个执行互相清空的安装。判断新鲜度要求当前成员出现在证据里、
+输入指纹一致、执行配置一致，三者缺一不可。根这一轮只记 `.`，所以装了根**不会**让
+某个成员变新鲜，上一轮成员的指纹也不会被根范围复活。只有路径、没有成员指纹的旧缓存
+一律当作失效，下次选中就重装。升级前写入、完全没有这轮证据的缓存同样失效，根项目也
+不例外：它的旧 provider 哈希可能仍然匹配，而共享的 `node_modules` 是成员范围的，所以
+升级后第一次在根目录运行会重装一次并写入完整的一轮证据，之后才报已是最新。安装开始前
+先清空证据；命令失败时保持无效，下次再选任何成员都会重新安装。
+
+执行配置里包含 npm 实际生效的安装策略：继承的 `NODE_ENV`、`npm_config_omit` /
+`production` / `include` / `only`，叠加 `[deps].env`，再按 npm 的覆盖顺序（环境变量
+高于 `.npmrc`，`NODE_ENV=production` 只在没有显式 `omit` 时给出默认 `dev`）得出是否
+省略 `devDependencies`。安装、归属根指纹和 `--verify` 用同一份策略，所以设置或取消
+`NODE_ENV=production` 都会让上一轮失效并按新策略重装，不会把省略了开发依赖的旧树
+当成已是最新。环境变量里的空值按 npm 自己的规则跳过（回落到 `.npmrc` 或默认），
+`.npmrc` 里显式的 `omit=` 才是能压过 `NODE_ENV` 默认值的覆写。用户级 `.npmrc` 的
+位置也取自这份有效环境：`[deps].env` 声明的 `npm_config_userconfig`、`HOME` 或
+`USERPROFILE` 会覆盖继承值，安装、归属根指纹和 `--verify` 因此读同一个配置文件。
+Windows 上 `UserProfile` 和 `USERPROFILE` 表示同一变量，Unix 则区分大小写。
+相对路径按 npm 子进程的工作目录解析（选中成员时是成员目录），读的就是 npm 实际读取
+的文件。规划时就把相对值换成它从该目录落到的绝对路径，之后的同组比较、指纹、`--verify`
+和实际执行都用这一个路径。否则继承的旧配置会让缺失的开发依赖在 `--verify` 里被当作
+「本来就省略」。
+
+`--verify` 遇到缓存缺失（搬迁后按旧绝对根找不到、或证据为空）时不只信根收据，而是
+把所选成员声明的依赖按当前 workspace 锁解析到它自己的安装位置：从成员目录逐级向上，
+取第一个 `<目录>/node_modules/<名字>` 在锁里命中的位置，再要求原生收据在同一位置有
+记录、版本与锁一致，最后核对磁盘产物。依赖是 workspace 链接时没有版本可比，改为要求
+收据记录与锁相同的链接目标，并读取磁盘上的 symlink 或 junction 实际落到的位置：链接被
+改指向另一个仍然存在的成员时，链接路径是目录、锁定目标也存在，只有比对落点才能发现，
+报错会同时写出期望目标和实际目标。两个成员依赖同名包的不同版本时，锁为它们记录
+不同的位置，因此不会因为根目录存在同名目录就误判通过。搬迁到新路径的正确成员仍然
+通过，依赖被移除、版本被兄弟成员的安装替换或成员被移除则报失败。缓存存在且明确只
+覆盖别的成员时直接报告失败，不拿根收据掩盖。`auto` 前置仍只判新鲜度，不跑这条深度校验。
+
+同一根下的成员协调接入既有的 `depends` 调度：合并后的命令要等所有被选成员的**外部**
+前置步骤跑完才执行，成员之间的 `depends` 由这一条命令一并满足。这样某个 `depends`
+步骤（例如先生成本地包文件）不会因为同根里排在它前面的另一个成员而提前触发安装。
+根安装、单成员安装和多成员安装共用归属根的安装锁，两个终端分别安装不同成员时不会
+并发替换同一个 `node_modules`。合并命令只有一套执行配置，所以规划期先比较同组成员
+的计划与有效配置：构建脚本开关、环境、离线参数、源/工具选择、解析后的工具版本（例如
+`.nvmrc` 指定的 Node）、`dir` 和超时任一不同就报错并要求统一，绝不把第一个成员的权限
+或运行时套用到其余成员。环境按锚定后的值比较：两个成员写了同一个相对
+`npm_config_userconfig`，却从各自目录落到不同文件时，合并命令无法同时满足两者，报错会
+点名这两个文件；写法不同但落到同一文件的可以合并，根命令按绝对路径读取它。只有校验通过才执行，成功后每个成员才按实际执行的计划写入自己的
+manifest、锁记录和成功指纹。
+
+单项与协调组都由 `run_unit` 执行同一生命周期：预览或非共享缓存提前跳过、取得安装锁后
+重判、准备工具与必要的 Cargo 重规划、失效旧 npm 证据、执行命令、成功后提交成员记录和
+归属根证据。只有命令构造不同：单项保持自己的 cwd 和参数，npm 组在归属根追加选中的
+workspace 参数。system 策略在锁前锁后都不复用成功缓存，也不写便携记录。
+
 ## auto 前置：只判新鲜度，绝不深扫
 
 `auto` 默认 `true`，覆盖裸 `install` / `run` / `exec` 三个入口。这个默认值不是
@@ -620,12 +684,15 @@ AGENTS.md 记过 pypi 曾经「只写不读」，导致重锁时静默覆盖 loc
 
 ## 实测版本
 
-上面所有关于外部工具行为的断言，来自 2026-09-22 在 Windows x64 上的实测：
-node v22.23.2、npm 10.9.8、pnpm 9.15.1 与 12.5.1、yarn 1.22.19 与 4.6.0
-（经 corepack 0.34.6）、bun 1.4.2。
+2026-09-22 的 Windows x64 依赖安装与脚本开关试验使用 Node v22.23.2、
+npm 10.9.8、pnpm 9.15.1 与 12.5.1、yarn 1.22.19 与 4.6.0（经 corepack 0.34.6）、
+bun 1.4.2。
 
 判定脚本是否真的执行，用的是「脚本往标记文件追加一行、然后读标记文件内容」，
 不看退出码——退出码为 0 不能说明脚本没跑。
+
+2026-11-27 的 pnpm L2 校验试验使用 Linux x86_64、Node v22.23.5、pnpm 9.15.1 与
+10.34.2。两版从同一份 tarball 安装后分别验证了干净安装、等长文件改动和索引缺失。
 
 `deps.<provider>.run` 现在也覆盖内置命令；推荐 argv 数组，例如 `run = ["pnpm", "install", "--offline"]`，保留参数边界。覆盖命令需要 trust，无法保证 frozen 或禁用脚本。`timeout = "5m"` 限制每条命令及其进程树；`outputs = []` 关闭输出跟踪。旧包源字段已移除，见统一包源指南。
 
@@ -648,7 +715,7 @@ outputs = []
 
 `auto = false` 仍可显式执行 `osdk deps`；`disable` 从执行计划移除 provider。列表替换默认值，空列表有效；env 按键合并。先根据清单/锁文件判断归属，再应用筛选；冲突锁或多个候选安装器报错。重叠 roots 按规范项目路径/provider 去重，从子目录调用也不会重复。重叠项目配置不一致时报错。`--filter .` 可选择根，其余过滤会排除根；`--list --all --explain` 展示选择来源、有效选项及命令。`[task].roots` 单独负责任务聚合。
 
-pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式与排除规则决定成员范围，不自动合并无关嵌套项目。选择成员会明确说明扩大为一次共享根安装。uv workspace 使用 `uv sync --all-packages`，普通根 sync 不代表覆盖所有成员。共享选项（含 auto/disable、命令、索引）必须一致；冲突及成员独立锁文件（与 workspace 同一安装器，如成员里的 `pnpm-lock.yaml`）报错。成员里**其他安装器**的锁文件（如为单独 npm 部署保留的 `package-lock.json`）不参与归属判断：共享安装在根执行，pnpm 自身也会忽略它；osdk 不读不改该文件，只在 `--list --explain` 中以 `note:` 列出。成员既无 `packageManager` 声明、也无 workspace 安装器的锁文件时，即使同生态还启用了其他 provider（例如为仓库里另一个独立项目启用的 `[deps.npm]`），也归 workspace 安装器所有，不报歧义；workspace 之外的目录仍按原规则报歧义。成员自己的 `packageManager` 声明仍然生效，workspace 根与独立项目同目录双锁仍报错。freshness 包含 workspace 定义、成员路径与清单、共享锁、有效配置和已安装工具版本。成功的原生安装覆盖范围记录在缓存 deps 状态中；自定义覆盖命令的范围无法验证。同一 osdk 缓存内按项目串行安装和记录状态。原生递归模式需要目录前缀（`packages/**`），拒绝裸 `**`。
+pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式与排除规则决定成员范围，不自动合并无关嵌套项目。选择成员会明确说明扩大为一次共享根安装。uv workspace 使用 `uv sync --all-packages`，普通根 sync 不代表覆盖所有成员。共享选项（含 auto/disable、命令、索引）必须一致；冲突及成员独立锁文件（与 workspace 同一安装器，如成员里的 `pnpm-lock.yaml`）报错。成员里**其他安装器**的锁文件（如为单独 npm 部署保留的 `package-lock.json`）不参与归属判断：共享安装在根执行，pnpm 自身也会忽略它；osdk 不读不改该文件，只在 `--list --explain` 中以 `note:` 列出。成员既无 `packageManager` 声明、也无 workspace 安装器的锁文件时，即使同生态还启用了其他 provider（例如为仓库里另一个独立项目启用的 `[deps.npm]`），也归 workspace 安装器所有，不报歧义；workspace 之外的目录仍按原规则报歧义。成员自己的 `packageManager` 声明仍然生效，workspace 根与独立项目同目录双锁仍报错。freshness 包含 workspace 定义、成员路径与清单、共享锁、有效配置和已安装工具版本。成功的原生安装覆盖范围记录在缓存 deps 状态中；自定义覆盖命令的范围无法验证。同一 osdk 缓存内按项目串行安装和记录状态。原生递归模式需要目录前缀（`packages/**`），拒绝裸 `**`。npm 原生 workspace 不走这条共享安装：成员用最近的根锁做冻结安装，但命令仍在成员目录、按成员范围执行，见上文「npm 工作区锁归属」。
 
 显式继承：子项目 `osdk.toml` 可设置 `extends = "../../osdk.toml"`。目录嵌套不会自动继承。优先级为 CLI/环境变量、子文件字段、显式继承的祖先字段、用户配置、默认值。映射按键合并（包括 env），标量与列表替换，`false`、`[]` 都是有效覆盖。继承的依赖 sources/outputs/dir 与任务 dir/file 路径属于声明它的文件。发现 roots/projects 留在根目录，已发现的子配置不能重定义整个目录。继承子项目以根项目声明为默认，显式 provider 字段优先；独立子配置自行声明 provider。根/子目录调用依赖使用同一目录与有效 provider/工具选项。继承链中每个可执行或改变来源的配置都单独检查信任，信任子文件不代表信任父文件。自身循环、非祖先引用及越过仓库边界均报错。`[task].roots` 仍单独负责聚合；继承的 runner 默认值转换到具体子任务。
 
@@ -656,7 +723,15 @@ pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式�
 迁移：显式 `sources`/`outputs` 路径统一属于声明它的配置文件，根配置声明子项目时需要项目路径前缀（如 `sources = ["apps/api/package.json"]`）；内置默认路径仍属于识别的项目。`sources = []` 去掉默认输入，无法证明 freshness；pnpm 和 uv 的共享安装仍保留必需的成员与锁输入。自动准备工具会应用子项目工具选项和来源设置；共享 workspace 要求有效工具上下文一致。
 
 裸 `depends` 名称限定同项目或共享 workspace 内的 provider；跨安装单元使用 `//path:provider`。依赖顺序不会隐式启用未选择的 provider。共享成员的包管理器版本声明冲突会报错。
-可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证；使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
+用 `osdk run deps-monorepo-live` 验证小型 npm 和 Python 项目。任务先运行 `deps-monorepo-selftest`，
+检查退出码、环境隔离、URL 脱敏、超时记录和进程树清理。随后检查安装产物、工作区覆盖范围、
+成员变更、配置继承、自动安装、禁用规则，以及锁定和离线模式下的失败场景。
+子配置可用 `disable = []` 清空继承的禁用列表。
+
+如需保留每条命令的记录，运行
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <目录>`。
+子进程使用独立的状态和缓存目录，不继承外部的索引、代理或工具链设置。
+日志会隐藏 URL 中的凭据和敏感查询参数。
 
 执行适配器位于 `package_sources.rs`；版本策略位于 `version/resolver.rs`。原生解析的来源无法确定时只报告候选，不把文件扫描顺序当作包管理器优先级。详见[包管理器](../guide/tools/package-managers.md)。
 

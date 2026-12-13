@@ -9,7 +9,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Same reason as in ci.yml: the crates.io mirror in .cargo/config.toml sometimes stalls from hosted runners.
+  # Same reason as in ci.yml: a transient network failure on a hosted runner used
+  # to fail a download after Cargo's default of three retries. Each build job now
+  # selects a working source once, before its first download, but a mirror that
+  # starts flapping later still depends on these retries.
   CARGO_NET_RETRY: "10"
 
 jobs:
@@ -78,14 +81,27 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends
           binutils build-essential ca-certificates curl git
       - uses: actions/checkout@v4
-      - name: Install Rust 1.98.0
+      # The container has no Rust or Python of its own. The checked-out Action
+      # installs the published CLI, which is only a bootstrap tool here: the
+      # binaries and tests below come from this checkout. The project lives in
+      # the container's /tmp, not ${{ runner.temp }}, which is a host path in
+      # container jobs.
+      - name: Write minimal tool configuration
         shell: bash
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal --default-toolchain 1.98.0
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" target add "${{ matrix.target }}" \
-            --toolchain 1.98.0
+        run: ./scripts/ci-tool-config.sh /tmp/osdk-tools 1.98.0 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: /tmp/osdk-tools
+          cache: false
+          cache-key: publish-linux-gnu-${{ matrix.target }}-v1
+          install-tools: true
+          install-deps: false
+      # Select once, before the first download. Later cargo invocations in this
+      # job read the replacement this writes into the managed CARGO_HOME.
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
         with:
           key: publish-${{ matrix.target }}-glibc-2.31
@@ -204,9 +220,26 @@ jobs:
           # linker instead emits an interpreter on Debian/Ubuntu.
           echo "CARGO_TARGET_${cargo_target_env}_RUSTFLAGS=-C link-self-contained=yes" \
             >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.98.0
+      # Only the musl jobs need a target beyond the host triple; every other
+      # matrix entry builds natively on a runner whose host triple is the target.
+      - name: Write minimal tool configuration
+        shell: bash
+        run: |
+          extra=""
+          case "${{ matrix.target }}" in
+            *-linux-musl) extra="${{ matrix.target }}" ;;
+          esac
+          ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" "$extra" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
         with:
-          targets: ${{ matrix.target }}
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: publish-native-${{ matrix.target }}-v1
+          install-tools: true
+          install-deps: false
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - uses: Swatinem/rust-cache@v2
         with:
           key: publish-${{ matrix.target }}
@@ -290,16 +323,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.98.0
+      # Publishing always uses the official crates.io index. This job deliberately
+      # does not install the checked-out Action or run scripts/cargo-source.py: a
+      # mirror can lag behind the osdk-core that was published moments earlier,
+      # and osdk-cli pins it with `=version`.
       - name: Authenticate with crates.io
         id: crates-auth
         uses: rust-lang/crates-io-auth-action@v1
         continue-on-error: true
-      - name: Use the official crates.io index for publishing
-        shell: bash
-        run: |
-          if [[ -f .cargo/config.toml ]]; then
-            mv .cargo/config.toml .cargo/config.toml.build-mirror
-          fi
       - name: Select crates.io credential
         shell: bash
         env:

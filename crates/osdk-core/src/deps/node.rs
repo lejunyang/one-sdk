@@ -199,7 +199,7 @@ pub fn plan(
                 args.push("install".into());
                 downgraded_reason = Some(format!(
                     "no package-lock.json in {}; running a non-frozen `npm install`, \
-                     which will create one",
+                     which will create or update a lockfile",
                     project.root.display()
                 ));
             }

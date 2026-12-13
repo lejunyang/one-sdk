@@ -921,6 +921,19 @@ impl Backend for GoPackageBackend {
     }
 
     #[cfg(feature = "install")]
+    fn install_matches_source(
+        &self,
+        _ctx: &Ctx,
+        _tv: &ToolVersion,
+        _install_root: &Path,
+        identity: &InstallIdentity,
+        source: &Source,
+    ) -> Result<bool> {
+        validate_go_source(source)?;
+        Ok(identity.materials.get("proxy") == Some(&source.download_url))
+    }
+
+    #[cfg(feature = "install")]
     async fn list_remote_versions(&self, ctx: &Ctx) -> Result<Vec<VersionInfo>> {
         if let Some(native) = self.native_source(ctx)? {
             if ctx.config.settings.offline {
@@ -1179,7 +1192,11 @@ impl Backend for GoPackageBackend {
         if !tv
             .options
             .contains_key(LOCKED_NATIVE_RUNTIME_VERSION_OPTION)
+            || !tv.options.contains_key(LOCKED_GO_PROXY_OPTION)
+            || !tv.options.contains_key(LOCKED_GO_MODULE_OPTION)
         {
+            // An unresolved request cannot name an exact install yet. Defaulting
+            // its proxy/module here would exclude installed nondefault sources.
             return Ok(None);
         }
         self.lifecycle(ctx, tv)
@@ -1968,6 +1985,83 @@ mod tests {
                 ..Default::default()
             },
         );
+    }
+
+    #[test]
+    fn go_install_identity_requires_resolved_proxy_and_module_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ctx = context(temporary.path(), true);
+        let backend = GoPackageBackend::from_id("go:example.com/acme/tool").unwrap();
+        managed_go(&ctx, "1.24.0");
+        let resolved = selected(&backend, "1.24.0");
+        assert!(backend
+            .dynamic_install_identity(&ctx, &resolved)
+            .unwrap()
+            .is_some());
+        for missing in [
+            LOCKED_NATIVE_RUNTIME_VERSION_OPTION,
+            LOCKED_GO_PROXY_OPTION,
+            LOCKED_GO_MODULE_OPTION,
+        ] {
+            let mut request = resolved.clone();
+            request.options.remove(missing);
+            assert!(
+                backend
+                    .dynamic_install_identity(&ctx, &request)
+                    .unwrap()
+                    .is_none(),
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_go_source_matches_native_identity_without_artifact_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let ctx = context(temporary.path(), true);
+        let backend = GoPackageBackend::from_id("go:example.com/acme/tool").unwrap();
+        let tv = ToolVersion::new(backend.id(), "1.2.3");
+        let mut identity = InstallIdentity::new(
+            backend.id(),
+            "1.2.3",
+            ctx.platform.to_string(),
+            crate::tool::InstallScope::Isolated,
+            &BTreeMap::new(),
+            Vec::new(),
+            BTreeMap::from([("proxy".into(), "https://goproxy.cn".into())]),
+        )
+        .unwrap();
+        let matches = |identity: &InstallIdentity, source: Source| {
+            backend.install_matches_source(&ctx, &tv, temporary.path(), identity, &source)
+        };
+        assert!(matches(
+            &identity,
+            Source::mirror("goproxy.cn", "https://goproxy.cn", 0)
+        )
+        .unwrap());
+        for proxy in [
+            "https://proxy.golang.org",
+            "https://goproxy.cn/other",
+            "https://goproxy.cn.example.com",
+        ] {
+            assert!(!matches(&identity, Source::mirror("other", proxy, 0)).unwrap());
+        }
+        assert!(matches(
+            &identity,
+            Source::mirror("invalid", "https://user:secret@goproxy.cn", 0)
+        )
+        .is_err());
+        let mut authenticated = Source::mirror("headers", "https://goproxy.cn", 0);
+        authenticated
+            .headers
+            .push(("Authorization".into(), "secret".into()));
+        assert!(matches(&identity, authenticated).is_err());
+        identity.materials.clear();
+        assert!(!matches(
+            &identity,
+            Source::mirror("goproxy.cn", "https://goproxy.cn", 0)
+        )
+        .unwrap());
     }
 
     #[test]

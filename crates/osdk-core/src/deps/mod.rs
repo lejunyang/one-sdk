@@ -28,6 +28,7 @@ use crate::error::{Error, Result};
 pub mod catalog;
 pub mod native;
 pub mod node;
+pub mod npm_policy;
 pub mod python;
 pub mod state;
 pub mod verify;

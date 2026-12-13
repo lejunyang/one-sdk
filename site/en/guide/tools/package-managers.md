@@ -66,7 +66,12 @@ launchers in the Node installation. osdk treats those as Node fallback routes,
 not as commands owned by Node: when project or global configuration selects an
 independent manager, its shims always route to that backend; without an
 independent selection, osdk uses an existing Corepack launcher from the active
-Node installation.
+Node installation. If there is no selected manager or bundled launcher,
+a manager installed with `npm install -g` in osdk's shared npm prefix can
+run with the selected Node. Shared pnpm, Yarn and Bun use the configured
+registry policy when fetching packages. Yarn keeps its native configuration
+if its major version is unknown. With no Node or manager selection, pnpm, Yarn
+and Bun shims can use the [original PATH](../config/tool-selection#unselected-shims).
 
 ## Package-manager version discovery
 
@@ -230,6 +235,10 @@ a runtime: its shim resolves Node from the current project's `tool_order` and
 user defaults, without requiring a separate npm/pnpm/Yarn installation. It never
 chooses an arbitrary installed Node or installs a missing runtime automatically.
 
+When a package-manager shim selects a system npm, pnpm, or Yarn and a managed
+Node, its subprocesses also prefer shared npm commands to old copies in the
+Node directory. The selected Node still takes priority for runtime commands.
+
 ```bash
 # In a project with Node selected and installed:
 npm i -g typescript
@@ -260,6 +269,15 @@ do not change.
 Directly invoking a manager binary or using another execution path may require
 `osdk reshim` afterward. These are native installs, separate from the versioned
 `osdk use npm:<package>` receipt/lock workflow.
+
+After a global install or update, osdk also checks read-only whether the
+package's declared `preinstall`/`install`/`postinstall` scripts were allowed by
+the effective npm/pnpm policy. npm 12 and pnpm 10/11 block unapproved scripts by
+default, so the command may exit 0 while files the scripts should have created
+are missing. The hint names the package, script kinds, config location, and
+remedy, but does not edit configuration, run scripts, or change the exit code.
+Inspect existing packages with `osdk doctor`; see
+[npm global install scripts](./npm#when-global-install-scripts-are-blocked).
 
 ```bash
 npm i -g @anthropic-ai/claude-code
@@ -373,3 +391,5 @@ A possible uv workspace delegates the group intact, including membership/exclusi
 index injection; uv may still validate member metadata. Candidate files are not per-field winners. Requirements/constraint inputs with native options or unreadable context, positional `uv pip sync`/`compile` inputs, and explicit config/directory (`-C` included)/offline/dotenv invocation options, including options before subcommands, are delegated to uv;
 false-like UV_NO_CONFIG/UV_OFFLINE/UV_NO_INDEX values do not disable injection merely by existing.
 Native files are not rewritten and failed execution is never retried with a different installer.
+
+The npm shim binds verified global sources to the current installed files for `doctor`. When a record becomes stale, verify the permission against the original installation source. See the npm guide’s global install-script diagnosis.

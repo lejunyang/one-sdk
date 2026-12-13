@@ -115,6 +115,11 @@ monorepo 与严格离线/checksum 用法见 [GitHub Actions](site/guide/project/
 
 ## 快速开始
 
+机器上已有 Node.js、Go、Python 或 Java？离开选择了版本的项目后，
+已有的 shim 可以执行原 PATH 上的同名命令。设置
+`OSDK_SHIM_HOST_FALLBACK=0` 可要求 shim 选定版本。
+[无版本声明时使用已有工具](site/guide/config/tool-selection.md#unselected-shims)。
+
 ```bash
 # 安装多个运行时，并发执行下载。
 osdk --jobs 4 install node@20 python@3.12 go@1.22
@@ -138,7 +143,11 @@ python --version
 每个 osdk 下载在带名称的同一行更新进度，并发下载各占一行；未知大小时显示已下载字节。
 使用 `--quiet` 可隐藏进度输出。
 
-Shell 激活也支持 zsh、fish 和 PowerShell。Fish 激活和撤销在可选保存变量已不存在时仍成功返回。已配置的工具若尚未安装，激活会提示一次并照常激活其余工具，
+Shell 激活也支持 zsh、fish 和 PowerShell。切换项目或运行 `osdk deactivate` 时，
+原 PATH 上的目录（包括预先配置的 shims）会留在原处。从已激活的 Zsh 启动子 shell 后，
+刷新和停用也会保留你对无关 PATH 目录的删除。
+如果使用 Zsh 的 `path` 自动去重，请先开启再激活。激活后才启用，可能导致原有目录无法恢复。
+Fish 激活和撤销在可选保存变量已不存在时仍成功返回。已配置的工具若尚未安装，激活会提示一次并照常激活其余工具，
 不会静默回退到系统可执行文件。需要完整命令说明时，运行 `osdk --help` 或
 `osdk <command> --help`。
 
@@ -247,7 +256,7 @@ osdk project remove ~/tmp/checkout --dry-run
 ```
 
 被绑定的目录仍是逻辑项目根：任务与 deps 照常解析并写到那里，工具配置则
-留在项目之外。同一根上的本地 `osdk.toml` 永远优先于外置配置。移动或删除
+留在项目之外。`osdk task add` 与 `osdk task rm` 直接改写绑定里的 `osdk.toml`，不会新建遮蔽绑定的本地配置。同一根上的本地 `osdk.toml` 永远优先于外置配置。移动或删除
 绑定时只保留或删除外置目录本身——项目文件与共享工具安装都不受影响。
 
 `project show .` 在子目录中也会报告实际选中的项目。`project add` 与
@@ -288,6 +297,10 @@ osdk run ci
 osdk task list
 osdk run ci --dry-run
 ```
+
+如果当前项目 TOML 已声明 `ci`，可以用 `osdk task add ci --run "cargo test"`
+替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。要修改 Windows 专用命令，
+请在 TOML 中编辑 `run_windows`。
 
 构建任务可声明 `sources` 和 `outputs` 启用增量执行。即使源文件没变，修改 `run`
 命令或更换传给任务的实参也会触发重跑。使用 `freshness = "hash"` 时，
@@ -347,6 +360,10 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
+如果选中的 Node 没有自带 `corepack`，可用 `npm install -g corepack@<version>` 安装。
+`corepack` shim 会用选中的 Node 运行这个包。切到无版本声明的目录时，shim 可以
+运行原 PATH 上已有的 `corepack`、`pnpm` 等命令。
+
 在包管理器进程启动前，osdk 可以为 npm、pnpm、Yarn、Bun 和 Deno 选择健康的
 已配置 Registry。用以下命令检查当前选择：
 
@@ -394,16 +411,22 @@ osdk uninstall --global 'npm:@antfu/ni@0.21.12'
 用户 npmrc 里的 `registry`（包括公司内网源）照原地址使用，不换成公共源；源要求登录时安装会失败并说明原因。
 该隔离路径仍不支持 scope 路由。要给全局安装单独指定源，在用户配置里写 `[registries.npm] default` 并设 `[settings.precedence] npm = "osdk"`。
 
+`osdk install npm:<包名>` 的项目隔离安装也会匿名使用 npmrc 里的 registry
+查版本和安装。源要求登录时，可显式指定 osdk 自定义源。
+
 直接调用托管 npm、未加载 shell 激活时，也默认使用共享目录。升级后运行一次
 `osdk reshim` 可更新已有 Node/npm 安装的默认值；仍支持显式覆盖 npm prefix。
 
 Node 版本目录中的旧全局命令需迁移后再发布托管 shim；共享 npm 目录中的命令继续可用。
+两份副本共存时，Node 子进程优先使用共享目录中的普通命令。npm、pnpm 或 Yarn 的 shim
+选中系统安装并搭配受管 Node 时也适用。选中的 Node 自带的运行时命令仍优先于共享目录里的同名命令。
 
 命令发生冲突时，`osdk reshim` 仍重建其他入口，最后列出全部冲突及来源路径，并返回非零退出码。
 
 旧全局包若仍在 Node 版本目录，`osdk doctor` 会列出版本与位置。先用
-`osdk node migrate-packages --from VERSION --to-global` 预览；不同版本用
-`--package NAME` 明确选择源包，加 `--apply` 才迁移。原生或含安装脚本的包默认跳过并保留源副本；
+`osdk node migrate-packages --from VERSION --to-global` 预览。用 `--keep-shared --package NAME`
+保留共享版本并清理旧副本；单独用 `--package NAME` 则用 Node 里的版本替换共享版本。
+确认计划后加 `--apply`。原生或含安装脚本的包默认跳过并保留源副本；
 用 `--package NAME --allow-scripts` 显式纳入，确认预览后再加 `--apply`。预览列出替换版本，
 执行时显示进度和结果，不重复选择提示。未选中的本地包链接保持原样。
 
@@ -416,6 +439,15 @@ Node 版本目录中的旧全局命令需迁移后再发布托管 shim；共享 
 固定宿主的 wrapper 与 Python 环境仍有运行时兼容要求。系统管理器与原生输出覆盖
 保留各自位置，详见[全局安装边界](site/guide/tools/package-managers.md#全局安装自动纳管)
 及[环境变量](site/guide/config/tool-environment.md)。
+
+npm shim 会读取用户 npmrc 中的 `global=true`。需要在项目内安装时，用 `--no-global` 覆盖它。
+
+全局 npm/pnpm 安装或更新后，osdk 会提示被拦的
+`preinstall`/`install`/`postinstall` 脚本，以及缺失或异常的 bin 文件。
+提示会给出包名和所选管理器版本可用的修复办法。`osdk doctor` 检查已安装的全局包。
+受控 `osdk use/upgrade -g npm:PKG` 也会给出这些提示，修复建议使用
+`-o allow_builds=true` 等 osdk 选项。osdk 不修改 npmrc、不自动放行或运行脚本，
+也不改变被包装命令的退出码。详见[全局安装脚本被拦时](site/guide/tools/npm.md#全局安装脚本被拦时)。
 
 `where --global` 与 `uninstall --global` 会显式操作配置精确匹配的用户级 npm 安装；不带
 该标志时继续保持原有项目/隔离行为。卸载只删除选中的身份根，同一包版本的其他身份仍然
@@ -446,6 +478,7 @@ osdk deps --list            # 列出探测到的 provider 与新鲜度
 osdk deps --dry-run         # 打印将要执行的命令，不执行
 osdk deps                   # 兑现整份清单
 osdk deps --verify          # 按包管理器自己的收据校验已装环境
+osdk deps pnpm --verify     # 逐文件校验采用默认安装布局的 pnpm 9 或 10 项目
 osdk deps npm               # 当前工作目录最近的 npm 项目
 osdk deps //:npm            # 只处理配置根
 osdk deps //apps/api:npm    # 只处理指定子项目
@@ -488,6 +521,11 @@ osdk deps --frozen
 沿用 Cargo 选定的工作区锁，默认是根目录的 `Cargo.lock`。成员目录残留的锁不影响归属。
 使用 `--no-install-tools` 前先安装或链接 Rust。独立 crate 已提交 `Cargo.lock` 时，
 首次运行 `osdk deps --frozen` 可以自动准备 Rust。
+
+npm 工作区成员在锁的归属上同理，但不会扩大安装范围：
+`osdk deps //packages/web:npm --frozen` 使用最近的、在祖先 `workspaces` 里声明了它的
+根 `package-lock.json`，在成员目录执行 `npm ci`，只安装这个成员的范围。成员自己带锁时
+用自己的锁；没被任何祖先 `workspaces` 声明的目录不借用祖先锁。搜索止于有效 `osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。同一次选中同一根下的多个成员时合并成一条 `npm ci`，只保留所选范围；成员共用根目录的 `node_modules`，换装另一个成员后先前成员会被判为过期，再次选中会重新安装。这些成员的 npm 设置（构建脚本、环境、源、工具版本（含 `.nvmrc` 等原生文件解析）与超时）必须一致；设置冲突会被拒绝，不会把某个成员的构建脚本权限套用到其他成员。
 
 默认不运行任何依赖的构建或生命周期脚本。需要时按 provider 显式打开，这一项需要你
 批准配置：
@@ -534,7 +572,16 @@ osdk use \
 全新离线构建所需的完整 source graph。Registry 版本记录为 `version-only`，完整 Git
 revision 记录为 `immutable-revision`，Git HEAD/tag/branch 则记录为 `floating-ref`。
 
+安装 Registry crate 时，osdk 会使用 Cargo home 中配置的匿名 sparse 替换源。
+源要求登录时，请显式指定 osdk 自定义源。
+
 指南：[Cargo 开发工具](site/guide/tools/cargo.md)
+
+## 场景：从公司 Conda 频道安装
+
+在 Conda 配置里指定公司频道后，`osdk install conda:<包名>` 会用这些频道查版本和安装。
+用户与环境配置里声明的频道会合并，公司频道不会被后读的列表丢弃。
+详见 [Conda 工具](site/guide/tools/conda.md)。
 
 ## 场景：安装 Go command package
 
@@ -552,13 +599,23 @@ gopls version
 拒绝开启 cgo。osdk 会选择并记录一个 Go proxy，以 staged `GOBIN` 只调用一次精确受管
 `go`，module/build cache 留在 osdk cache 根中。紧凑的 schema 4 lock 记录 proxy、module
 root 与精确 Go runtime，不记录传递 module graph；因此可离线复用精确匹配的完整安装，
-但不能进行全新离线构建。
+但不能进行全新离线构建。固定 Go 工具源后仍可复用来源匹配的完整安装；
+`osdk --offline install go:<module>@latest` 可直接选择它，无需缓存的 proxy metadata。
+已有版本分别使用不同 Go runtime 时，选择与当前 runtime 匹配的最高版本；同样匹配时，1.10.0 优先于 1.9.0。精确锁回放仍使用锁定版本。
 
 在线运行 `osdk install` 时，即使 Go 工具已经安装，也会核对当前代理及私有模块设置是否与锁文件一致。
 
 Go 工具安装保留 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY`（含小写形式）。
 
 指南：[Go 开发工具](site/guide/tools/go.md)
+
+## 场景：带令牌安装 GitHub Release
+
+设置 `OSDK_GITHUB_TOKEN`、`GITHUB_TOKEN` 或 `GH_TOKEN` 时，
+`osdk install github:owner/repo` 默认绕过内置镜像。
+显式自定义 relay、catalog 与制品地址仍可访问，不会收到 GitHub 令牌。
+明确选择 `github` 官方源时，Release 查询与下载只走官方路由。
+详见 [GitHub Release](site/guide/tools/github-releases.md)。
 
 ## 场景：使用各语言生态
 
@@ -612,6 +669,10 @@ osdk rust component add rustfmt --toolchain stable
 osdk rust target add x86_64-pc-windows-gnu --toolchain stable
 osdk rust check --repair
 ```
+
+在项目的 `[tools]` 中设置 `rust = "stable"`，即可使用稳定渠道。
+在 GNU Linux 上，也可用 `osdk install rust@stable-gnu -o targets=wasm32-unknown-unknown`
+为同一套工具链补装交叉编译目标。
 
 用 `osdk rust override import PATH` 把隔离 rustup 的目录覆盖写入从 `PATH` 向上找到的最近 osdk 项目配置。省略 `PATH` 时从当前目录开始。导入要求已有项目配置。
 
@@ -822,7 +883,8 @@ osdk skills remove web-design-guidelines
 
 ## 场景：控制下载源、离线与安全策略
 
-让 osdk 排序可用下载源、固定首选镜像、添加可信内网源，或只为一条命令覆盖来源：
+让 osdk 排序可用下载源、固定首选镜像、添加可信内网源，或只为一条命令覆盖来源。
+Cargo、Conda、项目内隔离安装的 npm 工具，以及显式 pin 或 `--source` 的 Go 工具，在复用同版本前会核对来源。换源会从选定源安装，失败保留旧安装。
 
 ```bash
 osdk source list node
@@ -977,7 +1039,9 @@ osdk container doctor --runtime docker
 `daemon.json` 路径和重启步骤见容器指南。
 
 Registry 测试只使用匿名 HTTPS，可检查 image digest、平台选择与有界 Range，并对通过
-内容校验的 mirror 排序。固定 digest 的镜像即使 upstream 不可达也能验证 mirror；可变 tag
+内容校验的 mirror 排序。Registry 测试和 mirror 测速中，`linux/arm64` 和 `linux/arm64/v8`
+都选择默认 ARM64 变体，`linux/arm` 和 `linux/arm/v7` 都选择默认 ARM 变体。
+固定 digest 的镜像即使 upstream 不可达也能验证 mirror；可变 tag
 仍必须由 upstream 解析。每份 mirror plan 只针对一个已配置 policy（Docker Hub 也可使用
 内置 policy）和一个显式 Docker、containerd 或 BuildKit 控制面，并报告确定的 `plan_id`；
 本来可执行的本地 plan 如果没有

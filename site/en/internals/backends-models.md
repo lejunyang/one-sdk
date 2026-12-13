@@ -45,7 +45,7 @@ packages remain outside this osdk-owned install identity.
 | `maven` (`mvn`) | Built-in single-release record; effective sources ranked by probes | Fixed SHA-512; verified per-source fallback | Current catalog contains one version |
 | `gradle` | Ranked Gradle version indexes; absolute distribution URLs rebased across sources | Index SHA-256; verified per-source fallback | Supports finished releases and explicitly requested previews from the index |
 | `kotlin` (`kotlinc`) | Built-in single GitHub release; effective sources ranked by probes | Fixed SHA-256; verified per-source fallback | Current catalog contains one version |
-| `rust` (`rustup`) | rustup channel/version; official, rsproxy, and TUNA | SHA-256 for rustup-init, then isolated rustup runs against each ranked source until the complete command succeeds | Toolchains bypass archive CAS; supports `profile`, `components`, and `targets`; exports isolated `RUSTUP_HOME`/`CARGO_HOME` |
+| `rust` (`rustup`) | rustup channel/version; official, rsproxy, and TUNA | SHA-256 for rustup-init, then isolated rustup runs against each ranked source until the complete command succeeds | Toolchains bypass archive CAS. Supports `profile`, `components`, and `targets`. Exports isolated `RUSTUP_HOME` and `CARGO_HOME`, plus `RUSTUP_TOOLCHAIN` with the selected name. |
 | `deno` | `deno` packument plus `@deno/<platform>` | npm SRI | Platform package; exports `DENO_DIR` |
 | `bun` | `bun` packument plus `@oven/bun-<platform>` | npm SRI | Platform package; exports `BUN_INSTALL_CACHE_DIR` |
 | `zig` | Ranked `index.json` endpoints; absolute tarball URLs rebased across sources | SHA-256 from the index entry; verified per-source fallback | Platform key uses LLVM CPU tokens; the archive name is read from the index rather than assembled, because the layout changed during 0.14; `master` is exposed as a prerelease; exports `ZIG_GLOBAL_CACHE_DIR` |
@@ -120,7 +120,16 @@ artifacts after the upstream adopted them, which for LLVM means 19.1.0 onward an
 only some assets per release, so switching digest source per version and platform
 is the `[[archive.overrides]]` case rather than an edge case.
 
-[`GithubBackend`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/backend/github.rs) is a namespaced backend constructed at runtime. It reads up to 1,000 paginated releases, ignores drafts, applies prerelease policy, and scores assets for OS, architecture, and libc. Explicit rules handle non-standard asset names. Online, when signature verification is enabled, an available trusted minisign checksum manifest overrides a preloaded static digest; otherwise the static digest is used before ordinary sidecar/shared checksum discovery. The configured GitHub attestation policy is applied independently. GitHub API, page, Raw, release asset, and attestation URLs all use the same normalized source candidates, while credentials are sent only to the official API host.
+[`GithubBackend`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/backend/github.rs) is a namespaced backend constructed at runtime. It reads up to 1,000 paginated releases, ignores drafts, applies prerelease policy, and scores assets for OS, architecture, and libc. Explicit rules handle non-standard asset names. Online, when signature verification is enabled, an available trusted minisign checksum manifest overrides a preloaded static digest; otherwise the static digest is used before ordinary sidecar/shared checksum discovery. The configured GitHub attestation policy is applied independently. Anonymous requests retain ranked, normalized source candidates. With a token,
+default routing excludes built-in mirrors and normalizes known older-lock proxy
+prefixes; explicit custom relays remain configured routes. Non-GitHub catalogs and
+assets remain accessible. With a token and an explicit pin, backend source selection
+first narrows to that source, before the common transport policy. The Custom filter
+therefore cannot replace an official pin with a relay. The common entry first
+normalizes GitHub URLs using full source mappings and legacy gh-proxy compatibility,
+then filters transports, so old locked assets use the current pinned relay.
+Non-GitHub URLs remain unchanged. Checksums follow the transport list; only official HTTPS
+API requests carry Authorization. Custom GitHub Enterprise APIs remain unsupported.
 Its supported asset, platform, catalog-digest, rename, bin, and strip options are
 validated as public identity inputs and stored in the schema-1 dynamic install manifest.
 `catalog-url` is accepted for acquisition but deliberately omitted because the

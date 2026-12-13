@@ -39,19 +39,12 @@ shim 5.15 MB. Real binary paths come from the existing `Backend::bin_paths`.
 
 ## Why not through the shim
 
-The first idea was to invoke package managers through osdk's shims. Measured, it
-does not work:
-
-```
-$ <data>/shims/pnpm.cmd install
-osdk-shim: no version of 'pnpm' selected (set one with 'osdk use pnpm@<version>')
-```
-
-A shim requires a version already selected for the current directory, and the
-typical `deps` situation is precisely "pnpm was just installed and the project has
-never run `use`". So `deps` resolves real binaries via `Backend::bin_paths` and
-**prepends** node's bin directory to the child process PATH -- the latter is
-required, because dependency scripts call `node` directly.
+`deps` runs the package manager version selected for dependency installation.
+A newly installed version may have no project declaration yet, and an unselected
+shim can try the [original PATH](../guide/config/tool-selection#unselected-shims).
+`deps` resolves the selected executable via `Backend::bin_paths` and prepends
+the corresponding Node bin directory to the child PATH so dependency scripts
+can call `node` directly.
 
 ## osdk owns the frozen decision
 
@@ -388,41 +381,24 @@ failure recommends clearing the cache and reinstalling.
 
 ### pnpm: the receipt is in the store, and its address comes from the lock
 
-**Nothing** about pnpm's layout resembles npm's, so how to read it was measured
-rather than inferred (pnpm 9.15.1):
+`node_modules/.modules.yaml` supplies `storeDir`. osdk reads it with a YAML
+parser, which also accepts the JSON object written by pnpm 10. The manifest's
+`storeDir` text is used as the index path prefix; the suffix is joined with the
+host's `Path`, so a cross-platform read can mix `/` and `\` and the result is
+not necessarily a host-native absolute path. The store's JSON indexes hold file
+sizes and SHA-512 digests. The package ID and tarball integrity in
+`pnpm-lock.yaml` determine the index address.
 
-- There is **no** `node_modules/.package-lock.json`.
-- `node_modules/.modules.yaml` exists but carries layout metadata only --
-  `storeDir`, `virtualStoreDir`, `nodeLinker` -- and **nothing per package**. It is
-  a locator, not a receipt.
-- `node_modules/<pkg>` is a junction (Windows) or symlink into
-  `node_modules/.pnpm/<name>@<version>/node_modules/<name>`, whose files are in
-  turn hardlinks into the content-addressable store.
-- The integrity in `pnpm-lock.yaml` is the **tarball** digest, which cannot be
-  recomputed from an unpacked tree.
+- pnpm 9 uses v3 at `files/<first two hex digits>/<rest of digest>-index.json`.
+- pnpm 10 uses v10 at `index/<first two hex digits>/<next 62 digits>-<package ID>.json`.
+  Registry package IDs use `name@version`. pnpm replaces path-special characters
+  such as `/` with `+` in the filename.
 
-That very nearly produced the conclusion that pnpm has nothing checkable offline.
-The real receipt is in the store: `files/<xx>/<...>-index.json`, carrying
-**per-file** `integrity` (sha512), `size` and `mode`. Measured on ms@2.1.3's four
-files, every sha512 reproduces the bytes on disk exactly.
-
-The key point is that the index does **not** have to be searched for: base64-decode
-the tarball integrity, render it as hex, and the first byte is the subdirectory
-while the rest is the filename stem. Measured: `sha512-6Flzub...` maps exactly onto
-`files/e8/5973b9...-index.json`. That mapping has a test of its own, using the real
-path pnpm wrote -- otherwise changing the prefix from one byte to two would go
-unnoticed by every test.
-
-This brings a limitation worth stating plainly: **verification needs both halves**
--- the project's lockfile for the addresses, this machine's store for the digests.
-For a checkout from another machine, or after a prune, the only honest answer is
-`ReceiptMissing`.
-
-In exchange, pnpm's receipt is **stronger** than npm's. npm only goes down to the
-package, so an edit that preserves a file's length is invisible to it; pnpm has a
-digest per file, so flipping one byte is reported. That has its own test, because a
-test that only checks "changed contents are caught" would pass on the size
-comparison alone, leaving the digest check deletable without anything noticing.
+Both layouts derive the address by decoding the tarball's base64 SHA-512 digest
+to hex. Each file record in the index must have a valid SHA-512 digest. If an
+index is missing or cannot be read or decoded, L2 reports the full path, store
+version, and reason. It still checks other packages and includes their file
+counts. A same-length edit reports the actual and recorded SHA-512.
 
 Dispatch order is load-bearing too: look for `.pnpm` first, fall back to npm. An
 npm install followed by a pnpm one leaves the old `.package-lock.json` in place, and
@@ -666,6 +642,142 @@ A standalone crate with a local lock also keeps `--locked` for plain `deps`
 in that case, so Cargo can validate the lock.
 `sources = []` disables freshness for Cargo.
 
+## npm workspace lock ownership
+
+When an npm member has no `package-lock.json` of its own, native npm uses the root
+lock of the nearest ancestor that lists it under `workspaces`. osdk resolves that
+chain statically at planning time: it walks up from the member directory, stops at
+the directory holding the configured `osdk.toml`, and stops at the first ancestor
+that declares the member. `workspaces` may be a bare array or `{ "packages":
+[...] }`. npm first folds the pattern strings, in declared order, into a final
+include set and exclude set, then expands the includes: an entry with an odd
+number of leading `!` joins the exclude set, and a later include revokes an
+earlier exclusion only when the include *string* matches that exclusion glob;
+otherwise the exclusion stays. In `['packages/*', '!packages/b', 'packages/?']`
+the `b` directory therefore remains excluded, because `packages/?` and
+`packages/b` are different strings and the later include does not re-add it.
+Directory matching reuses the pnpm/uv `matcher` / `expand` / `check_boundary`
+helpers instead of a second directory scan. The decision starts no process, so
+`--dry-run` and `--no-install-tools` reach the same answer as a real install. An
+ancestor manifest that exists but will not parse is an error naming the file
+rather than a silent skip, which would attach the member to an outer lock. A
+subdirectory that no ancestor declares does not borrow an ancestor lock, and a
+member with its own lock keeps it.
+
+Ownership decides only *which lock is effective*, not *what gets installed*: the
+command, cwd, install scope and recorded manifest stay the member's. `npm ci` runs
+in the member directory and installs the member's scope; it does not expand to the
+whole workspace the way pnpm/uv shared installations do. Removing the root lock
+fails the frozen check and names both the member directory and the searched
+workspace root; a non-frozen run downgrades to `npm install` and says a lockfile
+will be created or updated.
+
+The result is carried on the same `NativeLockOwner` channel Cargo uses, dispatched
+by provider. Freshness inputs are the member manifest, the root manifest and the
+root lock: the provider's default `package-lock.json` is dropped (the member
+usually has none) and the root lock's path is added. The required `node_modules`
+output and the `node_modules/.package-lock.json` receipt read by `--verify` both
+resolve at the owner root, because npm hoists the installation there. The
+`osdk.lock` entry records the member manifest plus the root lock's path relative
+to `osdk.lock` (for example `../../package-lock.json`), kind and sha256, and no
+workspace coverage; it falls back to an absolute path only when no relative
+spelling exists. An old absolute record is re-anchored to the current ownership
+root during verify, so a moved project checks the new checkout rather than the old
+directory. Discovery criteria (`detect_in`, double-lock conflicts, the pnpm member
+other-installer exemption) are unchanged: an ancestor lock enters only at planning
+time and never makes a member look like it has its own lock.
+
+Members of one workspace share the ownership root's `node_modules`, and `npm ci`
+replaces it as a whole. The ownership root therefore stores **one round of
+install evidence**: the members that command actually installed (relative to the
+root, `/`-separated), each member's input fingerprint, and the execution
+configuration it used. A single-member install records only that member; a root
+install records only `.` (the root itself); a call that selects several members
+becomes one `npm ci` with `--workspace=<member>` for each and records every
+member by the plan it actually ran, instead of running installs that clear each
+other. Freshness requires all three to agree: the member appears in the
+evidence, its input fingerprint matches, and the execution configuration
+matches. A root round records only `.`, so installing the root never makes a
+member fresh and never revives a member fingerprint from an earlier round. An
+old cache that has only paths and no per-member fingerprints is treated as
+stale, so the next selection reinstalls. A cache written before this evidence
+existed is stale too, for the root project as well: its old provider hash can
+still match while the shared `node_modules` is member-scoped, so the first run
+at the root after the upgrade reinstalls once and records a complete round. The
+evidence is cleared before an install starts; if the command fails it stays invalid, so selecting any member
+again reinstalls.
+
+The execution configuration includes the install policy npm actually applies:
+the inherited `NODE_ENV`, `npm_config_omit` / `production` / `include` / `only`,
+overlaid with `[deps].env`, resolved by npm's precedence (environment above
+`.npmrc`, and `NODE_ENV=production` supplies a default `dev` only when no `omit`
+is configured) into whether `devDependencies` are omitted. Execution, the
+ownership-root fingerprint and `--verify` share that one policy, so setting or
+unsetting `NODE_ENV=production` invalidates the previous round and reinstalls
+under the new policy instead of treating a tree that omitted dev dependencies as
+up to date. An empty environment value is skipped the way npm skips it (falling
+back to `.npmrc` or the default); only an explicit `.npmrc omit=` overrides the
+`NODE_ENV` default. The user `.npmrc` location comes from that same effective
+environment: a `npm_config_userconfig`, `HOME` or `USERPROFILE` declared in
+`[deps].env` replaces the inherited one, so execution, the ownership-root
+fingerprint and `--verify` read one config file. Windows treats `UserProfile`
+and `USERPROFILE` as the same variable. Unix distinguishes them. A relative path is resolved
+against the npm child's working directory (the member directory when a member
+is selected), so these checks read the file npm itself reads. Planning
+replaces a relative value with the absolute file it reaches from that
+directory, and the group comparison, the fingerprint, `--verify` and the
+command itself all use that one path. Otherwise an inherited config could make
+`--verify` treat a missing dev dependency as omitted by design.
+
+When `--verify` finds no usable cache -- a moved checkout whose old absolute
+root key no longer resolves, or evidence with no fingerprints -- it does not
+trust the root receipt alone. It resolves each selected member's declared
+dependencies against the current workspace lock to the location npm should have
+used: from the member directory upward, the first `<dir>/node_modules/<name>`
+present in the lock. It then requires the native receipt to record that same
+location with the lock's version, and checks the package on disk. A workspace
+link has no version to compare, so the receipt must record the lock's link
+target instead, and the symlink or junction on disk is followed to where it
+actually resolves. A link repointed at another member that still exists is a
+directory whose locked target exists too; only comparing destinations finds it,
+and the finding names both the expected and the actual target. Two members
+that depend on the same name at different versions therefore map to different
+lock locations, so a same-named directory at the root cannot make the nested
+member pass. The correct member still passes after moving to a new path, while a
+removed dependency, a version replaced by a sibling's install, or a removed
+member fails. When the cache exists and names only a different member, verify
+reports that failure directly instead of hiding it behind the root receipt. The
+`auto` preflight still only checks freshness and never runs this deep check.
+
+Coordinating members of one root feeds into the existing `depends` scheduling: the
+combined command waits until every selected member's **external** prerequisites
+have run, while dependencies between the members themselves are satisfied by that
+one command. A `depends` step (for example one that generates a local package
+file) therefore cannot be preempted by an earlier member in the same root. The
+root install, a single-member install and a multi-member install share the
+ownership root's install lock, so two terminals installing different members do
+not replace the same `node_modules` concurrently. The combined command carries a
+single execution configuration, so planning compares the group's plans and
+effective settings first: any difference in build-script permission,
+environment, offline flags, source/tool selection, resolved tool versions (for
+example a `.nvmrc` Node pin), `dir` or timeout is an error asking for identical
+settings, never the first member's permission or runtime applied to the rest.
+The environment is compared after anchoring: two members that declare the same
+relative `npm_config_userconfig` which reaches a different file from each
+member's directory cannot be satisfied by one command, and the error names
+both files. Different spellings that reach one file may be merged, and the
+root command reads that file by its absolute path.
+Only a compatible group runs, and each member records its manifest, lock
+entry and success fingerprint from the plan that actually executed.
+
+Single items and coordinated groups use the same `run_unit` lifecycle: preview
+or early non-shared freshness skip, installation lock and recheck, tool
+preparation and any required Cargo replanning, old npm evidence invalidation,
+command execution, then successful member and ownership-root publication. Only
+command construction differs: singles keep their cwd and arguments; npm groups
+add the selected workspace arguments at the ownership root. System policy never
+reuses success caches before or after the lock and writes no portable records.
+
 ## The auto gate: freshness only, never a deep scan
 
 `auto` defaults to `true` and covers a bare `install`, `run` and `exec`. That
@@ -780,13 +892,17 @@ overwrote the promise the lock had recorded.
 
 ## Measured versions
 
-Every claim above about external tool behaviour was measured on Windows x64 on
-2026-09-22: node v22.23.2, npm 10.9.8, pnpm 9.15.1 and 12.5.1, yarn 1.22.19 and
-4.6.0 (via corepack 0.34.6), bun 1.4.2.
+The Windows x64 dependency installation and script-control checks on 2026-09-22
+used Node v22.23.2, npm 10.9.8, pnpm 9.15.1 and 12.5.1, yarn 1.22.19 and 4.6.0
+(via corepack 0.34.6), and bun 1.4.2.
 
 Whether a script actually ran was determined by having it append a line to a
 marker file and then reading that file -- not by the exit code, which being 0
 proves nothing about scripts not running.
+
+The pnpm L2 verification checks on 2026-11-27 used Linux x86_64, Node v22.23.5,
+and pnpm 9.15.1 and 10.34.2. Both versions installed the same tarball to check a
+clean installation, a same-length file edit, and a missing index.
 
 `deps.<provider>.run` also overrides built-in commands; use an argv array such as `run = ["pnpm", "install", "--offline"]` to preserve argument boundaries. Overrides require trust and cannot guarantee frozen installation or disabled scripts. `timeout = "5m"` bounds each command and its process tree. `outputs = []` disables output tracking. Legacy source fields have been removed; see the unified package-source guide.
 
@@ -809,7 +925,7 @@ outputs = []
 
 `auto = false` keeps explicit `osdk deps` available; `disable` removes a provider from all execution. Arrays replace defaults, including empty arrays; environment keys merge. Ownership comes from manifests and native locks before filters are applied. Contradictory locks or multiple eligible managers fail. Overlapping roots produce one plan per canonical project/provider, including calls from subdirectories. Conflicting overlapping project overrides fail. `--filter .` selects the root and other filters exclude it; `--list --all --explain` shows selection, effective options and commands. `[task].roots` aggregates tasks separately.
 
-Native pnpm and uv workspace members are discovered only below explicitly declared workspace roots. Native member patterns and exclusions define membership; unrelated nested projects remain separate. Selecting a member expands to one shared root installation and explains that expansion. uv workspaces run `uv sync --all-packages` (ordinary root sync does not cover all members). Shared options must agree, including auto/disable, commands and indexes; conflicts and member-owned lockfiles of the workspace's own installer (such as a member `pnpm-lock.yaml`) fail. A member's lockfile of **another** installer (such as a `package-lock.json` kept for a separate npm deployment) does not decide ownership: the shared installation runs at the root and pnpm itself ignores it. osdk neither reads nor changes that file and lists it as a `note:` under `--list --explain`. A member with neither a `packageManager` declaration nor a lockfile of the workspace's installer belongs to that installer even when other providers of the ecosystem are enabled (such as `[deps.npm]` for a separate project in the repository); outside a workspace the same directory is still ambiguous. A member's own `packageManager` declaration still applies, and two lockfiles in a workspace root or a standalone project still conflict. Freshness includes workspace declarations, member paths/manifests, shared locks, effective options and installed tool versions. Native successful coverage is recorded in managed deps state; a custom override has unverified coverage. Installation and state recording are serialized by project within the same osdk cache. Native recursive patterns need a directory prefix (`packages/**`); bare `**` is rejected.
+Native pnpm and uv workspace members are discovered only below explicitly declared workspace roots. Native member patterns and exclusions define membership; unrelated nested projects remain separate. Selecting a member expands to one shared root installation and explains that expansion. uv workspaces run `uv sync --all-packages` (ordinary root sync does not cover all members). Shared options must agree, including auto/disable, commands and indexes; conflicts and member-owned lockfiles of the workspace's own installer (such as a member `pnpm-lock.yaml`) fail. A member's lockfile of **another** installer (such as a `package-lock.json` kept for a separate npm deployment) does not decide ownership: the shared installation runs at the root and pnpm itself ignores it. osdk neither reads nor changes that file and lists it as a `note:` under `--list --explain`. A member with neither a `packageManager` declaration nor a lockfile of the workspace's installer belongs to that installer even when other providers of the ecosystem are enabled (such as `[deps.npm]` for a separate project in the repository); outside a workspace the same directory is still ambiguous. A member's own `packageManager` declaration still applies, and two lockfiles in a workspace root or a standalone project still conflict. Freshness includes workspace declarations, member paths/manifests, shared locks, effective options and installed tool versions. Native successful coverage is recorded in managed deps state; a custom override has unverified coverage. Installation and state recording are serialized by project within the same osdk cache. Native recursive patterns need a directory prefix (`packages/**`); bare `**` is rejected. npm native workspaces do not use this shared installation: a member takes the nearest root lock for a frozen install but still runs in the member directory with the member's scope, as described in "npm workspace lock ownership" above.
 
 Explicit inheritance: a child `osdk.toml` can set `extends = "../../osdk.toml"`. Directory nesting alone does not inherit configuration. Priority is CLI/environment, child fields, explicitly inherited ancestor fields, user configuration, then defaults. Maps merge by key (including env); scalar values and arrays replace, so `false` and `[]` are meaningful. Inherited dependency sources/outputs/dir and task dir/file paths belong to their declaring file. Keep discovery roots/projects in the catalog root; a discovered child cannot redefine the catalog. Per-project declarations supply defaults to an inheriting child, whose explicit provider fields take precedence. An independent child config declares its own providers. Root and child dependency calls use the same catalog and effective provider/tool options. Each executable or source-changing config file in the chain needs its own trust; trusting a child file does not trust its parent. Self cycles, non-ancestor references and repository-boundary escapes fail. Task aggregation stays separate in `[task].roots`; inherited runner defaults are materialized into rooted task definitions.
 
@@ -817,7 +933,15 @@ Explicit inheritance: a child `osdk.toml` can set `extends = "../../osdk.toml"`.
 Migration: explicit `sources`/`outputs` paths now belong to their declaring config file, including root declarations for sub-projects; prefix them with the project path where needed (for example `sources = ["apps/api/package.json"]`). Built-in default paths still belong to the detected project. `sources = []` removes default inputs and cannot establish freshness; shared pnpm and uv installs retain mandatory membership and lock inputs. Child tool options and source settings apply during automatic tool preparation; shared workspaces require one consistent effective tool context.
 
 Bare `depends` names order providers in the same project or shared workspace; use `//path:provider` for a different installation unit. Selection does not implicitly enable omitted dependencies. Shared member package-manager version conflicts fail.
-Run the opt-in real-project smoke with `osdk run deps-monorepo-live`, or `python scripts/test-deps-monorepo.py --bin target/debug/osdk`. It uses temporary state and small npm/Python packages; it checks actual artifacts, shared coverage, member changes, inheritance, auto/disable and locked/offline failure paths. A discovered child may explicitly replace an inherited `disable` list with `[]`.
+Run `osdk run deps-monorepo-live` to check small npm and Python projects. The task starts with
+`deps-monorepo-selftest`, which checks exit codes, isolation, URL masking, timeouts and process cleanup.
+The live run checks installed files, workspace coverage, changes to members, inheritance, automatic
+installs, disabled providers and locked or offline failures. A child can clear inherited exclusions with `disable = []`.
+
+To keep the per-command logs, run
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <dir>`.
+Each child uses isolated state and caches. It inherits no index, proxy or toolchain settings.
+Logs mask URL credentials and sensitive query parameters.
 
 The shared execution adapter is `package_sources.rs`; version policy is in `version/resolver.rs`. Native file discovery is candidate evidence, not a claim about the native effective winner. See [package managers](../guide/tools/package-managers.md).
 

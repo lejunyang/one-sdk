@@ -85,6 +85,31 @@ pub trait Backend: Send + Sync {
     /// download base, return a URL to fetch for measuring throughput.
     fn probe_url(&self, ctx: &Ctx, source: &Source) -> Option<String>;
 
+    /// Narrow the configured candidates before any source probes or downloads.
+    #[cfg(feature = "install")]
+    fn restrict_sources(&self, _ctx: &Ctx, sources: Vec<Source>) -> Result<Vec<Source>> {
+        Ok(sources)
+    }
+
+    /// Verify local provenance before reusing an install with an explicit source.
+    /// The default requires an artifact receipt; backends publishing native
+    /// receipts must interpret their own source identity instead.
+    #[cfg(feature = "install")]
+    fn install_matches_source(
+        &self,
+        _ctx: &Ctx,
+        _tv: &ToolVersion,
+        install_root: &std::path::Path,
+        _identity: &crate::tool::InstallIdentity,
+        source: &Source,
+    ) -> Result<bool> {
+        Ok(
+            crate::pipeline::artifact_receipt_at(install_root).is_some_and(|receipt| {
+                crate::source::url_is_under_base(&receipt.url, &source.download_url)
+            }),
+        )
+    }
+
     /// The native environment variables that point this toolchain at a mirror,
     /// if it has any. Returning `Some` opts the backend into ranking an ambient
     /// value alongside its built-in sources; see [`crate::source::env`].
@@ -244,8 +269,17 @@ pub trait Backend: Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// Executable names known without inspecting a particular installation.
+    /// A leftover shim can use these to identify its backend after uninstall.
+    /// Commands discovered only in a release still require an installed copy.
+    fn declared_bin_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Executable names this version exposes (used to generate shims).
-    fn bin_names(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<String>>;
+    fn bin_names(&self, _ctx: &Ctx, _tv: &ToolVersion) -> Result<Vec<String>> {
+        Ok(self.declared_bin_names())
+    }
 
     /// Exact identity selected for a dynamic install. `None` retains inventory
     /// discovery for backends whose artifact identity is learned at install.
@@ -282,7 +316,7 @@ pub fn bin_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
-                if !looks_like_library(&path) && is_executable(&path) {
+                if is_published_command_file(&path) {
                     if let Some(stem) = exe_stem(&path) {
                         names.insert(stem);
                     }
@@ -291,6 +325,17 @@ pub fn bin_names_in_dirs(dirs: &[PathBuf]) -> Vec<String> {
         }
     }
     names.into_iter().collect()
+}
+
+/// Whether a concrete file found under a bin directory is a published command.
+///
+/// One predicate for every caller that has a real path: the directory scan, a
+/// backend's ownership capture and anything else deciding what to publish must
+/// not disagree about what counts as a command. Judging a *name* without a file
+/// (a package manifest of paths) is a different question; see
+/// [`has_executable_extension`].
+pub(crate) fn is_published_command_file(path: &std::path::Path) -> bool {
+    !looks_like_library(path) && is_executable(path)
 }
 
 #[cfg(unix)]

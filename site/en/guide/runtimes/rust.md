@@ -17,10 +17,20 @@ osdk install rust@nightly -o profile=minimal \
 | `components` | Comma-separated rustup components | empty |
 | `targets` | Comma-separated rustup targets | empty |
 
-`latest`, `lts`, and `system` map to `stable`; `stable`, `beta`, `nightly`, and
-exact toolchains are otherwise passed through to isolated rustup. The rustup
-bootstrap itself uses `minimal` and installs no default toolchain. Runtime
-exports `RUSTUP_HOME=<data>/rustup` and `CARGO_HOME=<data>/cargo`.
+During installation, `latest`, `lts`, and `system` map to `stable`; `stable`,
+`beta`, `nightly`, and exact toolchains are otherwise passed through to isolated
+rustup. The rustup bootstrap itself uses `minimal` and installs no default toolchain. When osdk
+selects a Rust toolchain, it exports `RUSTUP_HOME=<data>/rustup`,
+`CARGO_HOME=<data>/cargo`, and the selected name as `RUSTUP_TOOLCHAIN`.
+A project with `rust = "stable"` selects the isolated rustup stable channel.
+Install it with `osdk install rust@stable`. Select a linked local toolchain by
+its registered name.
+rustup accepts abbreviated targets such as `stable-gnu` on GNU Linux. osdk
+resolves these names through isolated rustup for installation and execution.
+On an existing toolchain, `osdk install` adds any missing `components` and
+`targets` explicitly requested. An offline install requires them to be present.
+If the toolchain was removed through rustup, reinstall it with the matching
+osdk command, for example `osdk install rust@1.98.0`.
 The lock preserves those floating channel names too, so reinstalling `stable`,
 `beta`, or `nightly` later may yield a newer toolchain. Use an explicit or dated
 toolchain when the result must be immutable.
@@ -37,9 +47,8 @@ On install and on `osdk reshim`, osdk generates shims for **every** executable i
 the active toolchain `bin` and the isolated `CARGO_HOME/bin`, not just the five core
 launchers `rustc`, `cargo`, `rustup`, `rustfmt`, and `clippy-driver`. rustup proxies
 such as `rustdoc`, `rust-analyzer`, and `cargo-miri`, together with any CLI installed
-later through the managed `cargo`, are exposed as well. These shims still inject the
-isolated `RUSTUP_HOME`/`CARGO_HOME` at run time, so they can never reach a system
-rustup.
+later through the managed `cargo`, are exposed as well. Rust toolchain shims use
+the isolated rustup homes and the toolchain selected for the current directory.
 
 Third-party tools installed with the managed `cargo install` land in `<data>/cargo/bin`
 (not the system `~/.cargo`); run `osdk reshim` once afterwards to make a new command
@@ -106,5 +115,21 @@ osdk rust toolchain link NAME PATH
 - `override export` writes the active osdk Rust pin for that directory as an isolated rustup directory override.
 - `toolchain link` requires a canonicalizable `PATH` containing `bin/`; `NAME` cannot contain whitespace or slashes or equal `.` or `..`.
 
-A linked toolchain can run through shims and activation, but it is a machine-local
-path and `osdk lock` rejects it as a reproducible artifact.
+After linking, set `rust` to the full registered name in the project's
+`osdk.toml`. This entry selects a toolchain named `local-dev`.
+
+```toml
+[tools]
+rust = "local-dev"
+```
+
+Use `osdk where rust@local-dev` to check that registration. If only `dev` is
+registered, the query reports `local-dev` as missing.
+
+Use `osdk exec -- cargo build` or activate the shell. Run `osdk reshim` to
+refresh the shim entry points after linking. When the linked toolchain has no
+Cargo, rustup borrows Cargo from an installed release channel in the isolated
+rustup home, preferring nightly, then beta, then stable. Cargo still compiles
+with the linked toolchain's `rustc`. See [rustup's custom toolchain guide](https://rust-lang.github.io/rustup/concepts/toolchains.html#custom-toolchains).
+
+`osdk lock` rejects linked toolchains because their paths are local to the machine.

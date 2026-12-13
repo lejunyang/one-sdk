@@ -2,6 +2,10 @@
 
 配置参考：[适用的 tool_order 来源](../config/tool-selection#node)、[项目来源诊断](../config/tool-selection#inspect-sources)、[本工具的选择器、托管变量与缓存覆盖](../config/tool-environment#node)。
 
+离开 Node 项目后，已有的 `node`、`npm`、`npx` shim 在无版本声明的目录可使用
+[原 PATH 上的工具](../config/tool-selection#unselected-shims)。有 Node 版本声明
+时，未独立选择的 npm 仍使用该 Node 自带的版本。
+
 ```bash
 osdk install node@20
 osdk install node@20.19.0 -o corepack=true
@@ -33,23 +37,37 @@ Node 版本列表会合并所有可达 source 的 index，并保留排序靠前�
 
 Node 只声明 `node` 和实际存在的 `corepack`，不会把同目录第三方命令当作运行时自带能力。
 旧全局包不会被 `reshim` 搬迁或删除；只有旧目录副本时，需先按下节迁往共享 prefix
-再发布 shim。共享 npm 中的同名命令可以正常发布，不再与 Node 产生归属冲突。
+再发布 shim。选中的 Node 没有自带 `corepack` 时，可以用 `npm install -g corepack@<version>`
+安装，shim 会用选中的 Node 运行它。未选择 Node 时，shim 可以运行
+[原 PATH](../config/tool-selection#unselected-shims) 上的宿主 `corepack`。
+
+迁移前，`node`、shim 启动的全局命令、动态 npm 工具和 `osdk exec --tool node@版本` 的子进程
+先找到显式选中工具自己的普通命令，再找共享 npm 的普通命令，最后才是该 Node 目录里的旧副本。
+如果共享目录里也有 `node`、`npm`、`npx` 或 `corepack`，选中的 Node 自带的对应命令仍然优先。
+例如共享目录同时提供 `node` 和新版 `codex` 时，子进程会执行选定的 Node 和共享版 `codex`。
+`osdk exec --tool` 会先发布 shim，若发布时遇到重名冲突，会在启动子进程前报告冲突。
 
 ## 将旧 Node 全局包迁往共享目录
 
 `osdk doctor` 会列出 Node 各版本目录里的旧全局包、精确版本和路径，以及共享目录中的
-重复版本。先预览，再明确选择要保留的源包版本：
+重复版本。先预览，再明确选择要保留共享版还是 Node 版：
 
 ```bash
 osdk node migrate-packages --from 24.18.1 --to-global
+osdk node migrate-packages --from 24.18.1 --to-global --keep-shared --package @openai/codex
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts
 osdk node migrate-packages --from 24.18.1 --to-global --package agentbuddy --allow-scripts --apply
 ```
 
 `--to-global` 与 `--to` 二选一；`--package NAME` 可重复，只迁移选中的源包。共享目录已存在
-不同版本时，必须用 `--package` 明确选择源版本，不能按版本号自动覆盖。省略 `--apply`
-只读包元数据、打印计划，不调用 npm。npm/Corepack 本体不会迁移。含安装脚本或 gyp 标记的包
-默认跳过并保留源副本；加 `--allow-scripts` 才纳入，并允许运行选中包及其依赖的 npm 生命周期脚本。
+不同版本时，选 `--keep-shared --package NAME` 保留共享版本，或选 `--package NAME`
+用 Node 版本替换共享版本。省略 `--apply` 可先预览。npm/Corepack 本体不会迁移。
+
+保留共享版本时，同版本和不同版本都可清理。共享包和命令必须完整，并提供旧包声明的全部命令。
+旧入口被其他包占用、或其他链接仍指向旧包时，清理会停止。该方式不调用 npm，含安装脚本的包
+也可以清理，且不能与 `--allow-scripts` 一起用。添加 `--apply` 前先暂停同一 prefix 的 npm 操作。
+
+重新安装时，默认跳过含安装脚本或 gyp 标记的包，并保留源副本。加 `--allow-scripts` 才纳入，并允许运行选中包及其依赖的 npm 生命周期脚本。
 该选项要求同时指定 `--to-global` 和至少一个 `--package NAME`；仍需 `--apply` 才执行。
 本地链接或别名包不会按 registry 包自动重装，需从原始来源单独处理。
 

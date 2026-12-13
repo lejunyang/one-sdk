@@ -605,17 +605,18 @@ pub enum TaskCommand {
         /// Task name or alias.
         task: String,
     },
-    /// Add a task to the project config.
+    /// Add or update a task in the project config.
     Add {
         /// Task name.
         name: String,
-        /// Command to run; repeat for a sequence.
+        /// Replace the `run` field. Repeat for ordered steps. Edit `run_windows`
+        /// in TOML to change Windows-specific commands.
         #[arg(short = 'r', long = "run", required = true)]
         run: Vec<String>,
-        /// Help text shown by `osdk task list`.
+        /// Replace the description shown by `osdk task list`.
         #[arg(short = 'd', long = "desc")]
         description: Option<String>,
-        /// Prerequisite task; repeatable.
+        /// Replace the prerequisite list; repeat to include multiple tasks.
         #[arg(long = "depends")]
         depends: Vec<String>,
     },
@@ -797,9 +798,12 @@ pub enum NodeCommand {
         /// Move packages into osdk's shared npm prefix instead of another Node.
         #[arg(long)]
         to_global: bool,
-        /// Select source packages, explicitly replacing differing shared versions.
+        /// Select source packages. Replaces shared versions unless --keep-shared is set.
         #[arg(long, value_name = "NAME", requires = "to_global")]
         package: Vec<String>,
+        /// Keep selected shared packages and remove only their old Node-local copies.
+        #[arg(long, requires_all = ["to_global", "package"], conflicts_with = "allow_scripts")]
+        keep_shared: bool,
         /// Allow npm lifecycle scripts, including dependencies, for selected shared migrations.
         #[arg(long, requires_all = ["to_global", "package"])]
         allow_scripts: bool,

@@ -2918,9 +2918,10 @@ dependencies = [
 
 [[package]]
 name = "osdk-cli"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "anyhow",
+ "bzip2",
  "clap",
  "clap_complete",
  "dialoguer",
@@ -2933,6 +2934,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
@@ -2947,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "osdk-core"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3005,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "osdk-shim"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "dunce",
  "osdk-core",

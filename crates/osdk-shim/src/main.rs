@@ -6,12 +6,17 @@
 //! on a synchronous hot path; dependency-fetching package-manager commands
 //! create a short-lived current-thread runtime for a fresh registry preflight.
 
-use std::path::PathBuf;
+use std::cell::LazyCell;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use osdk_core::backend::registry::Registry;
+use osdk_core::backend::{Backend, Ctx};
 use osdk_core::config::Config;
 use osdk_core::dirs::Dirs;
+use osdk_core::execution;
 use osdk_core::inventory::ScanReport;
 use osdk_core::package_registry::{manager_for_command, PackageManager};
 use osdk_core::platform::Platform;
@@ -44,7 +49,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<_> = std::env::args_os().collect();
     let lang = osdk_core::i18n::detect(None, |key| std::env::var(key).ok());
     osdk_core::i18n::set_lang(lang);
     // The tool name is argv[0]'s basename (e.g. the shim named "node"), unless
@@ -55,15 +60,24 @@ fn real_main() -> i32 {
     // reveals which shim build is installed is unavailable exactly when a
     // version mismatch is the thing being diagnosed (docs/bugs/007).
     if is_direct_invocation(&args)
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("--version") | Some("-V")
-        )
+        && args
+            .get(1)
+            .is_some_and(|arg| arg == "--version" || arg == "-V")
     {
         println!("osdk-shim {}", env!("CARGO_PKG_VERSION"));
         return 0;
     }
-    let (tool_name, forward_args) = parse_invocation(&args);
+    let (tool_name, native_args) = parse_invocation(&args);
+    let forward_args = LazyCell::new(|| {
+        native_args
+            .iter()
+            .map(|arg| {
+                arg.to_str()
+                    .expect("tool argument must be Unicode")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>()
+    });
     let tool_name = match tool_name {
         Some(t) => t,
         None => {
@@ -140,22 +154,60 @@ fn real_main() -> i32 {
         }
     };
 
-    // Find which backend owns this tool name (its id, or one of the executables
-    // an installed version provides, e.g. pip -> python, npm -> node).
-    let backend = match owning_backend(
+    let system_enabled = execution::enabled(&ctx);
+    let claimants = LazyCell::new(|| {
+        shim_claimants(
+            &registry,
+            &ctx,
+            &idiomatic_probe_cwd,
+            &tool_name,
+            system_enabled,
+        )
+    });
+    let global = LazyCell::new(|| global_command_for_name(&registry, &ctx, &cwd, &tool_name));
+    let dynamic_owner = LazyCell::new(|| has_dynamic_shim_owner(&ctx, &dynamic_report, &tool_name));
+    let npm_runtime_global = LazyCell::new(|| {
+        global
+            .as_ref()
+            .filter(|command| command.preferred_backend.is_some() && !*dynamic_owner)
+    });
+    let host_owner = LazyCell::new(|| {
+        if system_enabled {
+            return None;
+        }
+        let (owner, unambiguous) =
+            select_shim_owner(&tool_name, claimants.iter().map(|claim| &claim.backend))?;
+        if !unambiguous {
+            return None;
+        }
+        if global.is_some() || *dynamic_owner {
+            return None;
+        }
+        Some(owner)
+    });
+
+    let backend = owning_backend(
         &registry,
         &ctx,
         &idiomatic_probe_cwd,
         &tool_name,
-        Some(&dynamic_report),
-    ) {
-        Some(b) => b,
+        &dynamic_report,
+        || installed_shim_owner(&tool_name, &claimants),
+    )
+    .or_else(|| {
+        // A leftover companion shim still has to check the selected version
+        // before using the global launcher, even if no installation ships it.
+        registry.get((*npm_runtime_global)?.preferred_backend?).ok()
+    });
+    let backend = match backend {
+        Some(backend) => backend,
         None => {
-            // A package installed directly with `npm i -g` / `pnpm add -g` is
-            // not a registered tool version; resolve it from the redirected
-            // global bin dir and run it under the owning package manager.
-            if let Some(command) = global_command_for_name(&registry, &ctx, &tool_name) {
-                return exec_global_command(&ctx, &registry, &tools, &command, forward_args);
+            // A native global bin is not a registered tool version.
+            if let Some(command) = global
+                .as_ref()
+                .filter(|command| command.preferred_backend.is_none())
+            {
+                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
             }
             if let Some((request, version)) =
                 configured_dynamic_request_for_bin(&registry, &ctx, &tool_name, &dynamic_report)
@@ -170,24 +222,42 @@ fn real_main() -> i32 {
                     return 1;
                 }
             }
-            eprintln!("osdk-shim: no backend provides `{tool_name}`");
-            return 127;
+            // A known companion may still have a shim after uninstall.
+            if let Some(backend) = host_owner.as_ref() {
+                backend.clone()
+            } else {
+                eprintln!("osdk-shim: no backend provides `{tool_name}`");
+                return 127;
+            }
         }
     };
 
-    if osdk_core::execution::enabled(&ctx) {
+    if system_enabled {
         match osdk_core::execution::resolve(&ctx, backend.as_ref(), &idiomatic_probe_cwd) {
             Ok(selection) => {
                 if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
                     selection.target
                 {
+                    // A system Node can supply the runtime for an npm-installed
+                    // companion even when it does not publish that launcher.
+                    if let Some(command) = *npm_runtime_global {
+                        if !target.command_names().contains(&tool_name.as_str()) {
+                            return exec_global_command(
+                                &ctx,
+                                &registry,
+                                &tools,
+                                command,
+                                &forward_args,
+                            );
+                        }
+                    }
                     return exec_system_target(
                         &ctx,
                         &registry,
                         &idiomatic_probe_cwd,
                         target,
                         &tool_name,
-                        forward_args,
+                        &forward_args,
                     );
                 }
             }
@@ -199,61 +269,62 @@ fn real_main() -> i32 {
     }
     // Resolve the active version spec for this backend.
     let dynamic_request = osdk_core::shim::dynamic_request_from_config(&ctx, backend.id());
-    let active = (match resolve_active_config(
-        backend.id(),
+    let active = match osdk_core::shim::resolve_active_installed_config(
+        &ctx,
+        backend.as_ref(),
         &idiomatic_probe_cwd,
-        &ctx.config,
-        backend.idiomatic_files(),
     ) {
         Ok(active) => active,
         Err(error) => {
             eprintln!("osdk-shim: {error}");
             return 1;
         }
-    })
-    .map(|active| {
-        let spec = active.choose_installed(|candidate| {
-            let candidate = ctx
-                .config
-                .expand_alias(backend.id(), candidate)
-                .unwrap_or_else(|_| candidate.to_string());
-            resolve_installed(&ctx, backend.as_ref(), &candidate, active.is_range).is_some()
+    };
+    let selection = active
+        .as_ref()
+        .map(|active| (active.spec.clone(), active.is_range))
+        .or_else(|| {
+            dynamic_request
+                .as_ref()
+                .map(|request| (request.spec.to_string(), false))
         });
-        (spec, active.is_range)
-    })
-    .or_else(|| {
-        dynamic_request
-            .as_ref()
-            .map(|request| (request.spec.to_string(), false))
-    });
-    let (spec, is_range) = match active {
+    let (spec, is_range) = match selection {
         Some(active) => active,
         None => {
+            if let Some(command) = *npm_runtime_global {
+                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+            }
+            if host_owner
+                .as_ref()
+                .is_some_and(|owner| owner.id() == backend.id())
+            {
+                return exec_unselected_host(&ctx, backend.id(), &tool_name, native_args);
+            }
             eprintln!(
                 "osdk-shim: no version of `{}` selected (set one with `osdk use {}@<version>`)",
                 backend.id(),
                 backend.id()
             );
-            if matches!(tool_name.as_str(), "npm" | "npx") {
-                eprintln!("For bundled npm, select an installed Node with `osdk use node@<version>` in a project or `osdk use --global node@<version>` as the outside-project default. Inspect `osdk current node --sources`. Installing Node alone does not select a default.");
-            }
+            explain_bundled_npm_selection(&tool_name);
             return 1;
         }
     };
 
     // Resolve spec -> concrete installed version (offline: pick from installed).
-    let expanded_spec = match ctx.config.expand_alias(backend.id(), &spec) {
+    let expanded_spec = match &active {
+        Some(active) => active.expand_alias(&ctx.config, &spec),
+        None => ctx.config.expand_alias(backend.id(), &spec),
+    };
+    let expanded_spec = match expanded_spec {
         Ok(spec) => spec,
         Err(e) => {
             eprintln!("osdk-shim: {e}");
             return 1;
         }
     };
-    let parsed_dynamic_spec = dynamic_request.as_ref().map(|_| {
-        VersionSpec::parse(osdk_core::version::strip_distribution_prefix(
-            &expanded_spec,
-        ))
-    });
+    let parsed_dynamic_spec = dynamic_request
+        .as_ref()
+        .map(|_| VersionSpec::parse(&expanded_spec));
     let version = match parsed_dynamic_spec {
         Some(VersionSpec::Exact(version)) => Some(version),
         _ => resolve_installed(&ctx, backend.as_ref(), &expanded_spec, is_range),
@@ -297,12 +368,19 @@ fn real_main() -> i32 {
         .or_else(|| {
             dynamic_install
                 .is_none()
-                .then(|| managed_executable_path(&ctx, backend.as_ref(), &tv, executable_name))
+                .then(|| find_exe(&bin_dirs, executable_name))
                 .flatten()
         });
     let exe = match exe {
         Some(p) => p,
         None => {
+            // Corepack is optional in an installed Node. A global Corepack
+            // can use that same Node when the installation has no launcher.
+            if backend.id() == "node" && tool_name == "corepack" {
+                if let Some(command) = *npm_runtime_global {
+                    return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+                }
+            }
             eprintln!(
                 "osdk-shim: `{executable_name}` not found in {}@{}",
                 backend.id(),
@@ -354,7 +432,10 @@ fn real_main() -> i32 {
             }
         }
     }
-    if backend.id().starts_with("npm:") {
+    let mut runtime_bins = Vec::new();
+    let mut use_system_path = false;
+    let mut pnpm_global_bin = None;
+    let child_bins = if backend.id().starts_with("npm:") {
         let node_backend = registry.get("node").unwrap();
         let node_bin_paths = match manifest_bound_node_bin_paths(
             &ctx,
@@ -370,9 +451,10 @@ fn real_main() -> i32 {
                 return 1;
             }
         };
-        let mut exact_runtime_path = node_bin_paths;
-        exact_runtime_path.extend(bin_dirs.clone());
-        prepend_env_path(&mut exec_env, exact_runtime_path);
+        runtime_bins = node_bin_paths;
+        let mut paths = runtime_bins.clone();
+        paths.extend(bin_dirs);
+        paths
     } else if osdk_core::execution::enabled(&ctx) && matches!(backend.id(), "npm" | "pnpm" | "yarn")
     {
         let (mut node_bins, node_env) = match osdk_core::execution::runtime_environment(
@@ -388,16 +470,10 @@ fn real_main() -> i32 {
             }
         };
         exec_env.extend(node_env);
+        runtime_bins = node_bins.clone();
         node_bins.extend(bin_dirs);
-        match osdk_core::execution::path_with(&ctx, node_bins) {
-            Ok(path) => {
-                exec_env.insert("PATH".into(), path);
-            }
-            Err(error) => {
-                eprintln!("osdk-shim: {error}");
-                return 1;
-            }
-        }
+        use_system_path = true;
+        node_bins
     } else if backend.id() == "pnpm" || backend.id() == "yarn" {
         let node_backend = registry.get("node").unwrap();
         let active_node = match resolve_active_config(
@@ -426,42 +502,59 @@ fn real_main() -> i32 {
             return 1;
         };
         let node = ToolVersion::new("node", node_version);
-        prepend_env_path(
-            &mut exec_env,
-            managed_bin_paths(&ctx, &*node_backend, &node),
-        );
-        prepend_env_path(&mut exec_env, bin_dirs);
+        runtime_bins = managed_bin_paths(&ctx, &*node_backend, &node);
+        let mut paths = bin_dirs;
+        paths.extend(runtime_bins.clone());
         if backend.id() == "pnpm" {
             // pnpm 11 self-checks that its global bin dir ($PNPM_HOME/bin) is on
             // PATH before a global install. Put it there so a redirected
             // `pnpm add -g` is accepted; the user's shell still resolves these
             // commands through the shims dir, which activation keeps ahead.
-            prepend_env_path(&mut exec_env, vec![ctx.dirs.pnpm_global_home().join("bin")]);
+            pnpm_global_bin = Some(ctx.dirs.pnpm_global_home().join("bin"));
+        }
+        paths
+    } else {
+        if backend.id() == "node" {
+            runtime_bins = bin_dirs.clone();
+        }
+        bin_dirs
+    };
+    let child_bins = match osdk_core::execution::node_child_path(&ctx, child_bins, &runtime_bins) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("osdk-shim: {error}");
+            return 1;
+        }
+    };
+    if use_system_path {
+        match osdk_core::execution::path_with(&ctx, child_bins) {
+            Ok(path) => {
+                exec_env.insert("PATH".into(), path);
+            }
+            Err(error) => {
+                eprintln!("osdk-shim: {error}");
+                return 1;
+            }
         }
     } else {
-        prepend_env_path(&mut exec_env, bin_dirs);
+        prepend_env_path(
+            &mut exec_env,
+            pnpm_global_bin.into_iter().chain(child_bins).collect(),
+        );
     }
 
     if package_manager_for_backend(backend.id(), &tool_name, &version).is_some()
         || tool_name == "uv"
         || tool_name == "go"
     {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        let result = runtime.map_err(|e| e.to_string()).and_then(|runtime| {
-            runtime
-                .block_on(osdk_core::package_sources::apply(
-                    &ctx,
-                    &cwd,
-                    &tool_name,
-                    Some(&version),
-                    forward_args,
-                    &mut exec_env,
-                ))
-                .map_err(|e| e.to_string())
-        });
-        if let Err(error) = result {
+        if let Err(error) = apply_package_sources(
+            &ctx,
+            &cwd,
+            &tool_name,
+            Some(&version),
+            &forward_args,
+            &mut exec_env,
+        ) {
             eprintln!("osdk-shim: {error}");
             return 1;
         }
@@ -475,7 +568,7 @@ fn real_main() -> i32 {
             .collect::<Vec<_>>();
         routed_args.as_slice()
     } else {
-        forward_args
+        forward_args.as_slice()
     };
     match global_owner {
         // Package managers that persist global bins: run to completion, then
@@ -494,6 +587,57 @@ fn real_main() -> i32 {
     }
 }
 
+fn exec_unselected_host(ctx: &Ctx, tool: &str, name: &str, args: &[OsString]) -> i32 {
+    let reason = if std::env::var_os(execution::SHIM_HOST_FALLBACK_ENV).as_deref()
+        == Some(OsStr::new("0"))
+    {
+        "host PATH fallback is disabled by OSDK_SHIM_HOST_FALLBACK=0".to_string()
+    } else {
+        match execution::shim_host_command(ctx, tool, name) {
+            Ok(Some(target)) => {
+                let args = target
+                    .script
+                    .into_iter()
+                    .map(|path| path.into_os_string())
+                    .chain(args.iter().cloned())
+                    .collect::<Vec<_>>();
+                return exec_environment(&target.executable, &args, &target.env, true);
+            }
+            Ok(None) => "no eligible host executable on the original PATH".to_string(),
+            Err(error) => format!("host PATH executable could not be used: {error}"),
+        }
+    };
+    eprintln!(
+        "osdk-shim: no version of `{tool}` selected for `{name}`: {reason}. \
+         Run `osdk use {tool}@<version>` to install and select a version, or invoke your host `{name}` by absolute path."
+    );
+    explain_bundled_npm_selection(name);
+    1
+}
+
+fn explain_bundled_npm_selection(name: &str) {
+    if matches!(name, "npm" | "npx") {
+        eprintln!("For bundled npm, select an installed Node with `osdk use node@<version>` in a project or `osdk use --global node@<version>` as the outside-project default. Inspect `osdk current node --sources`. Installing Node alone does not select a default.");
+    }
+}
+
+fn apply_package_sources(
+    ctx: &Ctx,
+    cwd: &Path,
+    name: &str,
+    version: Option<&str>,
+    args: &[String],
+    env: &mut std::collections::BTreeMap<String, String>,
+) -> osdk_core::error::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(osdk_core::package_sources::apply(
+        ctx, cwd, name, version, args, env,
+    ))?;
+    Ok(())
+}
+
 fn exec_system_target(
     ctx: &osdk_core::backend::Ctx,
     registry: &osdk_core::backend::registry::Registry,
@@ -503,16 +647,18 @@ fn exec_system_target(
     args: &[String],
 ) -> i32 {
     let prepare = || -> osdk_core::error::Result<_> {
-        let mut bins = Vec::new();
-        let mut env = std::collections::BTreeMap::new();
         if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn") || matches!(name, "npm" | "npx")
         {
-            let (node_bins, node_env) =
-                osdk_core::execution::runtime_environment(ctx, registry, cwd, "node")?;
-            bins.extend(node_bins);
-            env.extend(node_env);
+            return execution::system_package_manager_env(
+                ctx,
+                registry,
+                cwd,
+                &target,
+                execution::ManagerPurpose::Execute,
+            );
         }
-        bins.push(target.bin_dir().to_path_buf());
+        let bins = [target.bin_dir().to_path_buf()];
+        let mut env = std::collections::BTreeMap::new();
         env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         Ok(env)
     };
@@ -535,22 +681,9 @@ fn exec_system_target(
             return 1;
         }
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let applied = runtime.map_err(|e| e.to_string()).and_then(|runtime| {
-        runtime
-            .block_on(osdk_core::package_sources::apply(
-                ctx,
-                cwd,
-                name,
-                target.version.as_deref(),
-                args,
-                &mut env,
-            ))
-            .map_err(|e| e.to_string())
-    });
-    if let Err(error) = applied {
+    if let Err(error) =
+        apply_package_sources(ctx, cwd, name, target.version.as_deref(), args, &mut env)
+    {
         eprintln!("osdk-shim: {error}");
         return 1;
     }
@@ -559,6 +692,58 @@ fn exec_system_target(
         .map(str::to_string)
         .chain(args.iter().cloned())
         .collect();
+    if matches!(name, "npm" | "pnpm") {
+        let native_env = target.environment(&env);
+        let child_env: std::collections::BTreeMap<String, String> = native_env
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        let invocation =
+            osdk_core::global_scripts::GlobalInvocation::from_manager_args(name, &args, &child_env)
+                .expect("supported global manager");
+        if matches!(
+            invocation.kind,
+            osdk_core::global_scripts::GlobalInvocationKind::Other
+        ) {
+            return exec_environment(&executable, &args, &native_env, true);
+        }
+        let context = osdk_core::global_scripts::GlobalDiagnosticContext::native(
+            name,
+            &executable,
+            &args,
+            child_env.clone(),
+            cwd,
+        );
+        let sources = context
+            .as_ref()
+            .ok()
+            .and_then(osdk_core::global_scripts::sources::SourceCapture::begin);
+        let code = run_child_status_with_env(&executable, &args, &native_env);
+        if let Some(sources) = sources {
+            sources.finish(code);
+        }
+        match context {
+            Ok(context) => {
+                if let Some(report) = diagnose_global_scripts(&ctx.dirs, &context) {
+                    for diagnostic in &report.packages {
+                        for line in osdk_core::global_scripts::render_diagnostic(diagnostic) {
+                            eprintln!("osdk: {line}");
+                        }
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "osdk: {}",
+                osdk_core::t!("doctor.global_scripts_unknown", detail = error)
+            ),
+        }
+        return code;
+    }
     let mut command = Command::new(&executable);
     command
         .args(args)
@@ -722,13 +907,13 @@ fn prepend_env_path(env: &mut std::collections::BTreeMap<String, String>, paths:
 /// Shares `parse_invocation`'s rule so the two cannot drift: only the direct
 /// form may carry shim flags, because under a tool name `--version` belongs to
 /// that tool and must be forwarded untouched.
-fn is_direct_invocation(args: &[String]) -> bool {
-    let argv0 = args.first().map(|s| s.as_str()).unwrap_or("");
+fn is_direct_invocation(args: &[OsString]) -> bool {
+    let argv0 = args.first().map(OsString::as_os_str).unwrap_or_default();
     basename_no_ext(argv0) == "osdk-shim"
 }
 
-fn parse_invocation(args: &[String]) -> (Option<String>, &[String]) {
-    let argv0 = args.first().map(|s| s.as_str()).unwrap_or("");
+fn parse_invocation(args: &[OsString]) -> (Option<String>, &[OsString]) {
+    let argv0 = args.first().map(OsString::as_os_str).unwrap_or_default();
     let base = basename_no_ext(argv0);
     if base == "osdk-shim" {
         // Direct form: osdk-shim <tool> <args...>
@@ -742,8 +927,8 @@ fn parse_invocation(args: &[String]) -> (Option<String>, &[String]) {
     }
 }
 
-fn basename_no_ext(p: &str) -> String {
-    let name = std::path::Path::new(p)
+fn basename_no_ext(p: &OsStr) -> String {
+    let name = Path::new(p)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -758,132 +943,109 @@ fn basename_no_ext(p: &str) -> String {
     name
 }
 
-/// Find the backend that owns a tool name. First checks backend ids directly,
-/// then scans each backend's exposed bin names across installed versions so
-/// tools like `pip`, `npm`, `pnpx`, `gofmt`, `cargo` route to the right SDK.
-/// Also scans dynamically-installed `github:owner/repo` backends.
+/// Resolve direct, package-manager, and dynamic routes before looking for a
+/// companion command in ordinary installations.
 fn owning_backend(
     registry: &Registry,
-    ctx: &osdk_core::backend::Ctx,
-    cwd: &std::path::Path,
+    ctx: &Ctx,
+    cwd: &Path,
     tool_name: &str,
-    dynamic_report: Option<&ScanReport>,
-) -> Option<std::sync::Arc<dyn osdk_core::backend::Backend>> {
+    dynamic_report: &ScanReport,
+    installed_owner: impl FnOnce() -> Option<Arc<dyn Backend>>,
+) -> Option<Arc<dyn Backend>> {
     if let Some(manager_id) = osdk_core::shim::package_manager_backend_for_command(tool_name) {
         let manager = registry.get(manager_id).ok()?;
-        if osdk_core::execution::enabled(ctx)
-            && matches!(
-                osdk_core::execution::resolve_without_probes(ctx, manager.as_ref(), cwd)
-                    .ok()
-                    .and_then(|s| s.target),
-                Some(osdk_core::execution::ExecutionTarget::System(_))
-            )
-        {
-            return Some(manager);
-        }
-        // An explicit independent package-manager selection is authoritative,
-        // including when its selected version is missing: do not silently fall
-        // back to the bundled copy and hide a broken project pin.
-        if (resolve_active_config(manager_id, cwd, &ctx.config, manager.idiomatic_files())
-            .ok()
-            .flatten())
-        .is_some()
-        {
-            return Some(manager);
-        }
+        // The doctor evaluates the same route, so a standalone manager that is
+        // installed but not selected cannot be mistaken for the one the shim
+        // runs.
+        return match osdk_core::shim::package_manager_route(registry, ctx, cwd, tool_name)? {
+            osdk_core::shim::PackageManagerRoute::NodeBundled => registry.get("node").ok(),
+            osdk_core::shim::PackageManagerRoute::Independent
+            | osdk_core::shim::PackageManagerRoute::Unselected => Some(manager),
+        };
+    }
+    registry
+        .get(tool_name)
+        .ok()
+        .or_else(|| dynamic_backend_for_bin(registry, ctx, dynamic_report, tool_name))
+        .or_else(installed_owner)
+}
 
-        // Node intentionally does not claim package managers in `bin_names`,
-        // because independent backends own those public tool IDs. A routing
-        // shim may still dispatch to the selected Node installation's bundled
-        // launcher when no independent package manager is selected.
-        let node = registry.get("node").ok()?;
-        if let Some(active) =
-            resolve_active_config("node", cwd, &ctx.config, node.idiomatic_files())
-                .ok()
-                .flatten()
-        {
-            // Bundled npm belongs to the selected Node even if that install
-            // is missing. Let normal resolution report the broken Node pin.
-            if matches!(tool_name, "npm" | "npx") {
-                return Some(node);
-            }
-            if let Some(version) =
-                resolve_installed(ctx, node.as_ref(), &active.spec, active.is_range)
-            {
-                let version = ToolVersion::new("node", version);
-                if node
-                    .bin_paths(ctx, &version)
-                    .ok()
-                    .and_then(|paths| find_exe(&paths, tool_name))
-                    .is_some()
-                {
-                    return Some(node);
-                }
-            }
-        }
+struct ShimClaim {
+    backend: Arc<dyn Backend>,
+    installed: bool,
+}
 
-        return (tool_name == manager_id || tool_name == "npx").then_some(manager);
-    }
-    if let Ok(b) = registry.get(tool_name) {
-        return Some(b);
-    }
-    if let Some(report) = dynamic_report {
-        if let Some(backend) = dynamic_backend_for_bin(registry, ctx, report, tool_name) {
-            return Some(backend);
-        }
-    }
-    // Scan compiled-in backends' installed versions' bin names. Collect every
-    // claimant rather than taking the first: when two families of one ecosystem
-    // ship the same launcher, registry order would otherwise decide, and the
-    // shim would dispatch to a different copy than the one it was written for.
-    let mut claimants: Vec<std::sync::Arc<dyn osdk_core::backend::Backend>> = Vec::new();
-    for backend in registry.all() {
-        // Routing obeys the same shim filter as generation, so a family the
-        // user excluded cannot still be reached through a name that another
-        // family generated.
-        if !osdk_core::shim::shim_is_enabled(&ctx.config.settings.shims, backend.id(), tool_name) {
-            continue;
-        }
-        if osdk_core::execution::enabled(ctx) {
-            if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
-                osdk_core::execution::resolve_without_probes(ctx, backend.as_ref(), cwd)
-                    .ok()
-                    .and_then(|s| s.target)
-            {
-                if target
-                    .published_names(ctx)
-                    .iter()
-                    .any(|name| name == tool_name)
-                {
-                    claimants.push(backend.clone());
-                    continue;
-                }
-            }
-        }
-        if let Ok(versions) = backend.list_installed(ctx) {
-            for v in versions {
-                let tv = ToolVersion::new(backend.id(), &v);
-                if let Ok(names) = backend.bin_names(ctx, &tv) {
-                    if names.iter().any(|n| n == tool_name) {
-                        claimants.push(backend.clone());
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if claimants.len() > 1 {
-        let owner_ids = claimants
+fn installed_shim_owner(name: &str, claimants: &[ShimClaim]) -> Option<Arc<dyn Backend>> {
+    select_shim_owner(
+        name,
+        claimants
             .iter()
-            .map(|backend| backend.id().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        if let Some(winner) = osdk_core::shim::precedence_winner(tool_name, &owner_ids) {
-            if let Some(backend) = claimants.iter().find(|backend| backend.id() == winner) {
-                return Some(backend.clone());
-            }
-        }
+            .filter(|claim| claim.installed)
+            .map(|claim| &claim.backend),
+    )
+    .map(|(backend, _)| backend)
+}
+
+fn shim_claimants(
+    registry: &Registry,
+    ctx: &Ctx,
+    cwd: &Path,
+    name: &str,
+    system_enabled: bool,
+) -> Vec<ShimClaim> {
+    registry
+        .all()
+        .iter()
+        .filter(|backend| {
+            osdk_core::shim::shim_is_enabled(&ctx.config.settings.shims, backend.id(), name)
+        })
+        .filter_map(|backend| {
+            let external = system_enabled
+                && matches!(
+                    execution::resolve_without_probes(ctx, backend.as_ref(), cwd)
+                        .ok()
+                        .and_then(|selection| selection.target),
+                    Some(execution::ExecutionTarget::System(target))
+                        if target.published_names(ctx).iter().any(|bin| bin == name)
+                );
+            let installed = external
+                || backend.list_installed(ctx).is_ok_and(|versions| {
+                    versions.into_iter().any(|version| {
+                        backend
+                            .bin_names(ctx, &ToolVersion::new(backend.id(), version))
+                            .is_ok_and(|bins| bins.iter().any(|bin| bin == name))
+                    })
+                });
+            (installed
+                || (!system_enabled && backend.declared_bin_names().iter().any(|bin| bin == name)))
+            .then(|| ShimClaim {
+                backend: backend.clone(),
+                installed,
+            })
+        })
+        .collect()
+}
+
+/// On a conflict, return the first claimant for legacy managed routing. Host
+/// fallback requires a sole claimant or an existing publication precedence rule.
+fn select_shim_owner<'a>(
+    name: &str,
+    claimants: impl Iterator<Item = &'a Arc<dyn Backend>>,
+) -> Option<(Arc<dyn Backend>, bool)> {
+    let claimants: Vec<_> = claimants.collect();
+    let first = *claimants.first()?;
+    if claimants.len() == 1 {
+        return Some((first.clone(), true));
     }
-    claimants.into_iter().next()
+    let ids = claimants
+        .iter()
+        .map(|backend| backend.id().to_owned())
+        .collect();
+    let winner = osdk_core::shim::precedence_winner(name, &ids)
+        .and_then(|winner| claimants.iter().find(|backend| backend.id() == winner))
+        .copied();
+    Some((winner.unwrap_or(first).clone(), winner.is_some()))
 }
 
 fn dynamic_backend_for_bin(
@@ -957,22 +1119,37 @@ fn configured_dynamic_request_for_bin(
         if registry.get(&backend_id).is_err() {
             continue;
         }
-        let directly_configured = ctx.config.tools.iter().any(|(key, value)| {
-            let direct_id = osdk_core::inventory::canonical_dynamic_id(key).ok();
-            let targets_backend = direct_id.as_deref() == Some(backend_id.as_str())
-                || osdk_core::version::ToolRequest::parse(value)
-                    .is_ok_and(|candidate| candidate.backend == backend_id);
-            targets_backend
-                && (key.strip_prefix("tool.") == Some(tool_name)
-                    || direct_id
-                        .as_deref()
-                        .is_some_and(|id| dynamic_default_bin(id) == Some(tool_name)))
-        });
-        if directly_configured {
+        if directly_configured_dynamic_bin(ctx, &backend_id, tool_name) {
             return Some((request, version));
         }
     }
     None
+}
+
+fn directly_configured_dynamic_bin(
+    ctx: &osdk_core::backend::Ctx,
+    backend_id: &str,
+    name: &str,
+) -> bool {
+    ctx.config.tools.iter().any(|(key, value)| {
+        let direct_id = osdk_core::inventory::canonical_dynamic_id(key).ok();
+        let targets_backend = direct_id.as_deref() == Some(backend_id)
+            || osdk_core::version::ToolRequest::parse(value)
+                .is_ok_and(|candidate| candidate.backend == backend_id);
+        targets_backend
+            && (key.strip_prefix("tool.") == Some(name)
+                || direct_id
+                    .as_deref()
+                    .is_some_and(|id| dynamic_default_bin(id) == Some(name)))
+    })
+}
+
+fn has_dynamic_shim_owner(ctx: &osdk_core::backend::Ctx, report: &ScanReport, name: &str) -> bool {
+    osdk_core::shim::dynamic_bin_ownership_with_settings(report, &ctx.config.settings.shims)
+        .contains_key(name)
+        || osdk_core::shim::configured_dynamic_ids(ctx, report)
+            .iter()
+            .any(|id| directly_configured_dynamic_bin(ctx, id, name))
 }
 
 fn dynamic_default_bin(backend_id: &str) -> Option<&str> {
@@ -1020,15 +1197,6 @@ fn managed_bin_paths(
     paths
 }
 
-fn managed_executable_path(
-    ctx: &osdk_core::backend::Ctx,
-    backend: &dyn osdk_core::backend::Backend,
-    version: &ToolVersion,
-    executable_name: &str,
-) -> Option<PathBuf> {
-    find_exe(&managed_bin_paths(ctx, backend, version), executable_name)
-}
-
 fn find_exe(bin_dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     let candidates = exe_candidates(name);
     for dir in bin_dirs {
@@ -1048,6 +1216,7 @@ struct GlobalCommand {
     owner: std::sync::Arc<dyn osdk_core::backend::Backend>,
     launcher: PathBuf,
     bin_dir: PathBuf,
+    preferred_backend: Option<&'static str>,
 }
 
 /// Find a package installed directly with `npm i -g` / `pnpm add -g`, by name,
@@ -1055,9 +1224,18 @@ struct GlobalCommand {
 fn global_command_for_name(
     registry: &Registry,
     ctx: &osdk_core::backend::Ctx,
+    cwd: &Path,
     name: &str,
 ) -> Option<GlobalCommand> {
     for source in osdk_core::shim::global_bin_sources(ctx) {
+        // Updating npm (or installing node) in the redirected npm prefix
+        // does not claim Node's or the npm backend's runtime shims.
+        if source.owner == "npm"
+            && (name == "node"
+                || osdk_core::shim::package_manager_backend_for_command(name) == Some("npm"))
+        {
+            continue;
+        }
         if !source.names.iter().any(|candidate| candidate == name) {
             continue;
         }
@@ -1067,11 +1245,35 @@ fn global_command_for_name(
         let Ok(owner) = registry.get(source.owner) else {
             continue;
         };
+        let preferred_backend = if source.owner == "npm" {
+            match osdk_core::shim::package_manager_backend_for_command(name) {
+                Some(manager @ ("pnpm" | "yarn")) => Some(manager),
+                _ => match name {
+                    "corepack" => Some("node"),
+                    "bun" | "bunx" => Some("bun"),
+                    _ => None,
+                },
+            }
+        } else {
+            None
+        };
+        if preferred_backend.is_some() {
+            let node = registry.get("node").ok()?;
+            // These npm launchers need a Node selection. Leave the name to
+            // the host PATH when there's none, but keep declaration errors
+            // and unavailable versions authoritative.
+            if execution::resolve_without_probes(ctx, node.as_ref(), cwd)
+                .is_ok_and(|selection| selection.target.is_none())
+            {
+                continue;
+            }
+        }
         return Some(GlobalCommand {
             name: name.into(),
             owner,
             launcher,
             bin_dir: source.bin_dir,
+            preferred_backend,
         });
     }
     None
@@ -1094,6 +1296,7 @@ fn exec_global_command(
     let prepare = || -> osdk_core::error::Result<_> {
         let mut env = std::collections::BTreeMap::new();
         let mut bins = Vec::new();
+        let mut runtime_bins = Vec::new();
         let mut external = None;
         if let Some(host) = host {
             let backend = registry.get(host)?;
@@ -1108,7 +1311,8 @@ fn exec_global_command(
                     external = Some(target);
                 }
                 _ => {
-                    let (runtime_bins, runtime_env) =
+                    let runtime_env;
+                    (runtime_bins, runtime_env) =
                         osdk_core::execution::runtime_environment(ctx, registry, &cwd, host)?;
                     let executable = find_exe(&runtime_bins, host).filter(|path| {
                         #[cfg(unix)]
@@ -1128,36 +1332,61 @@ fn exec_global_command(
                             "selected {host} runtime executable is missing or not executable"
                         )));
                     }
-                    bins.extend(runtime_bins);
+                    bins.extend(runtime_bins.clone());
                     env.extend(runtime_env);
                 }
             }
         }
-        // The selected host precedes global bins: a package named `node` must
-        // not replace the interpreter. Keep native launchers intact.
         bins.push(command.bin_dir.clone());
         if external.is_some() {
             env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         } else {
+            let bins = if host == Some("node") {
+                osdk_core::execution::node_child_path(ctx, bins, &runtime_bins)?
+            } else {
+                bins
+            };
             prepend_env_path(&mut env, bins);
         }
         Ok((env, external))
     };
-    match prepare() {
-        Ok((env, Some(target))) => exec_environment(
-            &command.launcher,
-            forward_args,
-            &target.environment(&env),
-            true,
-        ),
-        Ok((env, None)) => exec(&command.launcher, forward_args, &env),
+    let (mut env, external) = match prepare() {
+        Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("osdk-shim: {error}");
             if let Some(host) = host {
                 eprintln!("This global package is retained, but needs a selected, installed {host} runtime. Inspect `osdk current {host} --sources`; select one for this project with `osdk use {host}@<version>` or outside projects with `osdk use --global {host}@<version>`. No runtime was installed automatically.");
             }
-            1
+            return 1;
         }
+    };
+    if matches!(command.preferred_backend, Some("pnpm" | "yarn" | "bun")) {
+        // A shared Yarn launcher has its own version, independent of Node.
+        // Unknown versions keep the user's native settings.
+        let version = (command.preferred_backend == Some("yarn"))
+            .then(|| osdk_core::global_scripts::shared_yarn_version(&command.launcher))
+            .flatten();
+        if let Err(error) = apply_package_sources(
+            ctx,
+            &cwd,
+            &command.name,
+            version.as_deref(),
+            forward_args,
+            &mut env,
+        ) {
+            eprintln!("osdk-shim: {error}");
+            return 1;
+        }
+    }
+    if let Some(target) = external {
+        exec_environment(
+            &command.launcher,
+            forward_args,
+            &target.environment(&env),
+            true,
+        )
+    } else {
+        exec(&command.launcher, forward_args, &env)
     }
 }
 
@@ -1199,7 +1428,7 @@ fn refuse_dispatcher_target(
 #[cfg(unix)]
 fn exec_environment(
     exe: &PathBuf,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     clear: bool,
 ) -> i32 {
@@ -1221,7 +1450,7 @@ fn exec_environment(
 #[cfg(not(unix))]
 fn exec_environment(
     exe: &PathBuf,
-    args: &[String],
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
     clear: bool,
 ) -> i32 {
@@ -1291,13 +1520,118 @@ fn run_and_sync_global(
     args: &[String],
     env: &std::collections::BTreeMap<String, String>,
 ) -> i32 {
+    let child_env = global_child_environment(env);
+    let context = global_script_context(&ctx.dirs, cwd, owner, exe, args, &child_env);
+    let sources = context
+        .as_ref()
+        .and_then(osdk_core::global_scripts::sources::SourceCapture::begin);
     #[cfg(unix)]
     let code = run_child_status(exe, args, env);
     #[cfg(not(unix))]
     // The Windows exec already spawns and waits (there is no process replacement).
     let code = exec(exe, args, env);
+    if let Some(sources) = sources {
+        sources.finish(code);
+    }
     reconcile_after_run(ctx, registry, dynamic_report, cwd, owner);
+    if let Some(report) = context
+        .as_ref()
+        .and_then(|context| diagnose_global_scripts(&ctx.dirs, context))
+    {
+        for diagnostic in &report.packages {
+            for line in osdk_core::global_scripts::render_diagnostic(diagnostic) {
+                eprintln!("osdk: {line}");
+            }
+        }
+        for unknown in &report.unknowns {
+            eprintln!("osdk: global package diagnosis skipped {unknown}");
+        }
+    }
     code
+}
+
+/// After a global npm/pnpm install, update or remove, inspect the packages that
+/// are now present and print actionable hints for blocked install scripts or
+/// suspicious bin artifacts.
+///
+/// This never changes the child's exit code, never edits a config file, and
+/// never runs package code. Version queries (`npm --version`) and other
+/// non-installing commands are classified as `Other` and do no package scan.
+fn global_child_environment(
+    overrides: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    // The child inherits the shim's environment and then applies the exact
+    // overrides osdk passed to the manager. Diagnostics must see the same view.
+    let mut child_env: std::collections::BTreeMap<String, String> = std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    child_env.extend(
+        overrides
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    child_env
+}
+
+fn global_script_context(
+    dirs: &Dirs,
+    cwd: &std::path::Path,
+    owner: &str,
+    exe: &std::path::Path,
+    args: &[String],
+    child_env: &std::collections::BTreeMap<String, String>,
+) -> Option<osdk_core::global_scripts::GlobalDiagnosticContext> {
+    use osdk_core::global_scripts::{GlobalDiagnosticContext, GlobalPackageLayout};
+
+    let layout = match owner {
+        "npm" => GlobalPackageLayout::NpmPrefix {
+            prefix: dirs.npm_global_prefix(),
+        },
+        "pnpm" => GlobalPackageLayout::PnpmHome {
+            home: dirs.pnpm_global_home(),
+        },
+        _ => return None,
+    };
+    GlobalDiagnosticContext::from_owner(owner, exe, args, child_env.clone(), cwd, layout)
+}
+
+/// Diagnose a global mutation using the context captured before execution.
+/// Each entrypoint renders the changed packages and chooses its unknown hints.
+fn diagnose_global_scripts(
+    dirs: &Dirs,
+    context: &osdk_core::global_scripts::GlobalDiagnosticContext,
+) -> Option<osdk_core::global_scripts::GlobalDiagnosticReport> {
+    use osdk_core::global_scripts::{
+        inspect_global_packages, record_diagnostics, GlobalInvocationKind, GlobalPackageScope,
+    };
+    let invocation = &context.invocation;
+    let removes = matches!(invocation.kind, GlobalInvocationKind::Remove);
+    if !invocation.global
+        || invocation.dry_run
+        || !matches!(
+            invocation.kind,
+            GlobalInvocationKind::Install
+                | GlobalInvocationKind::Update
+                | GlobalInvocationKind::Remove
+        )
+    {
+        return None;
+    }
+    // Removal clears disappeared keys across the root, so its report must
+    // include every remaining package to preserve their deduplication state.
+    let scope = if removes {
+        GlobalPackageScope::all()
+    } else {
+        GlobalPackageScope::from_invocation(invocation)
+    };
+    let mut report = inspect_global_packages(context, &scope);
+    report.packages = record_diagnostics(dirs, context, &report, scope.names.is_none());
+    Some(report)
 }
 
 /// Reconcile one owner's global bin shims after its process exited. A vanished
@@ -1310,18 +1644,70 @@ fn reconcile_after_run(
     cwd: &std::path::Path,
     owner: &str,
 ) {
-    let is_protected =
-        |name: &str| owning_backend(registry, ctx, cwd, name, Some(dynamic_report)).is_some();
+    let system_enabled = execution::enabled(ctx);
+    let is_protected = |name: &str| {
+        owning_backend(registry, ctx, cwd, name, dynamic_report, || {
+            installed_shim_owner(
+                name,
+                &shim_claimants(registry, ctx, cwd, name, system_enabled),
+            )
+        })
+        .is_some()
+    };
     match osdk_core::shim::sync_owner_global_shims(ctx, owner, is_protected) {
         Ok(outcome) => {
             for name in outcome.added {
-                eprintln!("osdk: global command `{name}` is now available");
+                eprintln!(
+                    "osdk: {}",
+                    osdk_core::t!("msg.global_command_shim_generated", name = name)
+                );
             }
             for name in outcome.removed {
                 eprintln!("osdk: global command `{name}` removed");
             }
         }
         Err(error) => eprintln!("osdk-shim: failed to sync global bins: {error}"),
+    }
+}
+
+/// System targets inherit their restored native environment, not osdk's forced roots.
+fn run_child_status_with_env(
+    exe: &PathBuf,
+    args: &[String],
+    env: &std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> i32 {
+    #[cfg(windows)]
+    {
+        exec_environment(exe, args, env, true)
+    }
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = Command::new(exe);
+        command.args(args);
+        command
+    };
+    #[cfg(not(windows))]
+    command.env_clear().envs(env).env_remove("OSDK_SHIM_ACTIVE");
+    #[cfg(not(windows))]
+    match command.status() {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .code()
+                    .or_else(|| status.signal().map(|signal| 128 + signal))
+                    .unwrap_or(1)
+            }
+            #[cfg(not(unix))]
+            {
+                status.code().unwrap_or(1)
+            }
+        }
+        Err(error) => {
+            eprintln!("osdk-shim: system execution failed: {error}");
+            126
+        }
     }
 }
 
@@ -1594,5 +1980,506 @@ mod resolve_installed_tests {
             resolve_installed(&ctx, java.as_ref(), "17.0.11", false),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod global_diagnostics_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn diagnose_global_scripts_with_env(
+        dirs: &Dirs,
+        cwd: &std::path::Path,
+        owner: &str,
+        exe: &std::path::Path,
+        args: &[String],
+        child_env: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let Some(context) = global_script_context(dirs, cwd, owner, exe, args, child_env) else {
+            return Vec::new();
+        };
+        let Some(report) = diagnose_global_scripts(dirs, &context) else {
+            return Vec::new();
+        };
+        let mut lines: Vec<_> = report
+            .packages
+            .iter()
+            .flat_map(osdk_core::global_scripts::render_diagnostic)
+            .collect();
+        lines.extend(
+            report
+                .unknowns
+                .iter()
+                .map(|unknown| format!("global package diagnosis skipped {unknown}")),
+        );
+        lines
+    }
+
+    fn test_dirs(temp: &std::path::Path) -> Dirs {
+        Dirs::resolve_from(|key| match key {
+            "OSDK_DATA_DIR" => Some(temp.join("data").display().to_string()),
+            "OSDK_CACHE_DIR" => Some(temp.join("cache").display().to_string()),
+            "OSDK_CONFIG_DIR" => Some(temp.join("config").display().to_string()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    /// A fake npm whose own install metadata reports `version`. The diagnostic
+    /// reads this instead of a Node version or a directory label.
+    fn fake_npm(temp: &std::path::Path, version: &str) -> PathBuf {
+        let root = temp.join("tools").join("npm");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            format!("{{\"name\":\"npm\",\"version\":\"{version}\"}}"),
+        )
+        .unwrap();
+        root.join("bin").join("npm")
+    }
+
+    fn write_global_package(
+        prefix: &std::path::Path,
+        name: &str,
+        version: &str,
+        scripts: &[(&str, &str)],
+        bin: Option<&str>,
+    ) -> PathBuf {
+        let modules = prefix.join(if cfg!(windows) {
+            "node_modules"
+        } else {
+            "lib/node_modules"
+        });
+        let root = modules.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let scripts = scripts
+            .iter()
+            .map(|(key, value)| format!("\"{key}\":\"{value}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let bin = bin
+            .map(|target| {
+                format!(
+                    ",\"bin\":{{\"{}\":\"{target}\"}}",
+                    name.rsplit('/').next().unwrap()
+                )
+            })
+            .unwrap_or_default();
+        std::fs::write(
+            root.join("package.json"),
+            format!(
+                "{{\"name\":\"{name}\",\"version\":\"{version}\",\"scripts\":{{{scripts}}}{bin}}}"
+            ),
+        )
+        .unwrap();
+        root
+    }
+
+    /// Record the resolved source npm writes for a registry install. npm 12
+    /// matches `allow-scripts` against this identity, not the manifest name, so
+    /// a package without it is reported as an unknown policy.
+    fn write_npm_global_lockfile(prefix: &std::path::Path, name: &str, version: &str) {
+        let modules = prefix.join(if cfg!(windows) {
+            "node_modules"
+        } else {
+            "lib/node_modules"
+        });
+        std::fs::create_dir_all(&modules).unwrap();
+        let lock = format!(
+            "{{\"lockfileVersion\":3,\"packages\":{{\"node_modules/{name}\":{{\"version\":\"{version}\",\"resolved\":\"https://registry.example.test/{name}/-/{name}-{version}.tgz\"}}}}}}"
+        );
+        std::fs::write(modules.join(".package-lock.json"), lock).unwrap();
+    }
+
+    /// A controlled child environment. Every key npm/pnpm consult is pinned so
+    /// the test never picks up the developer's real npmrc or environment.
+    fn child_env(temp: &std::path::Path, prefix: &std::path::Path) -> BTreeMap<String, String> {
+        let home = temp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut env = BTreeMap::new();
+        for key in ["HOME", "USERPROFILE"] {
+            env.insert(key.into(), home.display().to_string());
+        }
+        for key in ["npm_config_prefix", "NPM_CONFIG_PREFIX"] {
+            env.insert(key.into(), prefix.display().to_string());
+        }
+        env
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn shared_diagnosis_keeps_the_captured_manager_and_native_root() {
+        use osdk_core::global_scripts::GlobalDiagnosticContext;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let native_prefix = temp.path().join("native");
+        for (prefix, name) in [
+            (dirs.npm_global_prefix(), "managed-pkg"),
+            (native_prefix.clone(), "native-pkg"),
+        ] {
+            let root = write_global_package(
+                &prefix,
+                name,
+                "1.0.0",
+                &[("postinstall", "node install.js")],
+                Some("cli.js"),
+            );
+            std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+            write_npm_global_lockfile(&prefix, name, "1.0.0");
+        }
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &native_prefix);
+        let invocation = args(&["install", "-g"]);
+        let native =
+            GlobalDiagnosticContext::native("npm", &exe, &invocation, env.clone(), temp.path())
+                .unwrap();
+        let managed =
+            global_script_context(&dirs, temp.path(), "npm", &exe, &invocation, &env).unwrap();
+        // A child can change manager metadata. Diagnosis must keep the identity
+        // captured before execution, just as source capture does.
+        std::fs::remove_file(exe.parent().unwrap().parent().unwrap().join("package.json")).unwrap();
+        for (context, expected) in [(&native, "native-pkg"), (&managed, "managed-pkg")] {
+            let report = diagnose_global_scripts(&dirs, context).unwrap();
+            assert_eq!(context.manager.version.as_deref(), Some("12.1.0"));
+            assert_eq!(report.packages.len(), 1, "{report:?}");
+            assert_eq!(report.packages[0].package.display_name, expected);
+            assert!(matches!(
+                report.packages[0].policy,
+                osdk_core::global_scripts::GlobalScriptPolicy::Blocked { .. }
+            ));
+            assert!(diagnose_global_scripts(&dirs, context)
+                .unwrap()
+                .packages
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn generated_global_shim_notice_describes_generation_in_both_languages() {
+        use osdk_core::i18n::{interpolate, trl, Lang};
+
+        for (lang, expected) in [
+            (Lang::En, "generated global command shim `pkg`"),
+            (Lang::Zh, "已生成全局命令垫片 `pkg`"),
+        ] {
+            let notice = interpolate(
+                &trl(lang, "msg.global_command_shim_generated"),
+                &[("name", "pkg")],
+            );
+            assert_eq!(notice, expected);
+        }
+    }
+
+    #[test]
+    fn blocked_script_is_reported_after_a_global_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(
+            lines.iter().any(|line| line.contains("postinstall")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("--allow-scripts=pkg")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("command `pkg`")),
+            "a present bin must not be reported as an artifact problem: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_allowed_script_is_not_reported() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\n",
+        )
+        .unwrap();
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &env,
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn ignore_scripts_is_reported_as_the_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("install", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\nignore-scripts=true\n",
+        )
+        .unwrap();
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "-g", "pkg"]),
+            &env,
+        );
+
+        assert!(
+            lines.iter().any(|line| line.contains("ignore-scripts")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_observation_is_not_repeated() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+
+        let first =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(!first.is_empty());
+        let second =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(second.is_empty(), "repeated identical install: {second:?}");
+    }
+
+    #[test]
+    fn named_uninstall_preserves_other_packages_diagnostic_state() {
+        use osdk_core::global_scripts::load_diagnostic_state;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let roots: Vec<_> = ["pkg-a", "pkg-b"]
+            .into_iter()
+            .map(|name| {
+                let root = write_global_package(
+                    &prefix,
+                    name,
+                    "1.0.0",
+                    &[("postinstall", "node install.js")],
+                    Some("cli.js"),
+                );
+                std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+                root
+            })
+            .collect();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let diagnose = |items: &[&str]| {
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &args(items), &env)
+        };
+
+        let first = diagnose(&["install", "-g", "pkg-a", "pkg-b"]);
+        for name in ["pkg-a", "pkg-b"] {
+            assert!(first.iter().any(|line| line.contains(name)), "{first:?}");
+        }
+        let before = load_diagnostic_state(&dirs).packages;
+        assert_eq!(before.len(), 2);
+        let b_key = format!("npm|{}|pkg-b", prefix.display());
+        let b_observation = before.get(&b_key).unwrap();
+        assert!(diagnose(&["rebuild", "-g", "pkg-b"]).is_empty());
+
+        std::fs::remove_dir_all(&roots[0]).unwrap();
+        let removed = diagnose(&["uninstall", "-g", "pkg-a"]);
+        assert!(
+            removed.is_empty(),
+            "unchanged B during uninstall: {removed:?}"
+        );
+        let after = load_diagnostic_state(&dirs).packages;
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after.get(&b_key), Some(b_observation));
+        let rebuilt = diagnose(&["rebuild", "-g", "pkg-b"]);
+        assert!(
+            rebuilt.is_empty(),
+            "unchanged B after uninstall: {rebuilt:?}"
+        );
+        assert_eq!(load_diagnostic_state(&dirs).packages, after);
+    }
+
+    #[test]
+    fn a_same_name_reinstall_with_an_unchanged_bin_is_rechecked() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+        assert!(
+            !diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env)
+                .is_empty()
+        );
+
+        // A same-name reinstall can leave the command name and the aggregated
+        // directory mtime unchanged; the observation itself must still refresh.
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n// rebuilt\n").unwrap();
+        let lines =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(
+            lines.iter().any(|line| line.contains("postinstall")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn changing_the_policy_clears_the_previous_warning() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        write_npm_global_lockfile(&prefix, "pkg", "1.0.0");
+        let exe = fake_npm(temp.path(), "12.1.0");
+        let env = child_env(temp.path(), &prefix);
+        let install = args(&["install", "-g", "pkg"]);
+        let blocked =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(!blocked.is_empty());
+
+        // Allowing the package and reinstalling must drop the stale warning.
+        std::fs::write(
+            temp.path().join("home").join(".npmrc"),
+            "allow-scripts=pkg\n",
+        )
+        .unwrap();
+        let allowed =
+            diagnose_global_scripts_with_env(&dirs, temp.path(), "npm", &exe, &install, &env);
+        assert!(allowed.is_empty(), "{allowed:?}");
+    }
+
+    #[test]
+    fn version_queries_do_not_scan_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["--version"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_non_global_install_does_not_scan_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(temp.path());
+        let prefix = dirs.npm_global_prefix();
+        let root = write_global_package(
+            &prefix,
+            "pkg",
+            "1.0.0",
+            &[("postinstall", "node install.js")],
+            Some("cli.js"),
+        );
+        std::fs::write(root.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+        let exe = fake_npm(temp.path(), "12.1.0");
+
+        let lines = diagnose_global_scripts_with_env(
+            &dirs,
+            temp.path(),
+            "npm",
+            &exe,
+            &args(&["install", "pkg"]),
+            &child_env(temp.path(), &prefix),
+        );
+
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }

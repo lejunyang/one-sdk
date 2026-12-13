@@ -7,3 +7,7 @@ Cargo.lock.orig
 /.jscpd-report
 # Agent skill mounts are machine-local junctions; reproduce them with 'osdk skills sync' from osdk.lock
 /.agents
+
+# Python bytecode
+__pycache__/
+*.pyc

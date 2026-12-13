@@ -26,6 +26,22 @@ feature 会经过校验、排序和去重；默认值 `default-features=true` �
 
 ## 解析与精确 Rust 绑定
 
+源选择先读取用户 Cargo home 的 crates.io 替换配置。原生 sparse 源以
+单候选进入选择器，在线先读取 `config.json` 检查 `auth-required`。安装阶段
+只将选定 index 写入私有 Cargo 配置，原生配置与凭据不会复制给 provider。
+显式 pin 的 osdk 内置或自定义源覆盖原生声明。没有原生声明时保留 main 的 pin 与回退顺序。
+source list/pin 只处理可管理候选，安装和 refresh 才施加原生限制。
+受管 `data/cargo` 与 `cache/pkg/cargo` 用于 Rust 命令运行。shell 激活和 exec 子进程保留
+原来的 Cargo home，供内层 osdk 解析源配置。exec 同时发布 `_PRESENT` 与 `_SET` 捕获标记，
+让子进程加载交互 shell 钩子时继续沿用调用者的原值。`osdk env` 一次性导出也携带原 Cargo
+home，但不发布 hook 的 `_PRESENT`、`_SET` 或恢复状态。
+source.registry 和 registries.index 两种替换目标共用 sparse 校验，已知公开 git 镜像告警回退。
+旧锁 exact index 回放先校验规范格式。crates.io 与 rsproxy 两个已知公开 sparse URL
+保留精确地址且不依赖本机默认镜像，包括已有安装的离线复用。
+未知或私有 index 才要求本机有效原生或 osdk 候选中存在相同 index，否则要求配置或重锁。
+公开判定共用 provider 的既有精确 URL 白名单，不按匿名、同域或前缀推定。
+自定义 index 走源码安装，避免 `cargo-binstall` 为私有 crate 发现外部资产。
+
 Registry 解析向常规 ranked-source selector 请求 Cargo metadata。每个候选都从其标准
 sparse index 按 crate 名长度计算分片路径，并读取逐行 JSON 记录；crates.io 与 rsproxy
 不再需要各自的 Web API。用于探测、实时 metadata 和离线缓存的都是同一个 crate 分片
@@ -122,7 +138,8 @@ GIT_TERMINAL_PROMPT      = 0
 ```
 
 精确 toolchain 目录始终排在首位；osdk 会移除自身 shim 与 Cargo-home proxy 路径、
-去重其余项，并保留 linker 与构建辅助程序需要的系统路径。provider 成功后，osdk 先拒绝
+去重其余项，并保留 linker 与构建辅助程序需要的系统路径。安装阶段直接使用精确受管工具链
+的编译器与 Cargo 二进制，独立于项目执行环境里的 `RUSTUP_TOOLCHAIN`。provider 成功后，osdk 先拒绝
 其伪造保留 metadata，再把唯一需要发布的 `bin/` 迁入新的干净 stage；私有 home、Cargo
 home、target、临时目录和 Cargo tracking metadata 留在旧 workspace 中做尽力清理，不会
 成为已安装工具的一部分，也不会因 Windows 系统缓存句柄短暂占用而把成功安装判成失败。

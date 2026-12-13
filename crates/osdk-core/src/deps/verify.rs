@@ -22,35 +22,15 @@
 //!   (measured: 14 of idna 3.10's 15 lines).
 //! * Node (npm): `node_modules/.package-lock.json`, which carries a per-package
 //!   `version` and `integrity`.
-//! * Node (pnpm): the store's `*-index.json`, which carries a per-file
+//! * Node (pnpm): the store's package index, which carries a per-file
 //!   `integrity` (sha512), `size` and `mode` -- finer than npm's per-package
 //!   record, and on par with Python's RECORD.
 //!
 //! osdk reads those rather than keeping a second dependency graph of its own.
 //!
-//! pnpm's shape had to be measured rather than assumed, because none of it looks
-//! like npm's (measured with pnpm 9.15.1):
-//!
-//! * There is **no** `node_modules/.package-lock.json`.
-//! * `node_modules/.modules.yaml` exists but holds layout metadata only --
-//!   `storeDir`, `virtualStoreDir`, `nodeLinker` -- and nothing per package. It
-//!   is a locator, not a receipt.
-//! * `node_modules/<pkg>` is a junction (Windows) or symlink into
-//!   `node_modules/.pnpm/<name>@<version>/node_modules/<name>`, whose files are
-//!   hardlinks into the content-addressable store.
-//! * `pnpm-lock.yaml` carries each package's tarball `integrity`. That digest is
-//!   of the *tarball*, so it cannot be recomputed from an unpacked tree -- but it
-//!   doubles as the store address: hex-decode the base64 and the first byte is
-//!   the subdirectory, the rest the filename stem. Measured: ms@2.1.3's
-//!   `sha512-6Flzub...` maps exactly onto
-//!   `files/e8/5973b9...-index.json`.
-//! * That index file is the receipt. Measured on ms@2.1.3: 4 files, each with a
-//!   size and an sha512 that reproduces the bytes on disk exactly.
-//!
-//! The chain therefore needs both halves -- the project's lockfile for the
-//! addresses and the store for the digests. When the store is elsewhere (a
-//! checkout from another machine, a pruned store) that is reported as
-//! `ReceiptMissing`, never as a clean report.
+//! pnpm's `node_modules/.modules.yaml` locates the store. The package IDs and
+//! tarball integrities in `pnpm-lock.yaml` address the store's per-file receipts.
+//! pnpm 9 stores them under `v3/files/` and pnpm 10 under `v10/index/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -60,8 +40,10 @@ use crate::error::{Error, Result};
 /// One thing that is wrong with an installed environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
-    /// Path the problem is about, relative to the project and `/`-normalized so
-    /// the message reads the same on every platform.
+    /// Project paths are relative and `/`-normalized. A pnpm store index path
+    /// starts with the `.modules.yaml` `storeDir` text as written and appends
+    /// segments with the host's `Path`, so it can mix `/` and `\` and is not
+    /// guaranteed to be a host-native absolute path.
     pub path: String,
     pub kind: FindingKind,
 }
@@ -74,10 +56,22 @@ pub enum FindingKind {
     SizeMismatch { recorded: u64, actual: u64 },
     /// On disk but a different version than the receipt recorded.
     VersionMismatch { recorded: String, actual: String },
-    /// On disk but a different digest than osdk.lock recorded.
-    DigestMismatch { recorded: String, actual: String },
+    /// On disk but a different digest than recorded.
+    DigestMismatch {
+        algorithm: &'static str,
+        recorded: String,
+        actual: String,
+    },
     /// The receipt itself is absent, so nothing can be verified.
     ReceiptMissing,
+    /// The expected pnpm index could not be opened or decoded.
+    PnpmIndexUnreadable {
+        store_version: &'static str,
+        reason: String,
+    },
+    /// A workspace link resolves somewhere other than the target the lock
+    /// recorded.
+    LinkTargetMismatch { recorded: String, actual: String },
 }
 
 impl Finding {
@@ -92,15 +86,33 @@ impl Finding {
                 "{} is version {actual} but was installed as {recorded}",
                 self.path
             ),
-            FindingKind::DigestMismatch { recorded, actual } => format!(
-                "{} has changed since it was installed (sha256 {}, recorded {})",
-                self.path,
-                &actual[..actual.len().min(12)],
-                &recorded[..recorded.len().min(12)]
-            ),
+            FindingKind::DigestMismatch {
+                algorithm,
+                recorded,
+                actual,
+            } => {
+                let prefix = format!("{algorithm}-");
+                let actual = actual.strip_prefix(&prefix).unwrap_or(actual);
+                let recorded = recorded.strip_prefix(&prefix).unwrap_or(recorded);
+                format!(
+                    "{} has changed since it was installed ({algorithm} {actual:.12}, recorded {recorded:.12})",
+                    self.path
+                )
+            }
             FindingKind::ReceiptMissing => {
                 format!("{} has no install receipt to verify against", self.path)
             }
+            FindingKind::PnpmIndexUnreadable {
+                store_version,
+                reason,
+            } => format!(
+                "cannot read pnpm {store_version} store index {}: {reason}",
+                self.path
+            ),
+            FindingKind::LinkTargetMismatch { recorded, actual } => format!(
+                "{} resolves to {actual} but was locked to {recorded}",
+                self.path
+            ),
         }
     }
 }
@@ -130,7 +142,7 @@ impl Report {
 /// regardless.
 ///
 /// "Could not check" must never look like "checked and fine", which is why every
-/// unreadable case below produces `ReceiptMissing` instead of an empty report.
+/// unreadable receipt produces a finding instead of an empty report.
 pub fn verify_node(project_root: &Path) -> Result<Report> {
     // pnpm first, because a project can contain both a stale `.package-lock.json`
     // from an earlier npm install and a live `.pnpm` tree. The virtual store is
@@ -150,11 +162,22 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
     let Some(store) = pnpm_store_dir(project_root)? else {
         return Ok(receipt_missing("node_modules/.modules.yaml"));
     };
+    // The manifest may have been written on another platform, so its separators
+    // are data, not a host path. Splitting the raw string keeps a Windows store
+    // readable from Linux instead of reporting an unsupported layout.
+    let Some(layout) = PnpmStoreLayout::from_store_dir(&store) else {
+        return Err(Error::config(format!(
+            "unsupported pnpm store layout at {store} (expected v3 or v10)"
+        )));
+    };
+    // Index paths are still built from the manifest's own path so diagnostics
+    // show where pnpm actually put the store.
+    let store = Path::new(&store);
     let lock = project_root.join("pnpm-lock.yaml");
     let lock_text = match std::fs::read_to_string(&lock) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(receipt_missing("pnpm-lock.yaml"))
+            return Ok(receipt_missing("pnpm-lock.yaml"));
         }
         Err(error) => return Err(Error::io(&lock, error)),
     };
@@ -165,7 +188,6 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
 
     let virtual_store = project_root.join("node_modules").join(".pnpm");
     let mut report = Report::default();
-    let mut any_index_read = false;
 
     for entry in std::fs::read_dir(&virtual_store)
         .map_err(|error| Error::io(&virtual_store, error))?
@@ -176,37 +198,50 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
         if dir_name == "node_modules" || !entry.path().is_dir() {
             continue;
         }
-        let Some(integrity) = integrities.get(&dir_name) else {
+        // The virtual store encodes the slash in scoped registry IDs as '+'.
+        let scoped_id;
+        let package_id = if dir_name.starts_with('@') {
+            scoped_id = dir_name.replacen('+', "/", 1);
+            &scoped_id
+        } else {
+            &dir_name
+        };
+        let Some(integrity) = integrities.get(package_id) else {
             // A directory with no lockfile entry cannot be addressed in the
             // store. Skipping it silently would hide a real inconsistency, but
             // reporting it as tampering would be wrong too -- peer-dependency
             // suffixes legitimately produce names the lock spells differently.
             continue;
         };
-        let Some(index_path) = pnpm_index_path(&store, integrity) else {
+        let Some(index_path) = layout.index_path(store, package_id, integrity) else {
             continue;
         };
-        let Ok(index_text) = std::fs::read_to_string(&index_path) else {
-            // The store was pruned, or belongs to another machine.
-            continue;
+        let index = std::fs::read_to_string(&index_path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<PnpmIndex>(&text).map_err(|error| error.to_string())
+            });
+        let index = match index {
+            Ok(index) => index,
+            Err(reason) => {
+                report.findings.push(Finding {
+                    path: index_path.display().to_string(),
+                    kind: FindingKind::PnpmIndexUnreadable {
+                        store_version: layout.version(),
+                        reason,
+                    },
+                });
+                continue;
+            }
         };
-        let index: serde_json::Value = serde_json::from_str(&index_text)
-            .map_err(|error| Error::config(format!("{}: {error}", index_path.display())))?;
-        let Some(files) = index.get("files").and_then(serde_json::Value::as_object) else {
-            continue;
-        };
-        any_index_read = true;
 
-        let package = index
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&dir_name);
+        let package = index.name.as_deref().unwrap_or(&dir_name);
         let root = virtual_store
             .join(&dir_name)
             .join("node_modules")
             .join(to_native(package));
 
-        for (relative, meta) in files {
+        for (relative, meta) in &index.files {
             report.checked += 1;
             // `relative` comes out of the store index, written by pnpm on some
             // machine, so it is a foreign path string: always `/`-separated and
@@ -215,7 +250,6 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
             let shown = normalize(&format!(
                 "node_modules/.pnpm/{dir_name}/node_modules/{package}/{relative}"
             ));
-            let recorded_size = meta.get("size").and_then(serde_json::Value::as_u64);
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -227,7 +261,7 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
                 }
                 Err(error) => return Err(Error::io(&path, error)),
             };
-            if let Some(recorded) = recorded_size {
+            if let Some(recorded) = meta.size {
                 if recorded != bytes.len() as u64 {
                     report.findings.push(Finding {
                         path: shown,
@@ -240,15 +274,13 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
                     continue;
                 }
             }
-            let Some(recorded) = meta.get("integrity").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
             let actual = sha512_integrity(&bytes);
-            if actual != recorded {
+            if actual != meta.integrity {
                 report.findings.push(Finding {
                     path: shown,
                     kind: FindingKind::DigestMismatch {
-                        recorded: recorded.to_string(),
+                        algorithm: "sha512",
+                        recorded: meta.integrity.clone(),
                         actual,
                     },
                 });
@@ -256,7 +288,7 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
         }
     }
 
-    if !any_index_read {
+    if report.checked == 0 && report.is_clean() {
         // Nothing was comparable. Reporting zero problems here would be the
         // vacuous pass this whole module exists to avoid.
         return Ok(receipt_missing("pnpm store index"));
@@ -264,38 +296,31 @@ fn verify_pnpm(project_root: &Path) -> Result<Report> {
     Ok(report)
 }
 
-/// `storeDir` from `node_modules/.modules.yaml`, if it is present on this machine.
+/// `storeDir` from pnpm's YAML or JSON modules manifest.
 ///
-/// The recorded value is an absolute path written by whichever machine ran the
-/// install, so it may not exist here at all -- a checkout from elsewhere, or a
-/// pruned store. Returning `None` lets the caller say `ReceiptMissing`.
-fn pnpm_store_dir(project_root: &Path) -> Result<Option<PathBuf>> {
+/// Kept as the manifest's raw string: a path written on Windows must not be
+/// parsed with the host's separator rules.
+fn pnpm_store_dir(project_root: &Path) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ModulesManifest {
+        store_dir: Option<String>,
+    }
+
     let modules = project_root.join("node_modules").join(".modules.yaml");
     let text = match std::fs::read_to_string(&modules) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(Error::io(&modules, error)),
     };
-    for line in text.lines() {
-        let Some(value) = line.strip_prefix("storeDir:") else {
-            continue;
-        };
-        let value = value.trim().trim_matches('\'').trim_matches('"');
-        if value.is_empty() {
-            return Ok(None);
-        }
-        let path = PathBuf::from(value);
-        return Ok(path.is_dir().then_some(path));
-    }
-    Ok(None)
+    let manifest: ModulesManifest = serde_yaml::from_str(&text)
+        .map_err(|error| Error::config(format!("{}: {error}", modules.display())))?;
+    Ok(manifest.store_dir.filter(|path| !path.is_empty()))
 }
 
 /// Map `<name>@<version>` directory names to the tarball integrity from the lock.
 ///
-/// Parsed line-wise rather than with a YAML crate: the two shapes needed are the
-/// `packages:` keys and their one-line `resolution: {integrity: ...}`, and adding
-/// a YAML dependency to reach them would put a parser in the shim's graph for no
-/// benefit.
+/// Reads the `packages:` keys and their one-line `resolution: {integrity: ...}`.
 fn pnpm_lock_integrities(lock_text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut in_packages = false;
@@ -337,27 +362,95 @@ fn extract_integrity(value: &str) -> Option<String> {
     (!integrity.is_empty()).then(|| integrity.to_string())
 }
 
-/// Where the store keeps the index for a package with this tarball integrity.
-///
-/// The index is content-addressed by the tarball digest: base64-decode it, render
-/// as hex, and the first byte names the subdirectory. Measured against pnpm 9.15.1
-/// -- see the module docs.
-fn pnpm_index_path(store: &Path, integrity: &str) -> Option<PathBuf> {
+#[derive(serde::Deserialize)]
+struct PnpmIndex {
+    name: Option<String>,
+    files: BTreeMap<String, PnpmIndexFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct PnpmIndexFile {
+    #[serde(deserialize_with = "deserialize_pnpm_sha512")]
+    integrity: String,
+    size: Option<u64>,
+}
+
+fn deserialize_pnpm_sha512<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    let integrity = <String as serde::Deserialize>::deserialize(deserializer)?;
+    decode_pnpm_sha512(&integrity)
+        .ok_or_else(|| serde::de::Error::custom("expected a valid sha512 integrity digest"))?;
+    Ok(integrity)
+}
+
+fn decode_pnpm_sha512(integrity: &str) -> Option<[u8; 64]> {
     use base64::Engine as _;
 
     let encoded = integrity.strip_prefix("sha512-")?;
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let hex = hex::encode(raw);
-    // One byte of prefix, the remainder as the filename stem.
-    let (prefix, rest) = hex.split_at(2);
-    Some(
-        store
-            .join("files")
-            .join(prefix)
-            .join(format!("{rest}-index.json")),
-    )
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?
+        .try_into()
+        .ok()
+}
+
+#[derive(Clone, Copy)]
+enum PnpmStoreLayout {
+    V3,
+    V10,
+}
+
+impl PnpmStoreLayout {
+    /// Pick the layout from the last segment of the manifest's raw `storeDir`.
+    ///
+    /// Both separators are accepted on every platform because the store path may
+    /// have been written by pnpm on another OS (a Windows store read from WSL,
+    /// for example).
+    fn from_store_dir(store_dir: &str) -> Option<Self> {
+        match store_dir.rsplit(['/', '\\']).find(|part| !part.is_empty()) {
+            Some("v3") => Some(Self::V3),
+            Some("v10") => Some(Self::V10),
+            _ => None,
+        }
+    }
+
+    fn version(self) -> &'static str {
+        match self {
+            Self::V3 => "v3",
+            Self::V10 => "v10",
+        }
+    }
+
+    fn index_path(self, store: &Path, package_id: &str, integrity: &str) -> Option<PathBuf> {
+        let raw = decode_pnpm_sha512(integrity)?;
+
+        match self {
+            Self::V3 => {
+                let hex = hex::encode(raw);
+                let (prefix, rest) = hex.split_at(2);
+                Some(
+                    store
+                        .join("files")
+                        .join(prefix)
+                        .join(format!("{rest}-index.json")),
+                )
+            }
+            Self::V10 => {
+                // pnpm 10 keeps the first 32 bytes and adds the escaped package ID.
+                let hex = hex::encode(&raw[..32]);
+                let (prefix, rest) = hex.split_at(2);
+                let package_id =
+                    package_id.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "+");
+                Some(
+                    store
+                        .join("index")
+                        .join(prefix)
+                        .join(format!("{rest}-{package_id}.json")),
+                )
+            }
+        }
+    }
 }
 
 /// Render bytes the way pnpm's index records them.
@@ -428,42 +521,337 @@ fn verify_npm(project_root: &Path) -> Result<Report> {
             continue;
         }
         report.checked += 1;
-        let directory = project_root.join(to_native(relative));
-        if !directory.is_dir() {
-            report.findings.push(Finding {
-                path: normalize(relative),
-                kind: FindingKind::Missing,
-            });
-            continue;
-        }
-        let Some(recorded) = entry.get("version").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let manifest = directory.join("package.json");
-        let Ok(manifest_text) = std::fs::read_to_string(&manifest) else {
-            report.findings.push(Finding {
-                path: normalize(&format!("{relative}/package.json")),
-                kind: FindingKind::Missing,
-            });
-            continue;
-        };
-        let installed: serde_json::Value = serde_json::from_str(&manifest_text)
-            .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
-        let actual = installed
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        if actual != recorded {
-            report.findings.push(Finding {
-                path: normalize(relative),
-                kind: FindingKind::VersionMismatch {
-                    recorded: recorded.to_string(),
-                    actual: actual.to_string(),
-                },
-            });
+        if let Some(finding) = check_npm_entry(project_root, relative, entry)? {
+            report.findings.push(finding);
         }
     }
     Ok(report)
+}
+
+/// Check one receipt/lock entry against the package directory on disk.
+///
+/// Shared by the whole-tree [`verify_npm`] and the member check: both need the
+/// same path/version predicate, and a second copy would be the one that rots.
+/// `relative` is a `/`-separated lock key, so it is converted rather than
+/// parsed. A `link` entry (a workspace member) has no `version`; its target
+/// directory is the artifact, so the link on disk must resolve to it.
+fn check_npm_entry(
+    project_root: &Path,
+    relative: &str,
+    entry: &serde_json::Value,
+) -> Result<Option<Finding>> {
+    let directory = project_root.join(to_native(relative));
+    if !directory.is_dir() {
+        return Ok(Some(Finding {
+            path: normalize(relative),
+            kind: FindingKind::Missing,
+        }));
+    }
+    if entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+        // A link is installed as a symlink/junction to the workspace package.
+        // `is_dir` above follows it, so a broken link already reports Missing.
+        // The recorded target must exist, and the link must resolve to it: one
+        // repointed at another member is still a directory whose recorded
+        // target exists, so only the destination tells it apart. Canonicalizing
+        // follows symlinks and junctions alike, so the comparison does not
+        // depend on which one npm created or on how the link spells its target.
+        if let Some(target) = entry.get("resolved").and_then(serde_json::Value::as_str) {
+            let expected = project_root.join(to_native(target));
+            if !expected.is_dir() {
+                return Ok(Some(Finding {
+                    path: normalize(relative),
+                    kind: FindingKind::Missing,
+                }));
+            }
+            let expected = canonicalize(&expected)?;
+            let actual = canonicalize(&directory)?;
+            if actual != expected {
+                let root = canonicalize(project_root)?;
+                return Ok(Some(Finding {
+                    path: normalize(relative),
+                    kind: FindingKind::LinkTargetMismatch {
+                        recorded: normalize(target),
+                        actual: relative_to(&actual, &root),
+                    },
+                }));
+            }
+        }
+        return Ok(None);
+    }
+    let Some(recorded) = entry.get("version").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let manifest = directory.join("package.json");
+    let Ok(manifest_text) = std::fs::read_to_string(&manifest) else {
+        return Ok(Some(Finding {
+            path: normalize(&format!("{relative}/package.json")),
+            kind: FindingKind::Missing,
+        }));
+    };
+    let installed: serde_json::Value = serde_json::from_str(&manifest_text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
+    let actual = installed
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    if actual != recorded {
+        return Ok(Some(Finding {
+            path: normalize(relative),
+            kind: FindingKind::VersionMismatch {
+                recorded: recorded.to_string(),
+                actual: actual.to_string(),
+            },
+        }));
+    }
+    Ok(None)
+}
+
+/// Check a workspace member's declared dependencies against the shared tree.
+///
+/// [`verify_npm`] reads the receipt, which only lists what the last install put
+/// down. When the freshness cache is gone -- a moved checkout, a pruned cache --
+/// that cannot prove a member's packages are present: an earlier install of a
+/// sibling may have replaced them, and the receipt then describes the sibling.
+///
+/// `native_lock` is the *current* workspace lock the CLI resolved for this
+/// member. It says where npm should have put each dependency: Node resolves a
+/// name from the member directory upward, so the expected install key is the
+/// first `<dir>/node_modules/<name>` present in the lock. Requiring that exact
+/// key -- not any same-named directory -- is what tells two members that depend
+/// on different versions of the same package apart: a nested
+/// `packages/z-one/node_modules/shared` is not satisfied by a hoisted
+/// `node_modules/shared` that holds the sibling's version.
+///
+/// The chain checked for each dependency is lock key -> receipt entry at that
+/// key -> package on disk, reusing [`check_npm_entry`] for the last step. For a
+/// package the receipt must carry the lock's version; for a workspace link,
+/// which has none, it must carry the lock's target.
+/// `omit_dev` mirrors the npm setting that leaves `devDependencies` out of the
+/// tree on purpose.
+pub fn verify_npm_member_dependencies(
+    member_root: &Path,
+    owner_root: &Path,
+    native_lock: Option<&Path>,
+    omit_dev: bool,
+) -> Result<Report> {
+    let manifest = member_root.join("package.json");
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Report::default()),
+        Err(error) => return Err(Error::io(&manifest, error)),
+    };
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
+
+    let mut expected: Vec<String> = Vec::new();
+    let mut sections = vec!["dependencies"];
+    if !omit_dev {
+        sections.push("devDependencies");
+    }
+    for section in sections {
+        if let Some(deps) = parsed.get(section).and_then(serde_json::Value::as_object) {
+            for name in deps.keys() {
+                if !expected.iter().any(|existing| existing == name) {
+                    expected.push(name.clone());
+                }
+            }
+        }
+    }
+    if expected.is_empty() {
+        return Ok(Report::default());
+    }
+    expected.sort();
+
+    // Without the current lock there is no install location to check against.
+    // Say so rather than falling back to "a same-named directory exists", which
+    // is the vacuous pass this check exists to remove.
+    let Some(native_lock) = native_lock else {
+        return Ok(receipt_missing("package-lock.json"));
+    };
+    let lock_text = match std::fs::read_to_string(native_lock) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(receipt_missing(&normalize(&native_lock.to_string_lossy())));
+        }
+        Err(error) => return Err(Error::io(native_lock, error)),
+    };
+    let lock: serde_json::Value = serde_json::from_str(&lock_text)
+        .map_err(|error| Error::config(format!("{}: {error}", native_lock.display())))?;
+    let Some(lock_packages) = lock.get("packages").and_then(serde_json::Value::as_object) else {
+        return Ok(receipt_missing(&normalize(&native_lock.to_string_lossy())));
+    };
+
+    // The receipt is npm's own record of the last install. Absent, `verify_npm`
+    // already reports it; here every expected key then fails to match.
+    let receipt = owner_root.join("node_modules").join(".package-lock.json");
+    let receipt_packages: BTreeMap<String, serde_json::Value> =
+        match std::fs::read_to_string(&receipt) {
+            Ok(text) => {
+                let parsed: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|error| Error::config(format!("{}: {error}", receipt.display())))?;
+                parsed
+                    .get("packages")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|packages| {
+                        packages
+                            .iter()
+                            .map(|(key, entry)| (key.clone(), entry.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(Error::io(&receipt, error)),
+        };
+
+    let member_relative = relative_between(owner_root, member_root);
+    let mut report = Report::default();
+    for name in expected {
+        report.checked += 1;
+        let Some(key) = resolve_npm_install_key(lock_packages, &member_relative, &name) else {
+            // The current lock does not place this dependency anywhere the
+            // member could resolve it. Name the hoisted location as the
+            // expected one; there is no lock key to quote.
+            report.findings.push(Finding {
+                path: format!("node_modules/{name}"),
+                kind: FindingKind::Missing,
+            });
+            continue;
+        };
+        let lock_entry = &lock_packages[&key];
+        let Some(receipt_entry) = receipt_packages.get(&key) else {
+            // The last install did not put this member's copy down; a sibling
+            // install replaced the shared tree.
+            report.findings.push(Finding {
+                path: key,
+                kind: FindingKind::Missing,
+            });
+            continue;
+        };
+        // The receipt is what was installed; the lock is what should be.
+        if lock_entry.get("link").and_then(serde_json::Value::as_bool) == Some(true) {
+            // A workspace link has no version to compare. Its target is the
+            // record instead: the last install must have linked the same member
+            // the current lock names.
+            let locked = lock_entry
+                .get("resolved")
+                .and_then(serde_json::Value::as_str);
+            let installed = (receipt_entry
+                .get("link")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true))
+            .then(|| {
+                receipt_entry
+                    .get("resolved")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .flatten();
+            match installed {
+                Some(installed) if Some(installed) == locked => {}
+                Some(installed) => {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::LinkTargetMismatch {
+                            recorded: locked.unwrap_or_default().to_string(),
+                            actual: installed.to_string(),
+                        },
+                    });
+                    continue;
+                }
+                // The last install put something other than a link here, so the
+                // member's link is not installed.
+                None => {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::Missing,
+                    });
+                    continue;
+                }
+            }
+        } else {
+            // A different version means the shared tree came from another lock.
+            let locked = lock_entry
+                .get("version")
+                .and_then(serde_json::Value::as_str);
+            let installed = receipt_entry
+                .get("version")
+                .and_then(serde_json::Value::as_str);
+            if let (Some(locked), Some(installed)) = (locked, installed) {
+                if locked != installed {
+                    report.findings.push(Finding {
+                        path: key,
+                        kind: FindingKind::VersionMismatch {
+                            recorded: locked.to_string(),
+                            actual: installed.to_string(),
+                        },
+                    });
+                    continue;
+                }
+            }
+        }
+        // The lock entry is the one to check the disk against: it says where the
+        // dependency should resolve, and the comparison above has already
+        // required the receipt to agree with it.
+        if let Some(finding) = check_npm_entry(owner_root, &key, lock_entry)? {
+            report.findings.push(finding);
+        }
+    }
+    Ok(report)
+}
+
+fn canonicalize(path: &Path) -> Result<PathBuf> {
+    path.canonicalize().map_err(|error| Error::io(path, error))
+}
+
+/// A canonical path, relative to `base` when it lies inside it.
+///
+/// Both arguments are canonical paths from this machine, so `Path` is safe here.
+/// The result is `/`-separated so the finding reads the same on every platform.
+fn relative_to(path: &Path, base: &Path) -> String {
+    let shown = path.strip_prefix(base).unwrap_or(path);
+    normalize(&shown.to_string_lossy())
+}
+
+/// The member's directory relative to the ownership root, `/`-separated.
+///
+/// Both paths come from this machine (the CLI canonicalizes them), so `Path`
+/// components are safe here. The result feeds npm lock keys, which are always
+/// `/`-separated.
+fn relative_between(owner_root: &Path, member_root: &Path) -> String {
+    member_root
+        .strip_prefix(owner_root)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// The lock key Node would resolve `name` to from inside the member directory.
+///
+/// Node walks `<dir>/node_modules` for the member and each ancestor up to the
+/// ownership root. The first of those keys present in the lock is where npm
+/// placed the copy this member loads.
+fn resolve_npm_install_key(
+    packages: &serde_json::Map<String, serde_json::Value>,
+    member_relative: &str,
+    name: &str,
+) -> Option<String> {
+    let mut base = member_relative;
+    loop {
+        let key = if base.is_empty() {
+            format!("node_modules/{name}")
+        } else {
+            format!("{base}/node_modules/{name}")
+        };
+        if packages.contains_key(&key) {
+            return Some(key);
+        }
+        if base.is_empty() {
+            return None;
+        }
+        base = match base.rfind('/') {
+            Some(index) => &base[..index],
+            None => "",
+        };
+    }
 }
 
 /// Verify a Python environment against every `dist-info/RECORD` in it.
@@ -486,7 +874,7 @@ pub fn verify_python(project_root: &Path, venv: Option<&str>) -> Result<Report> 
                     path: normalize(venv),
                     kind: FindingKind::ReceiptMissing,
                 }],
-            })
+            });
         }
     };
 
@@ -570,24 +958,69 @@ pub fn verify_native_lock(
     relative_path: &str,
     recorded_sha256: &str,
 ) -> Result<Option<Finding>> {
-    let path = project_root.join(to_native(relative_path));
+    let path = resolve_native_lock_path(project_root, relative_path);
+    verify_native_lock_at(&path, relative_path, recorded_sha256)
+}
+
+/// L1 against an already resolved lock path.
+///
+/// Split from [`verify_native_lock`] so a caller that knows the *current*
+/// effective lock -- such as an npm workspace member re-anchoring an old
+/// absolute record -- can verify that file while still reporting the recorded
+/// spelling. `display` is what the finding names; it does not have to be the
+/// path that was read.
+pub fn verify_native_lock_at(
+    path: &Path,
+    display: &str,
+    recorded_sha256: &str,
+) -> Result<Option<Finding>> {
     if !path.is_file() {
         return Ok(Some(Finding {
-            path: normalize(relative_path),
+            path: normalize(display),
             kind: FindingKind::Missing,
         }));
     }
-    let actual = super::file_sha256(&path)?;
+    let actual = super::file_sha256(path)?;
     if !actual.eq_ignore_ascii_case(recorded_sha256) {
         return Ok(Some(Finding {
-            path: normalize(relative_path),
+            path: normalize(display),
             kind: FindingKind::DigestMismatch {
+                algorithm: "sha256",
                 recorded: recorded_sha256.to_string(),
                 actual,
             },
         }));
     }
     Ok(None)
+}
+
+/// Resolve the native lock path recorded in `osdk.lock`.
+///
+/// The writer stores a path relative to the lock when the lock sits beside it,
+/// and a `/`-normalized absolute path otherwise. The absolute case is real: an
+/// npm workspace member takes the root `package-lock.json` outside its own
+/// directory, so the lock records that root. Absolute paths must be used as-is --
+/// `to_native` drops the leading separator, and joining the result onto the
+/// project root then reports a present lock as missing.
+pub fn resolve_native_lock_path(project_root: &Path, recorded: &str) -> PathBuf {
+    if is_absolute_recorded_path(recorded) {
+        let native = recorded.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+        PathBuf::from(native)
+    } else {
+        project_root.join(to_native(recorded))
+    }
+}
+
+/// Whether a `/`-normalized recorded path is absolute on either platform.
+///
+/// Deliberately not host-gated: a lockfile written on one platform can be read
+/// on the other, and the shape -- a leading separator, a drive letter, or a UNC
+/// prefix -- decides without relying on the host's `Path::is_absolute`.
+pub fn is_absolute_recorded_path(recorded: &str) -> bool {
+    let bytes = recorded.as_bytes();
+    recorded.starts_with('/')
+        || recorded.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic())
 }
 
 /// Locate `site-packages` under a virtual environment.
@@ -804,6 +1237,289 @@ mod tests {
         );
     }
 
+    /// Without cached scope evidence the receipt only describes the last
+    /// install, so a member whose sibling replaced the tree must be judged by
+    /// its own declared dependencies.
+    #[test]
+    fn a_member_without_cached_evidence_is_checked_against_its_own_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        let two = owner.join("packages/two");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"is-odd":"3.0.1"}}"#,
+        );
+        write(
+            &two.join("package.json"),
+            r#"{"dependencies":{"left-pad":"1.3.0"}}"#,
+        );
+        // The shared tree holds only `two`'s dependency, as after `two` was
+        // installed last.
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/is-odd":{"version":"3.0.1"},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/left-pad/package.json"),
+            r#"{"name":"left-pad","version":"1.3.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&two, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "node_modules/is-odd".into(),
+                kind: FindingKind::Missing
+            }]
+        );
+
+        // Present on disk but absent from the receipt is still not evidence
+        // that this member's install put it there.
+        write(
+            &owner.join("node_modules/is-odd/package.json"),
+            r#"{"name":"is-odd","version":"3.0.1"}"#,
+        );
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+    }
+
+    #[test]
+    fn member_dev_dependencies_follow_the_omit_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"devDependencies":{"is-odd":"3.0.1"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/is-odd":{"version":"3.0.1"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{}}}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        // Omitted on purpose: absence is expected, not a failure.
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), true).unwrap();
+        assert_eq!(report.checked, 0);
+        assert!(report.is_clean(), "{:?}", report.findings);
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "node_modules/is-odd".into(),
+                kind: FindingKind::Missing
+            }]
+        );
+    }
+
+    #[test]
+    fn a_nested_member_dependency_matches_its_receipt_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"nested":"1.0.0"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"packages/one/node_modules/nested":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"packages/one/node_modules/nested":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &one.join("node_modules/nested/package.json"),
+            r#"{"name":"nested","version":"1.0.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&one, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+    }
+
+    /// Two members can depend on the same name at different versions. The lock
+    /// keeps a separate copy for the nested member; a hoisted sibling copy at
+    /// the root is not that member's dependency, and the receipt after the
+    /// sibling installed no longer lists the nested one.
+    #[test]
+    fn same_named_dependencies_resolve_to_their_own_lock_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let a_two = owner.join("packages/a-two");
+        let z_one = owner.join("packages/z-one");
+        write(
+            &a_two.join("package.json"),
+            r#"{"dependencies":{"shared":"1.0.0"}}"#,
+        );
+        write(
+            &z_one.join("package.json"),
+            r#"{"dependencies":{"shared":"2.0.0"}}"#,
+        );
+        write(
+            &owner.join("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{},"node_modules/shared":{"version":"1.0.0"},"packages/z-one/node_modules/shared":{"version":"2.0.0"}}}"#,
+        );
+        // `a-two` installed last: only its hoisted copy remains in the receipt.
+        write(
+            &owner.join("node_modules/.package-lock.json"),
+            r#"{"packages":{"":{},"node_modules/shared":{"version":"1.0.0"}}}"#,
+        );
+        write(
+            &owner.join("node_modules/shared/package.json"),
+            r#"{"name":"shared","version":"1.0.0"}"#,
+        );
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&a_two, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "a-two: {:?}", report.findings);
+
+        let report = verify_npm_member_dependencies(&z_one, &owner, Some(&lock), false).unwrap();
+        assert_eq!(
+            report.findings,
+            vec![Finding {
+                path: "packages/z-one/node_modules/shared".into(),
+                kind: FindingKind::Missing
+            }],
+            "z-one must fail on its own nested copy, not pass on the sibling's"
+        );
+    }
+
+    /// A workspace dependency is installed as a link, and a link has no
+    /// `version` for the lock and the receipt to agree on. Its target is the
+    /// artifact: the receipt must record the lock's target, and the link on disk
+    /// must resolve to it. A link repointed at another member satisfies both of
+    /// the older checks -- the path is a directory and the recorded target
+    /// exists -- so only comparing destinations tells it apart.
+    ///
+    /// The link is a real one (a symlink, or a junction on Windows) rather than
+    /// a stand-in, because the predicate under test is what the link resolves to.
+    #[test]
+    fn a_workspace_link_must_resolve_to_its_locked_target() {
+        use crate::store::dirlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let consumer = owner.join("packages/consumer");
+        write(
+            &consumer.join("package.json"),
+            r#"{"name":"consumer","dependencies":{"shared":"1.0.0"}}"#,
+        );
+        for member in ["right", "wrong"] {
+            write(
+                &owner.join(format!("packages/{member}/package.json")),
+                &format!(r#"{{"name":"{member}","version":"1.0.0"}}"#),
+            );
+        }
+        let link_entry = r#"{"resolved":"packages/right","link":true}"#;
+        write(
+            &owner.join("package-lock.json"),
+            &format!(
+                r#"{{"lockfileVersion":3,"packages":{{"":{{}},"node_modules/shared":{link_entry},"packages/right":{{}},"packages/wrong":{{}}}}}}"#
+            ),
+        );
+        let receipt = owner.join("node_modules/.package-lock.json");
+        write(
+            &receipt,
+            &format!(r#"{{"packages":{{"":{{}},"node_modules/shared":{link_entry}}}}}"#),
+        );
+        let link = owner.join("node_modules/shared");
+        let right = owner.join("packages/right");
+        let wrong = owner.join("packages/wrong");
+        dirlink::create(&right, &link).unwrap();
+        let lock = owner.join("package-lock.json");
+
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert!(report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.checked, 1);
+
+        // The link now points at another member that exists. The lock and the
+        // receipt are untouched, so only reading the link can notice.
+        dirlink::retarget(&wrong, &link).unwrap();
+        let mismatch = Finding {
+            path: "node_modules/shared".into(),
+            kind: FindingKind::LinkTargetMismatch {
+                recorded: "packages/right".into(),
+                actual: "packages/wrong".into(),
+            },
+        };
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+        let described = report.findings[0].describe();
+        assert!(
+            described.contains("packages/right") && described.contains("packages/wrong"),
+            "{described}"
+        );
+        // The whole-tree check reads the receipt, which records the same target.
+        let report = verify_node(&owner).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+
+        // The link is correct again, but the receipt -- what the last install
+        // put down -- names another member.
+        dirlink::retarget(&right, &link).unwrap();
+        write(
+            &receipt,
+            r#"{"packages":{"":{},"node_modules/shared":{"resolved":"packages/wrong","link":true}}}"#,
+        );
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert_eq!(report.findings, vec![mismatch.clone()]);
+
+        // A link replaced by a real directory is not the locked artifact either.
+        write(
+            &receipt,
+            &format!(r#"{{"packages":{{"":{{}},"node_modules/shared":{link_entry}}}}}"#),
+        );
+        dirlink::remove(&link).unwrap();
+        write(&link.join("package.json"), r#"{"name":"shared"}"#);
+        let report = verify_npm_member_dependencies(&consumer, &owner, Some(&lock), false).unwrap();
+        assert!(
+            matches!(
+                report.findings.as_slice(),
+                [Finding {
+                    kind: FindingKind::LinkTargetMismatch { recorded, actual },
+                    ..
+                }] if recorded == "packages/right" && actual == "node_modules/shared"
+            ),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    /// Without a current lock there is no install location to check, so the
+    /// member check reports a missing receipt instead of a vacuous pass.
+    #[test]
+    fn a_member_without_a_current_lock_is_not_reported_clean() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().join("ws");
+        let one = owner.join("packages/one");
+        write(
+            &one.join("package.json"),
+            r#"{"dependencies":{"is-odd":"3.0.1"}}"#,
+        );
+
+        let report = verify_npm_member_dependencies(&one, &owner, None, false).unwrap();
+        assert!(!report.is_clean(), "{:?}", report.findings);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, FindingKind::ReceiptMissing);
+    }
+
     /// L1: the native lockfile's digest is compared against what was recorded.
     #[test]
     fn a_replaced_native_lock_is_found() {
@@ -843,6 +1559,56 @@ mod tests {
                 .kind,
             FindingKind::Missing
         ));
+    }
+
+    /// A lock recorded outside the project root is verified where it lives.
+    ///
+    /// An npm workspace member records the root `package-lock.json`, which is
+    /// absolute in `osdk.lock`. Treating it as relative reported a present lock
+    /// as missing and made `--verify` fail on a correct install.
+    #[test]
+    fn an_absolute_recorded_native_lock_is_verified_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project/workspaces/config");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = temp.path().join("project/package-lock.json");
+        std::fs::write(&lock, "{\"lockfileVersion\":3}\n").unwrap();
+        let digest = super::super::file_sha256(&lock).unwrap();
+        let recorded = lock.to_string_lossy().replace('\\', "/");
+
+        assert!(verify_native_lock(&root, &recorded, &digest)
+            .unwrap()
+            .is_none());
+        assert!(verify_native_lock(&root, &recorded, &digest.to_uppercase())
+            .unwrap()
+            .is_none());
+
+        std::fs::write(&lock, "{\"lockfileVersion\":2}\n").unwrap();
+        let finding = verify_native_lock(&root, &recorded, &digest)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(finding.kind, FindingKind::DigestMismatch { .. }));
+
+        std::fs::remove_file(&lock).unwrap();
+        assert!(matches!(
+            verify_native_lock(&root, &recorded, &digest)
+                .unwrap()
+                .unwrap()
+                .kind,
+            FindingKind::Missing
+        ));
+    }
+
+    /// The recorded shape alone decides absoluteness, without the host path API.
+    #[test]
+    fn recorded_paths_are_classified_without_the_host() {
+        assert!(is_absolute_recorded_path("/tmp/project/package-lock.json"));
+        assert!(is_absolute_recorded_path("C:/project/package-lock.json"));
+        assert!(is_absolute_recorded_path(
+            "\\\\server\\share\\package-lock.json"
+        ));
+        assert!(!is_absolute_recorded_path("package-lock.json"));
+        assert!(!is_absolute_recorded_path("../package-lock.json"));
     }
 
     /// Receipt paths are `/`-separated wherever they were written, and both
@@ -888,55 +1654,55 @@ mod tests {
         assert_eq!(find_site_packages(&empty).unwrap(), None);
     }
 
-    /// A pnpm tree, built to the shape measured from pnpm 9.15.1.
-    ///
-    /// Written out by hand rather than by shelling out to pnpm, so the test runs
-    /// offline and on every platform. The shape itself is not invented: the
-    /// integrity below is the real sha512 of the bytes written, and the store path
-    /// is derived the same way pnpm derives it -- which is exactly the mapping
-    /// under test.
+    /// A pnpm tree with fixed index paths so the fixture can catch addressing regressions.
     struct PnpmFixture {
         root: PathBuf,
-        /// The file every tampering test targets.
         target: PathBuf,
+        target_index: PathBuf,
     }
 
     fn integrity_of(bytes: &[u8]) -> String {
         super::sha512_integrity(bytes)
     }
 
-    fn build_pnpm_fixture(root: &Path) -> PnpmFixture {
+    fn build_pnpm_fixture(root: &Path, layout: PnpmStoreLayout) -> PnpmFixture {
         // Two packages, not one: a single package cannot expose a mix-up between
         // "this package's files" and "some package's files", and AGENTS.md is
         // explicit that N=1 does not surface that class of bug.
-        let store = root.join("store");
+        let store = root.join("store # fixture").join(layout.version());
         let virtual_store = root.join("node_modules").join(".pnpm");
 
         let mut lock = String::from("lockfileVersion: '9.0'\n\npackages:\n\n");
         let mut target = PathBuf::new();
+        let mut target_index = PathBuf::new();
 
-        for (name, version, files) in [
+        for (name, version, index_v3, index_v10, files) in [
             (
                 "ms",
                 "2.1.3",
+                "files/48/d3cc09fc0c25c88b9683b0935751eee88d6c41aafb6355dc3c6b83beb457f28d2be52ae30e54daf7262f7d5cb3058d535161b774203d8e230eadf2b2ba7b15-index.json",
+                "index/48/d3cc09fc0c25c88b9683b0935751eee88d6c41aafb6355dc3c6b83beb457f2-ms@2.1.3.json",
                 vec![
                     ("index.js", "module.exports = function ms() {}\n"),
                     ("package.json", "{\"name\":\"ms\",\"version\":\"2.1.3\"}\n"),
                 ],
             ),
             (
-                "is-odd",
+                "@probe/is-odd",
                 "3.0.1",
+                "files/26/ab8ad2ee98fa6f122d3fe39366d10416c8a6441792c44d4394dbfc57af3af8a7662b629e8e0b6b219f7a2bd529ce80f799cb5a2410cb798a70e98ef036a65e-index.json",
+                "index/26/ab8ad2ee98fa6f122d3fe39366d10416c8a6441792c44d4394dbfc57af3af8-@probe+is-odd@3.0.1.json",
                 vec![
                     ("index.js", "module.exports = n => n % 2 === 1;\n"),
                     (
                         "package.json",
-                        "{\"name\":\"is-odd\",\"version\":\"3.0.1\"}\n",
+                        "{\"name\":\"@probe/is-odd\",\"version\":\"3.0.1\"}\n",
                     ),
                 ],
             ),
         ] {
-            let dir_name = format!("{name}@{version}");
+            let package_id = format!("{name}@{version}");
+            let dir_name = package_id.replace('/', "+");
             let package_dir = virtual_store
                 .join(&dir_name)
                 .join("node_modules")
@@ -961,33 +1727,45 @@ mod tests {
             // have to be a real tarball digest for the test -- it has to be the
             // thing the lock says and the thing the store path is derived from,
             // which is the property being verified.
-            let tarball = integrity_of(dir_name.as_bytes());
+            let tarball = integrity_of(package_id.as_bytes());
             let index = format!(
                 "{{\"name\":\"{name}\",\"version\":\"{version}\",\"files\":{{{}}}}}",
                 entries.join(",")
             );
-            let index_path = super::pnpm_index_path(&store, &tarball).unwrap();
+            let index_path = store.join(to_native(match layout {
+                PnpmStoreLayout::V3 => index_v3,
+                PnpmStoreLayout::V10 => index_v10,
+            }));
             std::fs::create_dir_all(index_path.parent().unwrap()).unwrap();
             std::fs::write(&index_path, index).unwrap();
+            if name == "ms" {
+                target_index = index_path;
+            }
 
             lock.push_str(&format!(
-                "  {dir_name}:\n    resolution: {{integrity: {tarball}}}\n\n"
+                "  '{package_id}':\n    resolution: {{integrity: {tarball}}}\n\n"
             ));
         }
 
         std::fs::write(root.join("pnpm-lock.yaml"), lock).unwrap();
         std::fs::write(
             root.join("node_modules").join(".modules.yaml"),
-            format!(
-                "nodeLinker: isolated\npackageManager: pnpm@9.15.1\nstoreDir: {}\n",
-                store.display()
-            ),
+            match layout {
+                PnpmStoreLayout::V3 => format!(
+                    "nodeLinker: isolated\n'storeDir': '{}' # pnpm store\n",
+                    store.display().to_string().replace('\'', "''")
+                ),
+                PnpmStoreLayout::V10 => {
+                    serde_json::json!({ "nodeLinker": "isolated", "storeDir": store }).to_string()
+                }
+            },
         )
         .unwrap();
 
         PnpmFixture {
             root: root.to_path_buf(),
             target,
+            target_index,
         }
     }
 
@@ -998,27 +1776,20 @@ mod tests {
     /// and it looks identical to success in the CLI output.
     #[test]
     fn an_untouched_pnpm_tree_verifies_clean_and_actually_checks_files() {
-        let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
-
-        let report = verify_node(&fixture.root).unwrap();
-        assert!(
-            report.is_clean(),
-            "an untouched tree must be clean: {:?}",
-            report.findings
-        );
-        assert!(
-            report.checked >= 4,
-            "must examine every recorded file of both packages, examined {}",
-            report.checked
-        );
+        for layout in [PnpmStoreLayout::V3, PnpmStoreLayout::V10] {
+            let temp = tempfile::tempdir().unwrap();
+            build_pnpm_fixture(temp.path(), layout);
+            let report = verify_node(temp.path()).unwrap();
+            assert!(report.is_clean(), "{:?}", report.findings);
+            assert_eq!(report.checked, 4, "both packages must be checked");
+        }
     }
 
     /// Rewriting a file's contents is caught.
     #[test]
     fn rewriting_an_installed_file_is_reported() {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V3);
 
         std::fs::write(&fixture.target, "module.exports = 'tampered';\n").unwrap();
 
@@ -1041,37 +1812,37 @@ mod tests {
     /// without any test noticing.
     #[test]
     fn a_same_size_rewrite_is_caught_by_the_digest() {
-        let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+        for layout in [PnpmStoreLayout::V3, PnpmStoreLayout::V10] {
+            let temp = tempfile::tempdir().unwrap();
+            let fixture = build_pnpm_fixture(temp.path(), layout);
+            let original = std::fs::read(&fixture.target).unwrap();
+            let mut tampered = original.clone();
+            tampered[0] ^= 0x20;
+            std::fs::write(&fixture.target, &tampered).unwrap();
 
-        let original = std::fs::read(&fixture.target).unwrap();
-        let mut tampered = original.clone();
-        // Flip one byte, keeping the length identical.
-        let last = tampered.len() - 2;
-        tampered[last] ^= 0x20;
-        std::fs::write(&fixture.target, &tampered).unwrap();
-        assert_eq!(
-            std::fs::metadata(&fixture.target).unwrap().len(),
-            original.len() as u64,
-            "the probe must keep the size identical, or it tests the wrong thing"
-        );
-
-        let report = verify_node(&fixture.root).unwrap();
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| matches!(finding.kind, FindingKind::DigestMismatch { .. })),
-            "a same-size rewrite must produce a digest finding, got {:?}",
-            report.findings
-        );
+            let report = verify_node(temp.path()).unwrap();
+            assert_eq!(report.checked, 4);
+            assert_eq!(
+                report.findings,
+                [Finding {
+                    path: "node_modules/.pnpm/ms@2.1.3/node_modules/ms/index.js".into(),
+                    kind: FindingKind::DigestMismatch {
+                        algorithm: "sha512",
+                        recorded: integrity_of(&original),
+                        actual: integrity_of(&tampered),
+                    },
+                }]
+            );
+            let finding = report.findings[0].describe();
+            assert!(finding.contains("sha512 "), "{finding}");
+        }
     }
 
     /// Deleting a file the receipt lists is caught.
     #[test]
     fn deleting_an_installed_file_is_reported() {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V3);
 
         std::fs::remove_file(&fixture.target).unwrap();
 
@@ -1086,28 +1857,45 @@ mod tests {
         );
     }
 
-    /// With no store on this machine, say so -- do not report a clean tree.
-    ///
-    /// This is the case a checkout from another machine hits: `.modules.yaml`
-    /// records an absolute `storeDir` that does not exist here. Nothing can be
-    /// compared, and "0 problems" would be a lie.
+    #[test]
+    fn an_empty_pnpm_install_tree_is_reported_rather_than_passing() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V10);
+        let virtual_store = fixture.root.join("node_modules").join(".pnpm");
+        for package in std::fs::read_dir(virtual_store).unwrap() {
+            std::fs::remove_dir_all(package.unwrap().path()).unwrap();
+        }
+
+        let report = verify_node(&fixture.root).unwrap();
+        assert_eq!(report.checked, 0);
+        assert!(matches!(
+            report.findings.as_slice(),
+            [Finding {
+                path,
+                kind: FindingKind::ReceiptMissing
+            }] if path == "pnpm store index"
+        ));
+    }
+
     #[test]
     fn a_missing_store_is_reported_rather_than_passing() {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
-        std::fs::remove_dir_all(temp.path().join("store")).unwrap();
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V3);
+        std::fs::remove_dir_all(temp.path().join("store # fixture")).unwrap();
 
-        let report = verify_node(&fixture.root).unwrap();
-        assert!(!report.is_clean(), "an absent store must not verify clean");
+        let report = verify_node(temp.path()).unwrap();
         assert_eq!(report.checked, 0);
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.kind == FindingKind::ReceiptMissing),
-            "expected ReceiptMissing, got {:?}",
-            report.findings
-        );
+        assert_eq!(report.findings.len(), 2);
+        assert!(report.findings.iter().any(|finding| {
+            finding.path == fixture.target_index.display().to_string()
+                && matches!(
+                    finding.kind,
+                    FindingKind::PnpmIndexUnreadable {
+                        store_version: "v3",
+                        ..
+                    }
+                )
+        }));
     }
 
     /// A pnpm tree takes the pnpm path even when a stale npm receipt is present.
@@ -1118,7 +1906,7 @@ mod tests {
     #[test]
     fn a_stale_npm_receipt_does_not_win_over_a_live_pnpm_store() {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V3);
         // A receipt claiming a package that does not exist: if this file were the
         // one consulted, the report would contain a Missing finding for it.
         std::fs::write(
@@ -1145,8 +1933,9 @@ mod tests {
     #[test]
     fn the_store_index_path_is_derived_from_the_tarball_integrity() {
         let store = Path::new("/store");
-        let path = super::pnpm_index_path(
+        let path = PnpmStoreLayout::V3.index_path(
             store,
+            "ms@2.1.3",
             "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
         )
         .expect("a well-formed sha512 integrity must map to a path");
@@ -1159,13 +1948,92 @@ mod tests {
         );
     }
 
+    /// Layout detection reads the manifest string, not a host `Path`.
+    ///
+    /// A Windows store written by pnpm 10 is `C:\pnpm-store\v10`. On Linux that is
+    /// one path component, so `Path::file_name()` returns the whole string and the
+    /// store would be rejected as unsupported. Splitting on both separators keeps
+    /// the raw path usable for the diagnostic while still finding the version.
+    #[test]
+    fn the_store_layout_accepts_both_path_separators() {
+        for (path, version) in [
+            ("/pnpm-store/v3", Some("v3")),
+            (r"C:\pnpm-store\v3\", Some("v3")),
+            ("/pnpm-store/v10/", Some("v10")),
+            (r"C:\pnpm-store\v10", Some("v10")),
+            (r"C:\pnpm-store\v11", None),
+        ] {
+            assert_eq!(
+                PnpmStoreLayout::from_store_dir(path).map(PnpmStoreLayout::version),
+                version,
+                "{path}"
+            );
+        }
+    }
+
+    /// A store path written on Windows stays diagnosable on Linux.
+    ///
+    /// The raw manifest path must not be re-parsed with host separator rules:
+    /// layout detection still finds `v10`, and the unreadable-index finding names
+    /// the v10 layout and the path exactly as the manifest wrote it, instead of
+    /// claiming the store layout is unsupported.
+    #[test]
+    fn a_windows_store_dir_is_diagnosed_instead_of_rejected_on_any_host() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let package_dir = root
+            .join("node_modules")
+            .join(".pnpm")
+            .join("ms@2.1.3")
+            .join("node_modules")
+            .join("ms");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(package_dir.join("index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(
+            root.join("node_modules").join(".modules.yaml"),
+            r#"{"nodeLinker":"isolated","storeDir":"Z:\\osdk-pnpm-store\\v10"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\npackages:\n\n  'ms@2.1.3':\n    resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}\n",
+        )
+        .unwrap();
+
+        let report = verify_node(root).unwrap();
+        assert_eq!(report.checked, 0);
+        let [finding] = report.findings.as_slice() else {
+            panic!("expected one unreadable index, got {:?}", report.findings);
+        };
+        assert!(
+            matches!(
+                finding.kind,
+                FindingKind::PnpmIndexUnreadable {
+                    store_version: "v10",
+                    ..
+                }
+            ),
+            "{:?}",
+            finding.kind
+        );
+        assert!(
+            finding.path.starts_with(r"Z:\osdk-pnpm-store\v10"),
+            "diagnostic must keep the manifest's own path: {}",
+            finding.path
+        );
+        assert!(finding.path.contains("index"), "{}", finding.path);
+    }
+
     /// A malformed integrity yields no path rather than a panic or a wrong one.
     #[test]
     fn a_malformed_integrity_produces_no_store_path() {
-        let store = Path::new("/store");
-        assert!(super::pnpm_index_path(store, "sha1-abc").is_none());
-        assert!(super::pnpm_index_path(store, "sha512-not base64!!").is_none());
-        assert!(super::pnpm_index_path(store, "").is_none());
+        for layout in [PnpmStoreLayout::V3, PnpmStoreLayout::V10] {
+            for malformed in ["sha1-abc", "sha512-not base64!!", "sha512-", "sha512-AA=="] {
+                assert!(layout
+                    .index_path(Path::new("/store"), "ms@2.1.3", malformed)
+                    .is_none());
+            }
+        }
     }
 
     /// Lockfile parsing stops at the end of the packages section.
@@ -1218,7 +2086,7 @@ patchedDependencies:
     #[test]
     fn a_length_changing_edit_reports_sizes_rather_than_digests() {
         let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+        let fixture = build_pnpm_fixture(temp.path(), PnpmStoreLayout::V3);
 
         std::fs::write(&fixture.target, "x").unwrap();
 
@@ -1234,36 +2102,47 @@ patchedDependencies:
         }
     }
 
-    /// A present store that yields no readable index must not verify clean.
-    ///
-    /// Distinct from the absent-store case, which returns early from
-    /// `pnpm_store_dir`. Here the store directory exists, so the walk runs and
-    /// finds nothing comparable -- and mutation showed the absent-store test does
-    /// not cover this path at all: deleting the fail-closed guard left it green.
     #[test]
-    fn a_store_without_usable_indexes_is_reported_rather_than_passing() {
-        let temp = tempfile::tempdir().unwrap();
-        let fixture = build_pnpm_fixture(temp.path());
+    fn an_unreadable_index_is_reported_even_when_another_package_verifies() {
+        for layout in [PnpmStoreLayout::V3, PnpmStoreLayout::V10] {
+            let temp = tempfile::tempdir().unwrap();
+            let fixture = build_pnpm_fixture(temp.path(), layout);
+            let index: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&fixture.target_index).unwrap()).unwrap();
+            let mut missing_integrity = index.clone();
+            missing_integrity["files"]["index.js"]
+                .as_object_mut()
+                .unwrap()
+                .remove("integrity")
+                .unwrap();
+            let mut invalid_integrity = index;
+            invalid_integrity["files"]["index.js"]["integrity"] = serde_json::json!("sha512-YQ==");
+            std::fs::remove_file(&fixture.target_index).unwrap();
 
-        // Keep the store directory, remove only what makes it readable.
-        std::fs::remove_dir_all(temp.path().join("store").join("files")).unwrap();
-        assert!(
-            temp.path().join("store").is_dir(),
-            "the store itself must still be present, or this tests the other path"
-        );
-
-        let report = verify_node(&fixture.root).unwrap();
-        assert_eq!(
-            report.checked, 0,
-            "nothing was comparable, so nothing may be counted as checked"
-        );
-        assert!(
-            report
-                .findings
-                .iter()
-                .any(|finding| finding.kind == FindingKind::ReceiptMissing),
-            "expected ReceiptMissing, got {:?}",
-            report.findings
-        );
+            // Keep the other package intact for each kind of index failure.
+            for broken_index in [
+                None,
+                Some(serde_json::json!({"name": "ms"})),
+                Some(missing_integrity),
+                Some(invalid_integrity),
+            ] {
+                if let Some(contents) = broken_index {
+                    std::fs::write(&fixture.target_index, contents.to_string()).unwrap();
+                }
+                let report = verify_node(temp.path()).unwrap();
+                assert_eq!(report.checked, 2);
+                assert_eq!(report.findings.len(), 1);
+                let finding = &report.findings[0];
+                assert_eq!(finding.path, fixture.target_index.display().to_string());
+                assert!(matches!(
+                    finding.kind,
+                    FindingKind::PnpmIndexUnreadable { store_version, .. }
+                        if store_version == layout.version()
+                ));
+                let description = finding.describe();
+                assert!(description.contains(layout.version()), "{description}");
+                assert!(description.contains(&finding.path), "{description}");
+            }
+        }
     }
 }

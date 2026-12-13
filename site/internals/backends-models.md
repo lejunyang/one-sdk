@@ -42,7 +42,7 @@ npm 包不属于该 osdk 自有安装身份。
 | `maven` (`mvn`) | 内置单版本 release；有效 source 按探测结果排序 | 固定 SHA-512；逐 source 验证回退 | 当前 catalog 只包含一个版本 |
 | `gradle` | 排序后的 Gradle 版本 index；绝对 distribution URL 重映射到各 source | index SHA-256；逐 source 验证回退 | 支持 index 中的正式版与显式预览版 |
 | `kotlin` (`kotlinc`) | 内置单版本 GitHub release；有效 source 按探测结果排序 | 固定 SHA-256；逐 source 验证回退 | 当前 catalog 只包含一个版本 |
-| `rust` (`rustup`) | rustup channel/version；官方、rsproxy、TUNA | rustup-init SHA-256；随后对每个排序源运行隔离 rustup，完整命令成功才选中 | toolchain 不走归档 CAS；支持 `profile`、`components`、`targets`，设置隔离的 `RUSTUP_HOME`/`CARGO_HOME` |
+| `rust` (`rustup`) | rustup channel/version；官方、rsproxy、TUNA | rustup-init SHA-256；随后对每个排序源运行隔离 rustup，完整命令成功才选中 | 工具链直接由 rustup 安装。支持 `profile`、`components`、`targets`。执行时设置隔离的 `RUSTUP_HOME` 和 `CARGO_HOME`，以及记录所选名称的 `RUSTUP_TOOLCHAIN`。 |
 | `deno` | `deno` packument + `@deno/<platform>` | npm SRI | 平台包；设置 `DENO_DIR` |
 | `bun` | `bun` packument + `@oven/bun-<platform>` | npm SRI | 平台包；设置 `BUN_INSTALL_CACHE_DIR` |
 | `zig` | 排序后的 `index.json`；绝对 tarball URL 重映射到各 source | 来自索引条目的 SHA-256；逐 source 验证回退 | 平台键使用 LLVM CPU token；归档名从索引读取而非拼接（0.14 期间命名布局发生过变化）；`master` 暴露为预发布；设置 `ZIG_GLOBAL_CACHE_DIR` |
@@ -99,7 +99,13 @@ CLI。流水线本来就把 attestation 证据当作 authenticated checksum，�
 作流构建的制品才有 attestation，对 LLVM 即 19.1.0 及之后且每个 release 只有部分制品，
 因此"按版本与平台切换摘要来源"是 `[[archive.overrides]]` 的正常用例而非边缘情况。
 
-[`GithubBackend`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/backend/github.rs) 是运行时创建的命名空间 backend。它最多分页读取 1,000 个 release，忽略 draft，并按预发布策略过滤；随后按 OS、架构和 libc 为 asset 评分。显式规则可解决非标准 asset 名称。在线且启用签名校验时，可用的可信 minisign checksum manifest 会覆盖预载的静态摘要；否则使用静态摘要，再回退到普通 sidecar/shared checksum。配置的 GitHub attestation 策略独立应用。GitHub API、网页、Raw、release asset 和 attestation URL 都通过同一组规范化来源候选，但 token 只发给官方 API host。
+[`GithubBackend`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/backend/github.rs) 是运行时创建的命名空间 backend。它最多分页读取 1,000 个 release，忽略 draft，并按预发布策略过滤；随后按 OS、架构和 libc 为 asset 评分。显式规则可解决非标准 asset 名称。在线且启用签名校验时，可用的可信 minisign checksum manifest 会覆盖预载的静态摘要；否则使用静态摘要，再回退到普通 sidecar/shared checksum。配置的 GitHub attestation 策略独立应用。匿名请求仍使用规范化后的排序来源。设置令牌时默认排除内置镜像并还原旧锁已知代理前缀；显式 custom relay 保持配置。
+非 GitHub catalog/制品地址照常访问。带令牌且有明确 pin 时，在 backend 选源入口先收窄
+到该源，再执行共同传输策略；因此官方 pin 不会被 Custom 过滤替换成 relay。
+共同入口先用完整映射及旧 gh-proxy 兼容规则还原 GitHub URL，再筛选传输来源，
+因此旧锁制品也会使用当前固定 relay；非 GitHub URL 保持原值。
+校验沿用传输列表，Authorization 仅由官方 HTTPS API
+请求生成；GitHub Enterprise 自定义 API 目前未支持。
 其受支持的 asset、平台、catalog 摘要、rename、bin 与 strip 选项会先作为公开身份输入
 校验，再写入 schema 1 动态安装 manifest。`catalog-url` 可用于获取，但会被刻意排除；必填的
 `catalog-sha256` 在不把 catalog 位置写入动态 inventory 时标识内容，且含 userinfo、查询参数或 fragment 的 HTTP(S)

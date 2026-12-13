@@ -4,9 +4,22 @@
 
 普通 `doctor` 还会只读列出 Node 版本目录中的旧 npm 全局包（包名、版本、路径），
 并指出共享 npm prefix 中的重复安装。使用输出中的 `node migrate-packages --from VERSION
---to-global` 先预览；不同版本用 `--package NAME` 明确选择。本地链接与别名包会标为
+--to-global` 先预览。用 `--keep-shared --package NAME` 保留共享版本，或用
+`--package NAME` 选择 Node 版本替换共享版本。本地链接与别名包会标为
 需从原始来源单独处理，不会建议按 registry 包迁移。原生或含安装脚本的包默认保留；共享迁移
 可显式加 `--package NAME --allow-scripts`，预览后加 `--apply`。诊断本身不修改包或配置。
+
+普通 `doctor` 还会只读检查已有全局 npm/pnpm 包的安装脚本策略与命令目标，包括 osdk 自己
+安装的全局 `npm:` 工具。检查的 manager 与 shim 使用同一条路由：显式选中独立 npm/pnpm 或
+`System` 来源时用该副本，否则用所选 Node 随附的 npm；已安装但未选中的 manager 只作为候选
+单独标注。它列出声明了 `preinstall`/`install`/`postinstall` 却未被当前策略
+放行的包、实际生效的配置位置，以及缺失或明显异常的 bin 目标。策略、脚本是否真的执行过、
+当前产物是三类信息；历史执行记录通常未知，因此只报告当前能读到的事实。`doctor` 不修改
+npmrc、不运行包脚本，也不因这些问题改变退出码；某个包或安装记录读不出来时只把该包标为
+未知，其余检查继续。放行办法见
+[npm 全局安装脚本](../tools/npm#全局安装脚本被拦时)。
+
+中文诊断会完整显示状态、策略原因和配置来源，例如“不存在”“是以 .exe 命名的 shell 脚本”和“无法读取”；包名、参数及路径保留原文。
 
 ## 诊断
 
@@ -112,3 +125,7 @@ osdk install --force node@20.11.1
 
 osdk 更新托管 npm 的默认 prefix 时会维护对应配置文件的完整性记录，不会把合法刷新
 误报成漂移；已有 npmrc 修改和其他安装文件损坏仍会被报告，不会重建缺失的旧基线。
+
+System npm/pnpm 使用其实际原生全局目录和恢复后的环境，不将该策略用于 osdk 共享目录中的包。npm 的 prefix 读取命令行、环境及有效 npmrc；pnpm 使用 PNPM_HOME 或显式 global-dir。目录无法确定时，诊断给出 prefix/global-dir 查询位置。
+
+npm 12 全局安装没有原生锁文件。`doctor` 会复用 npm shim 在安装时核实的来源；缺少记录或安装文件已变化时，显示来源未知并给出查证位置。

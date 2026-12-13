@@ -288,7 +288,8 @@ fn first_command<'a>(
         })
 }
 
-fn first_positional_index(
+/// Find the next operand using the manager's value options and `--` boundary.
+pub(crate) fn first_positional_index(
     manager: PackageManager,
     executable: &str,
     command: Option<&str>,
@@ -296,13 +297,19 @@ fn first_positional_index(
     start: usize,
 ) -> Option<usize> {
     let mut skip_value = false;
+    let mut positional_only = args[..start].iter().any(|argument| argument == "--");
     for (index, argument) in args.iter().enumerate().skip(start) {
         if skip_value {
             skip_value = false;
             continue;
         }
         let argument = argument.as_str();
-        if option_takes_separate_value(manager, executable, command, argument) {
+        if positional_only {
+            return Some(index);
+        }
+        if argument == "--" {
+            positional_only = true;
+        } else if option_takes_separate_value(manager, executable, command, argument) {
             skip_value = true;
         } else if !argument.starts_with('-') {
             return Some(index);
@@ -311,7 +318,11 @@ fn first_positional_index(
     None
 }
 
-fn option_takes_separate_value(
+/// Whether `argument` is an option whose value npm/pnpm expect as the next
+/// argv entry. Shared by the registry precheck and the global install-script
+/// diagnosis so the two cannot drift: both must skip `--cache /path` the same
+/// way, whether the option sits before or after the subcommand.
+pub(crate) fn option_takes_separate_value(
     manager: PackageManager,
     executable: &str,
     command: Option<&str>,
@@ -321,9 +332,11 @@ fn option_takes_separate_value(
         PackageManager::Npm => {
             matches!(
                 argument,
-                "--cache"
+                "--allow-scripts"
+                    | "--cache"
                     | "--config"
                     | "--globalconfig"
+                    | "--location"
                     | "--prefix"
                     | "--registry"
                     | "--script-shell"
@@ -331,15 +344,13 @@ fn option_takes_separate_value(
                     | "--workspace"
                     | "-w"
             ) || executable == "npx"
-                && matches!(
-                    argument,
-                    "--allow-scripts" | "--call" | "--package" | "--shell" | "-c" | "-p"
-                )
+                && matches!(argument, "--call" | "--package" | "--shell" | "-c" | "-p")
         }
         PackageManager::Pnpm => {
             matches!(
                 argument,
-                "--cache-dir"
+                "--allow-build"
+                    | "--cache-dir"
                     | "--config"
                     | "--config-dir"
                     | "--config-file"
@@ -348,6 +359,7 @@ fn option_takes_separate_value(
                     | "--global-bin-dir"
                     | "--global-dir"
                     | "--globalconfig"
+                    | "--location"
                     | "--prefix"
                     | "--registry"
                     | "--reporter"
@@ -358,7 +370,7 @@ fn option_takes_separate_value(
                     | "-C"
                     | "-F"
             ) || (executable == "pnpx" || command == Some("dlx"))
-                && matches!(argument, "--allow-build" | "--package" | "-p")
+                && matches!(argument, "--package" | "-p")
         }
         PackageManager::YarnClassic | PackageManager::YarnBerry => {
             matches!(
@@ -579,6 +591,73 @@ where
         ));
     }
     plan_with_auth_policy(ctx, cwd, manager, executable_alias, args, getenv, true).await
+}
+
+/// Reuse isolated npm's native configuration policy without probing the
+/// separate application-registry mirrors. Synthetic tools fall back to
+/// their own `[sources]` list when there is no npmrc registry.
+#[cfg(feature = "install")]
+pub(crate) fn isolated_native_npm_registry(ctx: &Ctx, cwd: &Path) -> Result<Option<String>> {
+    if ctx.config.settings.offline {
+        return Ok(None);
+    }
+    if ctx.config.settings.precedence.package_policy("npm") == crate::config::SourcePrecedence::Osdk
+    {
+        return ctx
+            .config
+            .registries()
+            .npm
+            .default
+            .as_ref()
+            .filter(|url| !url.is_empty())
+            .map(|url| normalize_registry_url(url))
+            .transpose();
+    }
+    let getenv = |name: &str| std::env::var(name).ok();
+    let exported = getenv("npm_lifecycle_event").is_some();
+    let managed = getenv("OSDK_NPM_REGISTRY");
+    for key in ["npm_config_registry", "NPM_CONFIG_REGISTRY"] {
+        if let Some(value) = getenv(key).filter(|v| !v.is_empty()) {
+            if (exported && (cfg!(windows) || key == "npm_config_registry"))
+                || managed.as_ref() == Some(&value)
+            {
+                continue;
+            }
+            return normalize_registry_url(&value).map(Some);
+        }
+    }
+    // Synthetic installs discard unrelated npm policy. Only a default registry
+    // controls this route; ordinary/global npm commands retain their own policy.
+    let mut files = Vec::new();
+    if let Some(path) = ["NPM_CONFIG_USERCONFIG", "npm_config_userconfig"]
+        .iter()
+        .find_map(|key| env_path(cwd, key, getenv))
+    {
+        files.push(path);
+    } else {
+        files.extend(
+            native_home_directories(cwd, getenv, cfg!(windows))
+                .into_iter()
+                .map(|home| home.join(".npmrc")),
+        );
+    }
+    files.extend(native_npm_global_config_files(cwd, getenv));
+    files.extend(managed_npm_config_files(ctx));
+    for path in files {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                return Err(Error::config(
+                    "cannot read native npm default registry configuration",
+                ))
+            }
+        };
+        if let Some(registry) = analyze_npmrc(&text).registry {
+            return normalize_registry_url(&registry).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 async fn plan_with_auth_policy<F>(
@@ -889,31 +968,9 @@ where
         }
     }
     if reads_npm_config {
-        let mut explicit_global_config = false;
-        for name in ["NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig"] {
-            if let Some(path) = env_path(cwd, name, getenv) {
-                explicit_global_config = true;
-                if let Err(path) = push_if_present(path, &mut files) {
-                    return Ok(unreadable_native_config(path));
-                }
-            }
-        }
-        if !explicit_global_config {
-            let mut explicit_prefix = false;
-            for name in ["NPM_CONFIG_PREFIX", "npm_config_prefix"] {
-                if let Some(prefix) = env_path(cwd, name, getenv) {
-                    explicit_prefix = true;
-                    if let Err(path) = push_if_present(prefix.join("etc/npmrc"), &mut files) {
-                        return Ok(unreadable_native_config(path));
-                    }
-                }
-            }
-            if !explicit_prefix {
-                if let Some(prefix) = env_path(cwd, "PREFIX", getenv) {
-                    if let Err(path) = push_if_present(prefix.join("etc/npmrc"), &mut files) {
-                        return Ok(unreadable_native_config(path));
-                    }
-                }
+        for path in native_npm_global_config_files(cwd, getenv) {
+            if let Err(path) = push_if_present(path, &mut files) {
+                return Ok(unreadable_native_config(path));
             }
         }
         for path in &managed_configs {
@@ -1194,6 +1251,30 @@ where
             value.contains("${") || value.starts_with("~/") || value.starts_with("~\\")
         })
     })
+}
+
+fn native_npm_global_config_files<F>(cwd: &Path, getenv: F) -> Vec<PathBuf>
+where
+    F: Fn(&str) -> Option<String> + Copy,
+{
+    let globals: Vec<_> = ["NPM_CONFIG_GLOBALCONFIG", "npm_config_globalconfig"]
+        .into_iter()
+        .filter_map(|name| env_path(cwd, name, getenv))
+        .collect();
+    if !globals.is_empty() {
+        return globals;
+    }
+    let mut prefixes: Vec<_> = ["NPM_CONFIG_PREFIX", "npm_config_prefix"]
+        .into_iter()
+        .filter_map(|name| env_path(cwd, name, getenv))
+        .collect();
+    if prefixes.is_empty() {
+        prefixes.extend(env_path(cwd, "PREFIX", getenv));
+    }
+    prefixes
+        .into_iter()
+        .map(|path| path.join("etc/npmrc"))
+        .collect()
 }
 
 fn resolve_from(cwd: &Path, value: String) -> PathBuf {
@@ -3000,6 +3081,137 @@ npmRegistries:
                 matches!(result, RegistryPlan::Selected { url, probes } if url == NPMJS && probes.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn npm_global_config_discovery_prefers_explicit_config_over_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        for key in ["NPM_CONFIG_PREFIX", "npm_config_prefix", "PREFIX"] {
+            let files = native_npm_global_config_files(root.path(), |name| {
+                (name == key).then(|| "prefix".into())
+            });
+            assert_eq!(files, [root.path().join("prefix/etc/npmrc")]);
+        }
+        let files = native_npm_global_config_files(root.path(), |name| match name {
+            "NPM_CONFIG_GLOBALCONFIG" => Some("explicit-npmrc".into()),
+            "NPM_CONFIG_PREFIX" => Some("prefix".into()),
+            "PREFIX" => Some("fallback".into()),
+            _ => None,
+        });
+        assert_eq!(files, [root.path().join("explicit-npmrc")]);
+    }
+
+    #[test]
+    fn synthetic_native_npm_regression() {
+        const CHILD: &str = "OSDK_SYNTHETIC_SOURCE_TEST";
+        if let Ok(case) = std::env::var(CHILD) {
+            let root = PathBuf::from(std::env::var_os("HOME").unwrap());
+            isolate_ancestors(&root);
+            let mut ctx = test_ctx(&root, vec![], case == "offline");
+            if case == "precedence" {
+                ctx.config.settings.precedence.packages = crate::config::SourcePrecedence::Osdk;
+                ctx.config.sources.registries.npm.default =
+                    Some("https://registry.npmjs.org/".into());
+            }
+            let actual = isolated_native_npm_registry(&ctx, &root).unwrap();
+            match case.as_str() {
+                "env_registry" => {
+                    assert_eq!(actual.as_deref(), Some("https://registry.npmjs.org/"))
+                }
+                "precedence" => assert_eq!(actual.as_deref(), Some("https://registry.npmjs.org/")),
+                _ => assert!(actual.is_none(), "{case}: {actual:?}"),
+            }
+            return;
+        }
+        let mut failures = Vec::new();
+        for (case, npmrc, extra) in [
+            (
+                "scoped",
+                "@scope:registry=https://scope.example.test/\n",
+                None,
+            ),
+            ("proxy", "proxy=http://proxy.example.test\n", None),
+            ("cafile", "cafile=/private/cert.pem\n", None),
+            ("strict_ssl", "strict-ssl=false\n", None),
+            ("tls_env", "", Some(("NODE_TLS_REJECT_UNAUTHORIZED", "0"))),
+            (
+                "proxy_env",
+                "",
+                Some(("npm_config_proxy", "http://proxy.example.test")),
+            ),
+            (
+                "env_registry",
+                "",
+                Some(("npm_config_registry", "https://registry.npmjs.org/")),
+            ),
+            (
+                "lifecycle",
+                "",
+                Some(("npm_config_registry", "https://registry.npmjs.org/")),
+            ),
+            #[cfg(windows)]
+            (
+                "lifecycle_uppercase",
+                "",
+                Some(("NPM_CONFIG_REGISTRY", "https://registry.npmjs.org/")),
+            ),
+            (
+                "managed",
+                "",
+                Some(("npm_config_registry", "https://registry.npmjs.org/")),
+            ),
+            (
+                "precedence",
+                "registry=https://native.example.test/\n",
+                None,
+            ),
+            ("offline", "registry=https://native.example.test/\n", None),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            std::fs::write(temp.path().join(".npmrc"), npmrc).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear()
+                .args([
+                    "--exact",
+                    "package_registry::tests::synthetic_native_npm_regression",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .env("HOME", temp.path())
+                .env("USERPROFILE", temp.path());
+            if let Some((key, value)) = extra {
+                cmd.env(key, value);
+            }
+            if matches!(case, "lifecycle" | "lifecycle_uppercase") {
+                cmd.env("npm_lifecycle_event", "build");
+            }
+            if case == "managed" {
+                cmd.env("OSDK_NPM_REGISTRY", "https://registry.npmjs.org/");
+            }
+            #[cfg(windows)]
+            for key in [
+                "SystemRoot",
+                "WINDIR",
+                "WINEPREFIX",
+                "WINELOADER",
+                "WINESERVER",
+                "WINEDEBUG",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
+            let output = cmd.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("running 1 test"), "{case}: {stdout}");
+            if !output.status.success() {
+                failures.push(format!(
+                    "{case}: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     fn test_ctx(root: &Path, candidates: Vec<String>, offline: bool) -> Ctx {

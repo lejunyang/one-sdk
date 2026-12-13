@@ -224,8 +224,12 @@ NTFS 没有执行位，所以判据是**扩展名在 `exe/bat/cmd/com/ps1/vbs` �
 shell 里 `cd` 到项目之外，钩子会清掉 `OSDK_TASK*` 并照常激活，而不是从此在所有目录
 都不再激活。
 
-任务的 PATH 以继承来的 PATH 为基础，但会先去掉外层激活加入的条目（`OSDK_ADDED_PATH`），
-与 `osdk exec`、`osdk env` 一致；激活之后你自己加的目录（例如 venv）会保留。
+任务从继承的 PATH 中撤下外层激活插入的那一段。不带 `--tool` 的 `osdk exec` 和
+dotenv、JSON 格式的 `osdk env` 也按此处理。持久配置的 shims、激活后加入的 venv
+等其余条目保持顺序和出现次数。
+Zsh 在激活前已启用 PATH 自动去重时，激活暂时前置的原有目录也会在继承 PATH 中恢复原位。
+任务或 `osdk exec` 的子进程换目录后再次调用 osdk 时，也会以这份恢复后的 PATH 为基础。
+在激活或继承后才去重时，恢复受 [Shell 激活的已知限制](../basics/shell) 约束。
 
 ## 第四档：内嵌 Lua
 
@@ -733,16 +737,24 @@ error: task `linuxonly` is not available on this platform (os=linux)
 | `osdk task list` | 列出任务（`--hidden` 包含隐藏的） |
 | `osdk task info <名字>` | 查看合并后的完整定义 |
 | `osdk task deps <名字>` | 打印执行顺序 |
-| `osdk task add <名字> --run <命令>` | 写入项目配置，可重复 `--run` 表示多步 |
+| `osdk task add <名字> --run <命令>` | 在项目配置中新增或更新任务 |
 | `osdk task rm <名字>` | 从项目配置删除 |
 | `osdk task edit <名字>` | 用 `$EDITOR` 打开配置 |
 
-`add` 与 `rm` 都保留文件原有的注释、缩进与条目顺序——配置是人写的，
-加一个任务不该顺带重排整份文件。单命令写成一行简写，多命令或带元数据时才
-展开成表。
+`add` 编辑最近的项目 TOML，并替换其中整个 `run` 字段。重复传入 `--run`，按顺序给出
+新的步骤。要修改 Windows 专用命令，请在 TOML 中编辑 `run_windows`。
+传入 `-d/--desc` 会替换描述，重复传入的 `--depends` 会整体替换依赖清单。
+任务已在被编辑的 TOML 中声明时，省略的选项及 `alias`、`run_post` 等其他字段保留原值。
+`alias` 在 TOML 中编辑。要修改继承任务的原始定义，请编辑声明该任务的 TOML。
 
-`add` 会先校验再落盘：一份写不进去的配置比一条被拒绝的命令更糟，因为下一次
-运行 osdk 会因为用户没输入过的东西而失败。
+项目使用外置绑定（`osdk project add`）时，被编辑的就是绑定目录里的 `osdk.toml`：
+`add` 与 `rm` 直接改写绑定文件，不会在项目目录新建遮蔽绑定的本地 `osdk.toml`，
+绑定里的其他任务、工具和锁继续生效。
+
+新建任务时，只有一条命令且没有元数据的任务会写成简写字符串。更新时，原有任务表
+保持原有形式，简写任务展开成表。`add` 与 `rm` 保留周围的注释、缩进和条目顺序。
+`add` 会校验更新后的任务定义再保存。将 `file` 或 `lua` 任务改为 `run` 时，
+请直接编辑 TOML。
 
 注意只有 `osdk run <名字>`，没有裸的 `osdk <名字>`：后者会被将来新增的
 子命令遮蔽，是 mise 踩过并已建议脚本不要依赖的坑。

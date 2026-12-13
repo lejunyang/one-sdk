@@ -126,6 +126,12 @@ pub fn pin_to_lock(config: &crate::config::Config, start: &Path, active: &mut Ac
     }
     active.spec = if active.tool == "java" {
         crate::backend::java::qualify_locked_version(&pin.request, &pin.version)
+    } else if crate::backend::android::AndroidBackend::owns_id(&active.tool) {
+        // Android package identifiers can also be prefixes of other packages.
+        // Keep the locked identity exact even when that package is absent.
+        active.fallbacks.clear();
+        active.has_exact_lock_identity = true;
+        VersionSpec::Pinned(pin.version).to_string()
     } else {
         pin.version
     };
@@ -176,6 +182,7 @@ mod tests {
             spec: spec.into(),
             source,
             is_range: false,
+            has_exact_lock_identity: false,
             fallbacks: Vec::new(),
         }
     }

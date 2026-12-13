@@ -42,6 +42,10 @@ pub mod dirs;
 pub mod error;
 pub mod execution;
 pub mod fs;
+// Post-install diagnosis of global npm/pnpm packages is shared by the shim
+// (after a global install) and `osdk doctor`, so it stays available without the
+// install feature and must not add install-only dependencies.
+pub mod global_scripts;
 pub mod http;
 pub mod i18n;
 pub mod inventory;

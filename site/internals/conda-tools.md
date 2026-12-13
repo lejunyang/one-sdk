@@ -49,6 +49,22 @@ rattler 会回落到整个 subdir 的 `repodata.json`（win-64 是 268 MB，zst 
 SJTU 被刻意排除：`mirror.sjtu.edu.cn` 拒绝连接，`mirrors.sjtug.sjtu.edu.cn` 对
 anaconda 路径 404，留着只会白等一次探测超时。
 
+### 原生频道配置
+
+系统、用户和环境的 Conda 配置按顺序加载，`CONDARC` 优先级最高。
+`channel_alias` 后读覆盖，`custom_channels` 按频道名合并，重名键后读覆盖。
+文件 `channels` 不参与工具选源；只有 alias/default/custom 启用原生路由。
+`default_channels` 合并列表，后读条目优先并去重。环境层再覆盖标量、合并列表与映射；
+仅有 `CONDA_CHANNELS` 不启用原生路由，启用后它选择频道，工具选项优先。
+普通频道未在 `custom_channels` 中定义且未配置 `channel_alias` 时，才会回退到
+`https://conda.anaconda.org`。支持按文件名排序的 `condarc.d` YAML。
+相关键的合并指令告警但不阻断；无关键和引号内的文本不视为指令。
+频道迁移等高级路由仍明确报错。测试注入搜索根和环境以隔离系统配置。
+
+原生配置把所选频道解析成绝对 URL，一起送入一次求解，不对内置源做探测。
+归档下载沿用这次求解得到的 URL，省略跨镜像重映射。没有原生配置时，
+repodata 仍按原来的分片优先级回退，归档仍按原先的源顺序下载。
+
 ## 安装身份：一个 prefix 由 N 个包构成
 
 动态安装契约是围绕"一个下载的制品"设计的，要求 `artifact-file` 与
@@ -64,7 +80,8 @@ anaconda 路径 404，留着只会白等一次探测超时。
 
 由于摘要只有求解后才知道，所有"不求解就要拿到 prefix"的路径——`bin_paths`、
 `uninstall`、shim——都改为从 inventory 反查已安装身份。匹配到多个时报错而不是
-猜一个：猜错就会运行到另一个 build。
+猜一个：猜错就会运行到另一个 build。明确 pin 时先按已保存的求解频道筛选，
+返回的工具版本携带选中闭包摘要，避免换源后多份同版本 prefix 在后续 shim 或锁写入中混淆。
 
 ## 为什么不复用 finalize_artifact_install
 
@@ -124,8 +141,20 @@ libxml2、zstd、ICU 顺带装进来的。全导出会污染 PATH，多装几个
 
 conda 在每个包的 `info/paths.json` 里记录了它安装的全部文件，这让归属可判定。但有
 一个时序陷阱：所有包都解包进同一个 prefix，**后一个包的 `info/` 会覆盖前一个**。
-所以必须在解包循环内、装完目标包的那一刻立即读取，写进 `.osdk-conda-paths.json`，
-之后再想查就晚了。
+所以路径记录从**该包自己已校验的归档**里读取，而不是解包后从共享 prefix 读：归档里
+没有 `info/paths.json` 就是归属已知且为空（`Known(empty)`），不会读到上一个包留下的
+记录。主包和直接子包共用这一读取边界，合并后写入 `.osdk-conda-paths.json`，解包顺序
+因此不影响结果。
+
+回归用缺少路径记录的主包和直接组件分别交换解包顺序。通过真实 CLI 安装、重建 shim、
+查询发布集合并调用 shim，验证无关依赖始终 withheld；组件自带记录时仍发布其自身命令。
+
+元包还要多一步：主包自己的命令集合为空时，读取它一层直接依赖里包名以 `<主包>-` 开头
+的子包（`mysql` → `mysql-server` / `mysql-client`），把这些子包的路径一并合并进记录。
+只看 solved 主包的 `depends`，不递归闭包、不扫描 prefix 文件名、不把 `with` 额外包
+算作资格来源；`m2-base` → `m2-coreutils` 不匹配，保持空集。主包已经有命令时（`postgresql`、
+`ruff`）不扩展。旧 prefix 没有保存主包的直接依赖，也没有保存子包归属，无法原地补写，
+需要最小重装一次。
 
 判定命令的规则是"直接位于某个 bin 目录下"。这里要求目录**精确相等**而不是前缀匹配：
 Windows 上 prefix 根本身就是命令目录（相对路径为空串），若用前缀匹配，
@@ -176,8 +205,12 @@ owned 命令所在的目录也没用：`ffmpeg.exe` 和依赖的 `openssl.exe`�
 目录本来就排在最前面。shim 启动工具时仍把完整 prefix 交给那个进程，它需要靠这个
 找到自己的库。没有闭包的安装行为不变。
 
-没有 `paths.json` 或清单为空时回退到导出整个 prefix。方向是刻意的：多导出几个命令
-用户可以再收窄，一个都不导出会让安装彻底失效。
+归属状态有两种缺失，不能混为一谈。回读一个已安装 prefix 时，缺少 osdk 自己持久化的
+`.osdk-conda-paths.json` 才算归属未知（`Ownership::Unknown`），按旧策略回退到导出整个
+prefix——方向是刻意的：多导出几个命令用户可以再收窄，一个都不导出会让安装彻底失效。
+安装时已匹配主包、但包内 `info/paths.json` 缺失或无法解析，则是另一种情况：仍按
+`Known(empty)` 处理，归属已知、包本身没有命令，元包按上面的直接子包规则处理，没有
+匹配子包就保持空集，不会退回整个 prefix。
 
 用户要找回某个依赖的命令时用 `shims.expose`，而不是 `shims.include`。两者的差别是
 作用域而非写法：`include` 非空即成为**全体工具**的白名单，用它取回一个命令等于声明

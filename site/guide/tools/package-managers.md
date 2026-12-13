@@ -59,7 +59,11 @@ npm 和 Yarn 的 launcher 调用 `PATH` 中的 Node。只要一次请求含 `npm
 Node 的 Corepack 也可能在 Node 安装目录中提供 `npm`/`npx`、`pnpm`/`pnpx` 和
 `yarn`/`yarnpkg`。osdk 只把这些当作 Node 的回退路由，不把它们算成 Node 自己拥有的
 命令：项目或全局配置选中了独立 manager 时，对应 shim 始终路由到独立 backend；没有
-独立选择时，才使用当前 Node 安装中实际存在的 Corepack launcher。
+独立选择时，才使用当前 Node 安装中实际存在的 Corepack launcher。如果没有独立选择或
+随附启动器，shim 可以用选中的 Node 运行 `npm install -g` 装到共享 npm 目录的包管理器。
+共享的 pnpm、Yarn 和 Bun 下载依赖时也会按配置选源。无法识别 Yarn 主版本时保留原生配置。
+Node 和包管理器均无版本声明时，pnpm、Yarn 和 Bun 的 shim 可以使用
+[原 PATH](../config/tool-selection#unselected-shims) 上的命令。
 
 ## 包管理器版本发现
 
@@ -212,6 +216,9 @@ pnpm 也会用 osdk 的 store，不会因 store 位置不同而拒绝已有的 `
 选择 Node，不要求另装独立 npm/pnpm/Yarn。它不会任取一个已安装 Node，也不会自动
 安装缺失的运行时。
 
+包管理器的 shim 选中系统 npm、pnpm 或 Yarn 并搭配受管 Node 时，子进程也会优先
+使用共享 npm 命令。运行时命令仍优先使用所选 Node 提供的入口。
+
 ```bash
 # 在已选择并安装 Node 的项目中：
 npm i -g typescript
@@ -237,6 +244,12 @@ prefix/home，不承诺写入 osdk 共享目录或自动对账。
 即使目录时间戳没有变化，快速卸载再安装后的命令入口仍会恢复。
 直接调用包管理器二进制或经其他执行入口运行后，可能需要 `osdk reshim`。
 这些是原生安装，与带版本 receipt/lock 的 `osdk use npm:<package>` 流程不同。
+
+全局安装或更新结束后，osdk 还会只读检查包声明的 `preinstall`/`install`/`postinstall`
+是否被当前 npm/pnpm 版本的有效策略放行。npm 12 与 pnpm 10/11 默认会拦下未批准的脚本，
+命令仍可能退出 0 而缺少脚本生成的文件；提示给出包名、脚本类别、配置位置和放行办法，
+但不修改配置、不运行脚本、不改变退出码。存量包用 `osdk doctor` 查看，详见
+[npm 全局安装脚本](./npm#全局安装脚本被拦时)。
 
 ```bash
 npm i -g @anthropic-ai/claude-code
@@ -339,3 +352,5 @@ proxy = "https://proxy.golang.org,direct"
 实际注入并与其组合时报错；若调用环境已经覆盖对应字段而无需注入，不触发此错误。发现可能的 uv workspace 时整组委托 uv，包含成员资格与排除规则，
 不注入 osdk 索引；uv 仍可能校验成员元数据。候选文件不等于逐字段 winner。含原生选项或无法读取的 requirements/constraints、`uv pip sync`/`compile` 的位置输入，以及显式配置/目录（含 `-C`）/offline/dotenv 调用参数（包括子命令之前的参数）委托 uv；`UV_NO_CONFIG/UV_OFFLINE/UV_NO_INDEX`
 的 false-like 值不会单凭存在就禁用注入。不会改写原生文件或在执行失败后重装。
+
+npm shim 的全局安装来源与当前安装文件绑定，供 `doctor` 复用；旧记录失效时按原安装来源重新核实许可。详见 npm 指南的全局安装脚本诊断。

@@ -5,23 +5,20 @@ use std::path::{Path, PathBuf};
 use super::runtimes::{managed_node_tools, npm_command, ManagedNodeTools};
 use super::*;
 
+use osdk_core::backend::npm_package::{
+    load_npm_receipt, scan_node_modules, InstalledNpmPackage as GlobalPackage,
+};
+use osdk_core::global_scripts::{
+    inspect_global_packages, inspect_osdk_global_packages, render_diagnostic,
+    GlobalDiagnosticContext, GlobalDiagnosticReport, GlobalInvocation, GlobalInvocationKind,
+    GlobalManagerIdentity, GlobalManagerKind, GlobalPackageLayout, GlobalPackageScope,
+    GlobalRequestedPolicy, OsdkInstallPolicy,
+};
+use osdk_core::inventory::{scan_installs, ScanOptions};
+use osdk_core::tool::InstallScope;
+
+mod keep_shared;
 pub(super) mod rollback;
-
-#[derive(Debug)]
-struct GlobalPackage {
-    name: String,
-    version: String,
-    root: PathBuf,
-    bins: BTreeMap<String, String>,
-    native: bool,
-    registry_package: bool,
-}
-
-impl GlobalPackage {
-    fn spec(&self) -> String {
-        format!("{}@{}", self.name, self.version)
-    }
-}
 
 fn modules(prefix: &Path) -> PathBuf {
     prefix.join(if cfg!(windows) {
@@ -32,99 +29,30 @@ fn modules(prefix: &Path) -> PathBuf {
 }
 
 fn packages(prefix: &Path) -> Result<Vec<GlobalPackage>> {
-    let modules = modules(prefix);
-    let entries = match std::fs::read_dir(&modules) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut roots = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || matches!(name.as_str(), "npm" | "corepack") {
-            continue;
-        }
-        if name.starts_with('@') && entry.path().is_dir() {
-            for scoped in std::fs::read_dir(entry.path())? {
-                let scoped = scoped?;
-                roots.push((
-                    format!("{name}/{}", scoped.file_name().to_string_lossy()),
-                    scoped.path(),
-                ));
+    let mut packages = Vec::new();
+    for entry in scan_node_modules(&modules(prefix))? {
+        let package = match entry {
+            Ok(package) => package,
+            // Legacy prefixes may contain directories without a manifest.
+            Err(error)
+                if matches!(&error.error, osdk_core::Error::Io { source, .. }
+                if source.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue
             }
-        } else {
-            roots.push((name, entry.path()));
-        }
-    }
-    let mut out = Vec::new();
-    for (expected_name, root) in roots {
-        let manifest = root.join("package.json");
-        if !manifest.is_file() {
-            continue;
-        }
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)
-            .with_context(|| format!("reading {}", manifest.display()))?;
-        let name = value["name"].as_str().unwrap_or("");
-        let version = value["version"].as_str().unwrap_or("");
-        // npm link and npm aliases need not use their manifest name as the
-        // installation key. Inventory them for command ownership, but do not
-        // turn them into registry reinstall requests.
-        let linked = std::fs::symlink_metadata(&root)?.file_type().is_symlink()
-            || std::fs::symlink_metadata(root.parent().unwrap())?
-                .file_type()
-                .is_symlink();
-        let registry_package = !linked && name == expected_name;
-        if registry_package
-            && !matches!(VersionSpec::parse(version), VersionSpec::Exact(ref exact) if exact == version)
+            Err(error) => return Err(error.error.into()),
+        };
+        if package.registry_package()
+            && !matches!(VersionSpec::parse(&package.version), VersionSpec::Exact(ref exact) if exact == &package.version)
         {
             return Err(anyhow!(
                 "invalid npm package identity at {}",
-                manifest.display()
+                package.root.join("package.json").display()
             ));
         }
-        osdk_core::tool::ToolId::parse(&format!("npm:{expected_name}"))?;
-        let mut bins = BTreeMap::new();
-        if let Some(bin) = value["bin"].as_str() {
-            bins.insert(
-                name.rsplit('/').next().unwrap().to_string(),
-                bin.to_string(),
-            );
-        } else if let Some(entries) = value["bin"].as_object() {
-            for (name, target) in entries {
-                let target = target
-                    .as_str()
-                    .ok_or_else(|| anyhow!("invalid npm bin at {}", manifest.display()))?;
-                bins.insert(name.clone(), target.to_string());
-            }
-        }
-        for (name, target) in &bins {
-            osdk_core::pipeline::validate_safe_filename("npm bin", name)?;
-            let normalized = target.replace('\\', "/");
-            if normalized.starts_with('/')
-                || normalized.contains(':')
-                || normalized.split('/').any(|part| part == "..")
-            {
-                return Err(anyhow!("unsafe npm bin target at {}", manifest.display()));
-            }
-        }
-        let native = value["gypfile"].as_bool() == Some(true)
-            || value["hasInstallScript"].as_bool() == Some(true)
-            || root.join("binding.gyp").exists()
-            || ["preinstall", "install", "postinstall"]
-                .iter()
-                .any(|key| value["scripts"][key].is_string());
-        out.push(GlobalPackage {
-            name: expected_name,
-            version: version.into(),
-            root,
-            bins,
-            native,
-            registry_package,
-        });
+        packages.push(package);
     }
-    out.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(out)
+    Ok(packages)
 }
 
 pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
@@ -141,7 +69,10 @@ pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
                     path = package.root.display()
                 )
             );
-            if let Some(other) = shared.iter().find(|other| other.name == package.name) {
+            let duplicate = shared
+                .iter()
+                .find(|other| other.install_key == package.install_key);
+            if let Some(other) = duplicate {
                 println!(
                     "    {}",
                     t!(
@@ -151,20 +82,383 @@ pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
                     )
                 );
             }
-            if package.registry_package {
+            if package.registry_package() {
+                if duplicate.is_some_and(|other| other.registry_package()) {
+                    println!(
+                        "    osdk node migrate-packages --from {version} --to-global --keep-shared --package {}",
+                        package.install_key
+                    );
+                }
                 println!(
-                    "    osdk node migrate-packages --from {version} --to-global --package {}",
-                    package.name
+                    "    osdk node migrate-packages --from {version} --to-global --package {}{}",
+                    package.install_key,
+                    if package.native {
+                        " --allow-scripts"
+                    } else {
+                        ""
+                    }
                 );
             } else {
                 println!(
                     "    {}",
-                    t!("msg.node_migrate_skip_local", package = package.name)
+                    t!("msg.node_migrate_skip_local", package = package.install_key)
                 );
             }
         }
     }
     Ok(())
+}
+
+/// Report blocked install scripts and suspicious bin targets for global
+/// packages that osdk can see. This is the same read-only inspection the shim
+/// runs after a global npm/pnpm install, so `osdk doctor` and the post-install
+/// hint never disagree.
+///
+/// It never edits config, never runs package code, and never changes an exit
+/// code. A manager that is not installed is simply not reported; an unreadable
+/// package or receipt is reported as unknown instead of being guessed.
+pub(super) fn doctor_global_scripts(app: &App) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    for manager in ["npm", "pnpm"] {
+        if let Some(selected) = select_manager_executable(app, manager, &cwd)? {
+            report_native_global_scripts(app, manager, &selected, &cwd);
+        }
+    }
+    report_osdk_global_scripts(app, &cwd);
+    Ok(())
+}
+
+/// The manager executable doctor evaluates, plus whether it is the copy the
+/// shim would actually run.
+struct SelectedManager {
+    executable: PathBuf,
+    /// No managed version is selected. An installed manager's policy is only
+    /// a candidate and must not be presented as the current host policy.
+    candidate: bool,
+    system: Option<osdk_core::execution::SystemTarget>,
+}
+
+/// Pick the executable the shim would run for `tool`, using the same routing
+/// the shim applies: an explicit standalone selection or execution source,
+/// otherwise the selected Node's bundled copy. When nothing is selected the
+/// newest installed copy is still inspected, but only as a candidate.
+fn select_manager_executable(app: &App, tool: &str, cwd: &Path) -> Result<Option<SelectedManager>> {
+    let Some(route) = osdk_core::shim::package_manager_route(&app.registry, &app.ctx, cwd, tool)
+    else {
+        return Ok(None);
+    };
+    let manager = osdk_core::shim::package_manager_backend_for_command(tool).unwrap_or(tool);
+    let (backend_id, candidate) = match route {
+        osdk_core::shim::PackageManagerRoute::Independent => (manager, false),
+        osdk_core::shim::PackageManagerRoute::NodeBundled => ("node", false),
+        osdk_core::shim::PackageManagerRoute::Unselected => (manager, true),
+    };
+    let backend = app.registry.get(backend_id)?;
+    if osdk_core::execution::enabled(&app.ctx) {
+        if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
+            osdk_core::execution::resolve_without_probes(&app.ctx, backend.as_ref(), cwd)?.target
+        {
+            let executable = target.command(&app.ctx, tool)?;
+            return Ok(Some(SelectedManager {
+                executable,
+                candidate: false,
+                system: Some(target),
+            }));
+        }
+    }
+    if let Some(executable) = manager_bin_from_backend(app, backend_id, tool, cwd, candidate)? {
+        return Ok(Some(SelectedManager {
+            executable,
+            candidate,
+            system: None,
+        }));
+    }
+    // Nothing is selected and no standalone manager is installed: fall back to
+    // the newest installed Node's bundled copy, still as a candidate.
+    if candidate && tool == "npm" {
+        if let Some(executable) = manager_bin_from_backend(app, "node", tool, cwd, true)? {
+            return Ok(Some(SelectedManager {
+                executable,
+                candidate,
+                system: None,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn manager_bin_from_backend(
+    app: &App,
+    backend_id: &str,
+    command: &str,
+    cwd: &Path,
+    candidate: bool,
+) -> Result<Option<PathBuf>> {
+    let backend = app.registry.get(backend_id)?;
+    let version = if candidate {
+        backend
+            .list_installed(&app.ctx)?
+            .into_iter()
+            .last()
+            .map(|version| ToolVersion::new(backend_id, version))
+    } else {
+        osdk_core::shim::selected_static_version(&app.ctx, backend.as_ref(), cwd)?
+    };
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    osdk_core::shim::static_executable(&app.ctx, backend.as_ref(), &version, command)
+        .map_err(anyhow::Error::new)
+}
+
+/// Inspect packages installed directly with the native `npm i -g` / `pnpm add
+/// -g` that the shim redirects into osdk's shared global prefix.
+fn report_native_global_scripts(app: &App, manager: &str, selected: &SelectedManager, cwd: &Path) {
+    let layout = match manager {
+        "npm" => GlobalPackageLayout::NpmPrefix {
+            prefix: app.ctx.dirs.npm_global_prefix(),
+        },
+        "pnpm" => GlobalPackageLayout::PnpmHome {
+            home: app.ctx.dirs.pnpm_global_home(),
+        },
+        _ => return,
+    };
+    // The child environment must match what the shim passes to the manager:
+    // the inherited environment plus the global location override.
+    let mut child_env: BTreeMap<String, String> = std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    match manager {
+        "npm" => {
+            child_env.insert(
+                "npm_config_prefix".into(),
+                layout.root().display().to_string(),
+            );
+        }
+        "pnpm" => {
+            child_env.insert("PNPM_HOME".into(), layout.root().display().to_string());
+        }
+        _ => {}
+    }
+    let context = if let Some(system) = &selected.system {
+        let overrides = match osdk_core::execution::system_package_manager_env(
+            &app.ctx,
+            &app.registry,
+            cwd,
+            system,
+            osdk_core::execution::ManagerPurpose::Diagnose,
+        ) {
+            Ok(env) => env,
+            Err(error) => {
+                println!("  {}", t!("doctor.global_scripts_failed", error = error));
+                return;
+            }
+        };
+        let child_env = system
+            .environment(&overrides)
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        match GlobalDiagnosticContext::native(manager, &selected.executable, &[], child_env, cwd) {
+            Ok(context) => context,
+            Err(error) => {
+                println!("  {}", t!("doctor.global_scripts_unknown", detail = error));
+                return;
+            }
+        }
+    } else {
+        match GlobalDiagnosticContext::from_owner(
+            manager,
+            &selected.executable,
+            &[],
+            child_env,
+            cwd,
+            layout,
+        ) {
+            Some(context) => context,
+            None => return,
+        }
+    };
+    let report = inspect_global_packages(&context, &GlobalPackageScope::all());
+    print_global_report(manager, context.layout.root(), &report, selected.candidate);
+}
+
+/// Inspect `npm:<package>` tools that osdk installed globally. Their effective
+/// policy came from CLI flags and empty isolated npmrc files, so it is read
+/// from the install receipt rather than from the user's native configuration.
+fn report_osdk_global_scripts(app: &App, cwd: &Path) {
+    let Ok(report) = scan_installs(&app.ctx.dirs.installs, &ScanOptions::tolerant()) else {
+        return;
+    };
+    for installed in &report.installs {
+        let identity = &installed.manifest.identity;
+        if identity.scope != InstallScope::Global || !identity.tool.starts_with("npm:") {
+            continue;
+        }
+        let root = &installed.install_root;
+        let receipt = match load_npm_receipt(root) {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                println!(
+                    "  {}",
+                    t!(
+                        "doctor.global_scripts_title",
+                        manager = "osdk",
+                        path = root.display()
+                    )
+                );
+                println!(
+                    "    {}",
+                    t!(
+                        "doctor.global_scripts_unknown",
+                        detail = format!("{} install receipt: {error:#}", identity.tool)
+                    )
+                );
+                continue;
+            }
+        };
+        let kind = if receipt.installer.eq_ignore_ascii_case("pnpm") {
+            GlobalManagerKind::Pnpm
+        } else {
+            GlobalManagerKind::Npm
+        };
+        let layout = match kind {
+            GlobalManagerKind::Npm => GlobalPackageLayout::NpmPrefix {
+                prefix: root.clone(),
+            },
+            GlobalManagerKind::Pnpm => GlobalPackageLayout::PnpmHome {
+                home: root.join("pnpm-global"),
+            },
+        };
+        let context = GlobalDiagnosticContext {
+            manager: GlobalManagerIdentity {
+                kind,
+                version: None,
+                executable: root.clone(),
+            },
+            invocation: GlobalInvocation {
+                kind: GlobalInvocationKind::Other,
+                global: true,
+                packages: Vec::new(),
+                dry_run: false,
+                config_args: Vec::new(),
+            },
+            cwd: cwd.to_path_buf(),
+            child_env: BTreeMap::new(),
+            layout,
+        };
+        let policy = OsdkInstallPolicy {
+            tool: identity.tool.clone(),
+            requested: GlobalRequestedPolicy::from_receipt(&receipt.build_policy),
+        };
+        let diagnostic =
+            inspect_osdk_global_packages(&context, &policy, &GlobalPackageScope::all());
+        if diagnostic.packages.is_empty() {
+            println!(
+                "  {}",
+                t!(
+                    "doctor.global_scripts_title",
+                    manager = "osdk",
+                    path = root.display()
+                )
+            );
+            match empty_global_report(&diagnostic) {
+                // Nothing was found under the recorded package root, so the
+                // package files really are absent.
+                EmptyGlobalReport::Missing => println!(
+                    "    {}",
+                    t!(
+                        "doctor.global_scripts_missing_package",
+                        tool = receipt.package,
+                        version = identity.version,
+                        path = root.display()
+                    )
+                ),
+                // The package root exists but its metadata could not be read.
+                // Report the reason instead of claiming the files are gone.
+                EmptyGlobalReport::Unreadable => {
+                    println!(
+                        "    {}",
+                        t!(
+                            "doctor.global_scripts_no_metadata",
+                            tool = receipt.package,
+                            version = identity.version,
+                            path = root.display()
+                        )
+                    );
+                    for unknown in &diagnostic.unknowns {
+                        println!(
+                            "    {}",
+                            t!("doctor.global_scripts_unknown", detail = unknown)
+                        );
+                    }
+                }
+            }
+            continue;
+        }
+        print_global_report("osdk", root, &diagnostic, false);
+    }
+}
+
+/// What an empty package list from an osdk-owned install actually means.
+///
+/// A receipt whose package root exists but whose `package.json` could not be
+/// read is reported as `unknowns`; that is not the same as the package files
+/// being absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyGlobalReport {
+    Missing,
+    Unreadable,
+}
+
+fn empty_global_report(report: &GlobalDiagnosticReport) -> EmptyGlobalReport {
+    if report.unknowns.is_empty() {
+        EmptyGlobalReport::Missing
+    } else {
+        EmptyGlobalReport::Unreadable
+    }
+}
+
+fn print_global_report(
+    manager: &str,
+    path: &Path,
+    report: &GlobalDiagnosticReport,
+    candidate: bool,
+) {
+    let has_problem = report.packages.iter().any(|package| package.has_problem());
+    if !has_problem && report.unknowns.is_empty() {
+        return;
+    }
+    let title = if candidate {
+        "doctor.global_scripts_candidate_title"
+    } else {
+        "doctor.global_scripts_title"
+    };
+    println!("  {}", t!(title, manager = manager, path = path.display()));
+    for diagnostic in &report.packages {
+        if !diagnostic.has_problem() {
+            continue;
+        }
+        for line in render_diagnostic(diagnostic) {
+            println!("    {line}");
+        }
+    }
+    for unknown in &report.unknowns {
+        println!(
+            "    {}",
+            t!("doctor.global_scripts_unknown", detail = unknown)
+        );
+    }
 }
 
 /// Stage a complete shared prefix so a failed install cannot damage either
@@ -173,18 +467,29 @@ pub(super) fn migrate_to_shared(
     app: &App,
     from: &str,
     selected: &[String],
+    keep_shared: bool,
     allow_scripts: bool,
     apply: bool,
 ) -> Result<()> {
+    osdk_core::pipeline::validate_safe_filename("Node version", from)?;
     let source = managed_node_tools(app, from)?;
     let prefix = app.ctx.dirs.npm_global_prefix();
     let _lock = osdk_core::lock::FileLock::acquire(
         app.ctx.dirs.data.join("locks/npm-global-migration.lock"),
     )?;
+    if keep_shared {
+        let _node_lock = lock_node_migration(app)?;
+        return crate::global_npm_use::with_global_npm_state_lock(&app.ctx.dirs, || {
+            keep_shared::run(app, from, &source, &prefix, selected, apply)
+        });
+    }
     let source_packages = packages(&source.prefix)?;
     let target_packages = packages(&prefix)?;
     for name in selected {
-        if !source_packages.iter().any(|package| &package.name == name) {
+        if !source_packages
+            .iter()
+            .any(|package| &package.install_key == name)
+        {
             return Err(anyhow!(
                 "no source package `{name}` under {}",
                 source.prefix.display()
@@ -202,13 +507,13 @@ pub(super) fn migrate_to_shared(
         }
     );
     for package in &source_packages {
-        if !selected.is_empty() && !selected.contains(&package.name) {
+        if !selected.is_empty() && !selected.contains(&package.install_key) {
             continue;
         }
-        if !package.registry_package {
+        if !package.registry_package() {
             println!(
                 "  {}",
-                t!("msg.node_migrate_skip_local", package = package.name)
+                t!("msg.node_migrate_skip_local", package = package.install_key)
             );
             continue;
         }
@@ -218,23 +523,23 @@ pub(super) fn migrate_to_shared(
                 t!(
                     "msg.node_migrate_skip_scripts_shared",
                     package = package.spec(),
-                    name = package.name
+                    name = package.install_key
                 )
             );
             continue;
         }
         let existing = target_packages
             .iter()
-            .find(|other| other.name == package.name);
+            .find(|other| other.install_key == package.install_key);
         if let Some(other) = existing.filter(|other| other.version != package.version) {
-            if !selected.contains(&package.name) {
+            if !selected.contains(&package.install_key) {
                 println!(
                     "  {}",
                     t!(
                         "msg.node_migrate_duplicate",
                         source = package.version,
                         target = other.version,
-                        name = package.name
+                        name = package.install_key
                     )
                 );
                 conflicts = true;
@@ -283,19 +588,19 @@ pub(super) fn migrate_to_shared(
     // Replacing one package must not overwrite another package's command.
     let replaced = planned
         .iter()
-        .map(|package| package.name.as_str())
+        .map(|package| package.install_key.as_str())
         .collect::<BTreeSet<_>>();
     let mut owners = BTreeMap::new();
     for package in target_packages
         .iter()
-        .filter(|package| !replaced.contains(package.name.as_str()))
+        .filter(|package| !replaced.contains(package.install_key.as_str()))
         .chain(planned.iter().copied())
     {
         for name in package.bins.keys() {
-            if let Some(previous) = owners.insert(name, &package.name) {
+            if let Some(previous) = owners.insert(name, &package.install_key) {
                 return Err(anyhow!(
                     "npm command `{name}` is provided by {previous} and {}",
-                    package.name
+                    package.install_key
                 ));
             }
         }
@@ -355,7 +660,7 @@ pub(super) fn migrate_to_shared(
         "--no-audit",
         "--no-fund",
     ];
-    args.extend(planned.iter().map(|package| package.name.as_str()));
+    args.extend(planned.iter().map(|package| package.install_key.as_str()));
     if let Err(error) = npm_command(&source, &args) {
         let backup = staging.keep();
         return Err(error.context(format!("shared packages were installed; source cleanup failed. Previous shared prefix backup: {}", backup.display())));
@@ -373,14 +678,28 @@ pub(super) fn migrate_to_shared(
     reshim(app)
 }
 
+pub(super) fn lock_node_migration(app: &App) -> Result<osdk_core::lock::FileLock> {
+    Ok(osdk_core::lock::FileLock::acquire(
+        app.ctx.dirs.lock_dir("node").join("migrate-packages.lock"),
+    )?)
+}
+
+fn canonical_bin_target(package: &GlobalPackage, root: &Path, target: &Path) -> Result<PathBuf> {
+    let path = std::fs::canonicalize(package.root.join(target))?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(anyhow!("invalid npm bin target {}", path.display()));
+    }
+    Ok(path)
+}
+
 fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
     let actual = packages(prefix)?;
     for package in expected {
         let installed = actual
             .iter()
             .find(|installed| {
-                installed.registry_package
-                    && installed.name == package.name
+                installed.registry_package()
+                    && installed.install_key == package.install_key
                     && installed.version == package.version
             })
             .ok_or_else(|| {
@@ -395,10 +714,7 @@ fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
         }
         let root = std::fs::canonicalize(&installed.root)?;
         for (name, target) in &installed.bins {
-            let target = std::fs::canonicalize(installed.root.join(target.replace('\\', "/")))?;
-            if !target.starts_with(&root) || !target.is_file() {
-                return Err(anyhow!("invalid migrated executable {}", target.display()));
-            }
+            let _target = canonical_bin_target(installed, &root, target)?;
             let launcher = if cfg!(windows) {
                 prefix.join(format!("{name}.cmd"))
             } else {
@@ -411,7 +727,7 @@ fn verify_migrated(prefix: &Path, expected: &[&GlobalPackage]) -> Result<()> {
                 ));
             }
             #[cfg(unix)]
-            if std::fs::canonicalize(&launcher)? != target {
+            if std::fs::canonicalize(&launcher)? != _target {
                 return Err(anyhow!(
                     "migrated launcher {} points at another package",
                     launcher.display()
@@ -525,6 +841,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unreadable_manifest_is_not_reported_as_missing_files() {
+        let empty = |unknowns: Vec<String>| GlobalDiagnosticReport {
+            packages: Vec::new(),
+            unknowns,
+        };
+        // A root that exists but cannot be read carries an unknown reason.
+        assert_eq!(
+            empty_global_report(&empty(vec![
+                "pkg at /data/global/npm/lib/node_modules/pkg: cannot read package.json: permission denied"
+                    .into(),
+            ])),
+            EmptyGlobalReport::Unreadable
+        );
+        // No package roots at all is the only case where the files are gone.
+        assert_eq!(
+            empty_global_report(&empty(Vec::new())),
+            EmptyGlobalReport::Missing
+        );
+    }
+
+    #[test]
+    fn migration_aborts_on_one_bad_manifest_even_with_a_healthy_package() {
+        for bin in [
+            serde_json::json!({"bad":42}),
+            serde_json::json!({"bad":"../outside"}),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            for (key, bins) in [("good", serde_json::json!({})), ("bad", bin)] {
+                let root = modules(temp.path()).join(key);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(
+                    root.join("package.json"),
+                    serde_json::json!({"name":key,"version":"1.0.0","bin":bins}).to_string(),
+                )
+                .unwrap();
+            }
+            assert!(packages(temp.path()).is_err());
+        }
+    }
+
+    #[test]
     fn inventory_accepts_aliases_without_confusing_manifest_and_install_names() {
         let temp = tempfile::tempdir().unwrap();
         for (name, manifest_name) in [
@@ -540,11 +897,11 @@ mod tests {
         }
         let packages = packages(temp.path()).unwrap();
         assert_eq!(packages.len(), 2);
-        assert_eq!(packages[0].name, "agentbuddy");
-        assert!(packages[0].registry_package);
-        assert_eq!(packages[1].name, "omem-assistant");
-        assert!(!packages[1].registry_package);
-        assert_eq!(packages[1].bins["omem"], "dist/cli.js");
+        assert_eq!(packages[0].install_key, "agentbuddy");
+        assert!(packages[0].registry_package());
+        assert_eq!(packages[1].install_key, "omem-assistant");
+        assert!(!packages[1].registry_package());
+        assert_eq!(packages[1].bins["omem"], Path::new("dist/cli.js"));
     }
 
     #[test]
@@ -645,7 +1002,7 @@ mod tests {
         test_link(&project, &source.join(&relative), true);
         let inventory = packages(&source).unwrap();
         assert_eq!(inventory.len(), 1);
-        assert!(!inventory[0].registry_package);
+        assert!(!inventory[0].registry_package());
         let stage = temp.path().join("next");
         let links = copy_prefix(&source, &stage).unwrap();
         assert!(!stage.join(&relative).exists());

@@ -2000,6 +2000,81 @@ lockfile = "lockfileVersion: '9.0'"
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
+    /// A workspace member records the root lock that npm actually consumed,
+    /// even though the lock lives outside the member directory.
+    ///
+    /// The member's own manifest stays the recorded manifest; the lock path is
+    /// stored relative to the lock's directory when possible and absolute when
+    /// it is not. Recording the member's absent lock instead would make the
+    /// lock entry point at a file that does not exist.
+    #[test]
+    fn deps_merge_records_a_workspace_root_lock_outside_the_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let member = root.join("workspaces/config");
+        std::fs::create_dir_all(&member).unwrap();
+        let manifest = member.join("package.json");
+        std::fs::write(&manifest, r#"{"name":"config"}"#).unwrap();
+        let lock = root.join("package-lock.json");
+        std::fs::write(&lock, r#"{"lockfileVersion":3,"packages":{}}"#).unwrap();
+        let osdk_lock = member.join(LOCKFILE_NAME);
+
+        merge_deps(
+            &osdk_lock,
+            "npm",
+            DepsRecord {
+                installer: "npm".into(),
+                installer_version: None,
+                runtime: None,
+                project_root: &member,
+                manifest: &manifest,
+                native_lock: Some(&lock),
+                run: "npm ci --ignore-scripts".into(),
+                index: None,
+                allow_build_from_source: false,
+            },
+        )
+        .unwrap();
+
+        let recorded = load(&osdk_lock).unwrap().deps.get("npm").cloned().unwrap();
+        assert_eq!(recorded.manifest, "package.json");
+        let native = recorded
+            .native_lock
+            .expect("the root lock must be recorded");
+        assert_eq!(native.kind, "package-lock");
+        assert_eq!(native.path, "../../package-lock.json");
+        assert_eq!(native.sha256, osdk_core::deps::file_sha256(&lock).unwrap());
+    }
+
+    /// The recorded path follows the project when it moves, and still names the
+    /// lock when the two only share a common ancestor below the filesystem root.
+    #[test]
+    fn relative_to_lock_crosses_ancestors_and_keeps_slashes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let member = root.join("packages/one");
+        std::fs::create_dir_all(&member).unwrap();
+
+        assert_eq!(
+            relative_to_lock(&member, &root.join("package-lock.json")),
+            "../../package-lock.json"
+        );
+        assert_eq!(
+            relative_to_lock(&member, &member.join("package-lock.json")),
+            "package-lock.json"
+        );
+        assert_eq!(
+            relative_to_lock(&member, &root.join("packages/two/package-lock.json")),
+            "../two/package-lock.json"
+        );
+        // No shared root: a relative spelling cannot be formed, so the
+        // normalized absolute path is kept rather than a wrong relative one.
+        assert_eq!(
+            relative_to_lock(&member, Path::new("relative/package-lock.json")),
+            "relative/package-lock.json"
+        );
+    }
+
     #[test]
     fn deps_section_round_trips_and_is_omitted_when_empty() {
         let temp = tempfile::tempdir().unwrap();

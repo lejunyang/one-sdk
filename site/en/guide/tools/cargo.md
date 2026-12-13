@@ -73,6 +73,24 @@ index directly and lists its non-yanked versions. osdk currently has crates.io
 and rsproxy defaults; the same sharded crate entry is used for probing, metadata
 fetching, and caching, so a mirror need not implement crates.io's proprietary Web API.
 
+When `[source.crates-io].replace-with` in `$CARGO_HOME/config.toml` (default
+`~/.cargo/config.toml`) points to an anonymous sparse HTTPS registry, osdk uses
+that registry exclusively for lookup and installation. The legacy file name
+`config` takes priority when both files exist. Both `[source.<name>].registry` and
+`[registries.<name>].index` replacement targets are supported. Public git indexes
+on the USTC crates.io-index, TUNA git/crates.io-index.git, GitHub rust-lang/crates.io-index
+and rsproxy crates.io-index allowlist warn and retain osdk default sources. Other Git,
+directory and authenticated replacements raise an error. Inside a managed shell,
+one-shot `osdk env` exports or `osdk exec --tool rust@…`, `cargo:<crate>` still reads the caller's original
+`CARGO_HOME`, defaulting to `~/.cargo`. Add an osdk source as below, then select it with
+`osdk --source corp install cargo:ripgrep` or persist it with `osdk source pin cargo:ripgrep corp`.
+Explicit built-in or custom selections override native configuration; `source list`
+always shows manageable osdk candidates. Locked crates.io and rsproxy sparse indexes
+retain their exact URL even when another public mirror is the local default, including
+offline reuse of a matching install. Unknown/private indexes require matching local
+Cargo or osdk configuration; missing/different configuration fails with instructions
+to configure the same source or relock.
+
 For a custom Cargo mirror, `--index-url` is the sole authoritative sparse index:
 osdk strips `sparse+` to read version metadata, while Cargo consumes the original
 value. The generic `source add` surface still requires `--download-url`; use the

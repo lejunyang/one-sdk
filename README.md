@@ -127,6 +127,11 @@ cache keys, monorepo setup, and strict offline/checksum modes.
 
 ## Quick start
 
+Already have tools like Node.js, Go, Python, or Java on PATH? After leaving a
+project that selects a version, an existing shim can run the same command from
+your original PATH. Set `OSDK_SHIM_HOST_FALLBACK=0` to require a version.
+[Existing tools in unconfigured directories](site/en/guide/config/tool-selection.md#unselected-shims).
+
 ```bash
 # Install several runtimes; downloads can run concurrently.
 osdk --jobs 4 install node@20 python@3.12 go@1.22
@@ -150,7 +155,13 @@ python --version
 Each osdk download updates one labelled progress line; concurrent downloads have
 separate lines. Unknown sizes show downloaded bytes. Use `--quiet` to hide progress.
 
-Activation also supports zsh, fish, and PowerShell. Fish activation and
+Activation also supports zsh, fish, and PowerShell. Changing projects or
+running `osdk deactivate` keeps your existing PATH entries, including any
+shims already on your PATH. Refresh and deactivation respect deletions of unrelated
+PATH directories, including in child shells started from an activated Zsh. If you use
+Zsh's unique `path` setting, enable it before activation.
+Enabling it later can prevent osdk from restoring pre-existing directories.
+Fish activation and
 deactivation return success when optional saved variables are already absent. If a configured tool is
 not installed, activation names it once and activates the other tools; it never
 silently falls back to a system executable. Run `osdk --help` or `osdk <command> --help` whenever you need
@@ -277,7 +288,8 @@ osdk project remove ~/tmp/checkout --dry-run
 
 The bound directory remains the logical project root: tasks and deps still
 resolve and write there, while the tool configuration stays out of the project.
-A local `osdk.toml` on the same root always wins over the external copy. Moving
+`osdk task add` and `osdk task rm` edit the binding's `osdk.toml` rather than
+creating a local one that would shadow it. A local `osdk.toml` on the same root always wins over the external copy. Moving
 or removing a binding preserves or deletes only the external directory itself —
 project files and shared tool installations are never touched.
 
@@ -320,6 +332,11 @@ osdk run ci
 osdk task list
 osdk run ci --dry-run
 ```
+
+If the current project TOML already declares `ci`, use
+`osdk task add ci --run "cargo test"` to replace its `run` field while keeping
+its prerequisites, aliases, and cleanup. To change Windows-specific commands,
+edit `run_windows` in TOML.
 
 Declare `sources` and `outputs` for incremental builds. Editing a task's `run`
 command or changing the arguments passed to it triggers a rebuild even when
@@ -389,6 +406,11 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
+If your selected Node has no bundled `corepack`, you can install it with
+`npm install -g corepack@<version>`. The `corepack` shim runs that package with the
+selected Node. In a directory with no version declaration, existing host
+commands such as `corepack` and `pnpm` are available through the shim.
+
 Before a package-manager process starts, osdk can select a healthy configured
 registry for npm, pnpm, Yarn, Bun, and Deno. Inspect the current choice with:
 
@@ -411,6 +433,10 @@ for a public one; if it requires a login, the install fails and says so. Scoped
 registry routing remains unsupported for this isolated path. To pick the registry for
 global installs yourself, set `[registries.npm] default` with
 `[settings.precedence] npm = "osdk"` in your user configuration.
+
+Isolated `osdk install npm:<package>` also uses the registry in your npmrc
+anonymously for lookup and installation. Add a custom osdk source if the
+registry requires a login.
 
 Prefix a package with `npm:` to distinguish it from the npm package manager. In
 a Node project, `use` adds the package to the nearest `package.json`, keeps an
@@ -454,13 +480,19 @@ installations; explicit npm prefix overrides remain supported.
 
 Node-directory globals need migration before they can receive managed shims;
 commands in the shared npm prefix remain available.
+When both copies exist, Node subprocesses use the shared copy of ordinary commands.
+This also applies when an npm, pnpm, or Yarn shim uses a system installation
+with a managed Node.
+The selected Node's own runtime commands keep priority over any shared namesakes.
 
 When commands conflict, `osdk reshim` rebuilds unaffected shims and reports all
 remaining conflicts with source paths, returning a nonzero exit code.
 
 If older globals remain inside a Node version, `osdk doctor` shows their versions
 and locations. Preview `osdk node migrate-packages --from VERSION --to-global`;
-select differing source versions with `--package NAME` and add `--apply` to move them.
+use `--keep-shared --package NAME` to keep the shared version and remove the old
+copy. Use `--package NAME` alone to replace the shared version with the Node
+copy. Add `--apply` after checking the plan.
 Unselected local package links remain in place. Native or install-script packages
 are skipped by default; opt in with `--package NAME --allow-scripts`, then add
 `--apply` after reviewing the plan. Preview lists replacements; apply reports
@@ -478,6 +510,17 @@ compiler. Native addons, pinned wrappers and Python environments retain their
 runtime compatibility requirements. System managers and native output overrides
 retain native locations; see [global installation boundaries](site/en/guide/tools/package-managers.md#automatic-global-install-management)
 and [environment variables](site/en/guide/config/tool-environment.md).
+
+The npm shim respects `global=true` in the user npmrc. Use `--no-global` to override it for a local install.
+
+After a global npm/pnpm install or update, osdk reports blocked
+`preinstall`/`install`/`postinstall` scripts and missing or suspicious bin files.
+The hints name the package and offer a remedy for the selected manager version.
+`osdk doctor` checks already installed global packages. Controlled
+`osdk use/upgrade -g npm:PKG` provides the same hints with osdk options such as
+`-o allow_builds=true`. osdk does not edit npmrc, automatically allow or run
+scripts, or change the wrapped command's exit code. See
+[when global install scripts are blocked](site/en/guide/tools/npm.md#when-global-install-scripts-are-blocked).
 
 `where --global` and `uninstall --global` explicitly target the
 user-wide npm installation whose exact configured identity matches. Without
@@ -512,6 +555,7 @@ osdk deps --list            # detected providers and their freshness
 osdk deps --dry-run         # print what would run, without running it
 osdk deps                   # materialize the manifest
 osdk deps --verify          # check the installed tree against its own receipts
+osdk deps pnpm --verify     # verify pnpm 9 or 10 with the default install layout
 osdk deps npm               # nearest npm project to the working directory
 osdk deps //:npm            # config root only
 osdk deps //apps/api:npm    # one declared sub-project
@@ -557,6 +601,13 @@ uses the workspace lock selected by Cargo, usually the root `Cargo.lock`, even
 if the member directory still has its own lockfile. Install or link Rust first
 when using `--no-install-tools`. For a standalone crate with a committed
 `Cargo.lock`, `osdk deps --frozen` can prepare Rust on the first run.
+
+An npm workspace member behaves the same way for the lock, without widening the
+install: `osdk deps //packages/web:npm --frozen` uses the root
+`package-lock.json` of the nearest ancestor that lists it under `workspaces`,
+runs `npm ci` in the member directory, and installs only that member's scope. A
+member with its own lock keeps it, and a directory no ancestor lists under
+`workspaces` does not borrow the ancestor lock. The search stops at the directory holding the effective `osdk.toml`; when the root lock is above that directory, declare the member in the workspace root's configuration. Selecting several members of one root installs them together in a single `npm ci` and keeps only the selected range; because they share the root `node_modules`, installing a different member marks the previous one stale and selecting it again reinstalls. Members selected together must also agree on npm settings (build scripts, environment, sources, resolved tool versions such as a `.nvmrc` Node pin, and timeout); a mismatch is refused instead of running one member's build scripts for another.
 
 Build and lifecycle scripts are off by default. Turn them on per provider, which
 requires approving the config:
@@ -608,7 +659,17 @@ for a cold offline build. Registry versions are recorded as `version-only`, full
 Git revisions as `immutable-revision`, and Git HEAD/tags/branches as
 `floating-ref`.
 
+Registry installs use the anonymous sparse replacement in your Cargo home when
+configured. Set an osdk source explicitly if that registry requires login.
+
 Guide: [Cargo developer tools](site/en/guide/tools/cargo.md)
+
+## Scenario: install from a company Conda channel
+
+If your Conda configuration declares company channels, `osdk install conda:<package>`
+uses those channels for lookup and installation. Channels declared in user and environment
+configuration are combined, keeping your company channels available.
+See [Conda tools](site/en/guide/tools/conda.md).
 
 ## Scenario: install a Go command package
 
@@ -630,7 +691,12 @@ chooses and records one Go proxy, invokes the exact managed `go` once with a
 staged `GOBIN`, and keeps module/build caches under its cache root. The compact
 schema-4 lock records the proxy, module root, and exact Go runtime—not the
 transitive module graph—so an exact completed install can be reused offline,
-but a cold offline build cannot.
+but a cold offline build cannot. Pinning a Go tool source still reuses a complete
+matching install; `osdk --offline install go:<module>@latest` can select it without
+cached proxy metadata. When installed versions use different Go runtimes, it picks
+the newest version compatible with the selected runtime: 1.10.0 takes precedence
+over 1.9.0 when both match. Exact lock replay keeps
+the locked version.
 
 Online `osdk install` checks that the current Go proxy and privacy settings match
 the lock even when the tool is already installed.
@@ -638,6 +704,14 @@ the lock even when the tool is already installed.
 Go tool installs honor `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY` (including lowercase forms).
 
 Guide: [Go developer tools](site/en/guide/tools/go.md)
+
+## Scenario: install a GitHub Release with a token
+
+`osdk install github:owner/repo` bypasses built-in mirrors when
+`OSDK_GITHUB_TOKEN`, `GITHUB_TOKEN`, or `GH_TOKEN` is set. Explicit custom relays
+and catalog/artifact hosts remain usable without receiving the token. An explicit
+`github` source pin keeps release lookup and downloads on official routes. See
+[GitHub Releases](site/en/guide/tools/github-releases.md).
 
 ## Scenario: work in each language ecosystem
 
@@ -693,6 +767,10 @@ osdk rust component add rustfmt --toolchain stable
 osdk rust target add x86_64-pc-windows-gnu --toolchain stable
 osdk rust check --repair
 ```
+
+Set `rust = "stable"` in `[tools]` to use the stable channel in a project.
+On GNU Linux, you can also add a cross-compilation target to the same toolchain
+with `osdk install rust@stable-gnu -o targets=wasm32-unknown-unknown`.
 
 Use `osdk rust override import PATH` to import an isolated rustup directory override into the nearest osdk project config at or above `PATH`. Omit `PATH` to use the current directory. The command requires an existing project config.
 
@@ -935,7 +1013,10 @@ Guide: [Agent skills](site/en/guide/ai/skills.md)
 ## Scenario: control sources, offline use, and trust
 
 Let osdk rank available sources, pin a preferred mirror, add a trusted internal
-source, or override the source for one command:
+source, or override the source for one command. Cargo, Conda, isolated project npm
+tools, and Go tools with an explicit pin or `--source` check the source before
+reusing an installed version. Switching sources
+installs from the selected source. A failed switch preserves the old installation.
 
 ```bash
 osdk source list node
@@ -1107,7 +1188,11 @@ running `sudo osdk`; the container guide covers installation, the user-level
 `daemon.json`, and restart steps.
 
 Registry tests use anonymous HTTPS only, validate image digests, platform
-selection, bounded Range support, and rank verified mirrors. A digest-pinned image can still validate mirrors when the upstream is unavailable; mutable tags remain upstream-authoritative. A mirror plan
+selection, bounded Range support, and rank verified mirrors. For Registry tests
+and mirror benchmarks, either `linux/arm64` or `linux/arm64/v8` selects the
+default ARM64 variant. Likewise, `linux/arm` and `linux/arm/v7` both select the
+default ARM variant. A digest-pinned image can still validate mirrors when the
+upstream is unavailable; mutable tags remain upstream-authoritative. A mirror plan
 always targets one configured or Docker Hub built-in registry policy and one
 explicit Docker, containerd, or BuildKit control plane. It reports a
 deterministic `plan_id`;

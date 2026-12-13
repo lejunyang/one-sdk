@@ -53,3 +53,14 @@ catalog 内的最新版本，改成显式版本也不会查询在线 Releases。
 不可读/重定向配置、自定义 TLS/代理策略及受管 Node npmrc 的认证仍拒绝。要给全局安装单独
 指定源，在用户配置写 `[registries.npm] default` 并设 `[settings.precedence] npm = "osdk"`。
 需要认证的包不受此修复支持；项目 `use`、`exec` 与 shim 继续遵循原生认证配置。
+
+`-o allow_builds=...` 控制全局安装期的依赖脚本：省略或 `false` 禁止；`true` 允许整个依赖图，
+按受管安装器的实际主版本兑现（npm 12 起同时传 `--dangerously-allow-all-scripts`，更早的 npm
+本就默认执行、只去掉 `--ignore-scripts`）；npm 下的包名 allowlist 会在安装前报错，需要
+包级放行时改用 pnpm。主版本读不出来时 `true` 在安装前报错，不会发出无法兑现的放行。
+
+受控全局安装完成后会只读诊断被拦的脚本类别与异常 bin 产物，提示使用 osdk 的
+`-o allow_builds=...`。成功提示中的产物路径指向最终安装根；失败时先检查仍可读的
+暂存产物，再按原流程清理并返回原安装错误。相同安装观察不重复提示。
+
+npm shim 的全局安装来源与当前安装文件绑定，供 `doctor` 复用；旧记录失效时按原安装来源重新核实许可。详见 npm 指南的全局安装脚本诊断。

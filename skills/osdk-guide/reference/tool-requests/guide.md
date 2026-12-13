@@ -39,6 +39,27 @@
 "go:golang.org/x/tools/gopls" = { version = "0.20.0", tags = "tools" }
 ```
 
+`conda:<package>` 自己没有任何命令时（元包），默认发布它一层直接依赖中包名以
+`<package>-` 开头的子包所拥有的命令：`conda:mysql@8.0` 因此提供 `mysqld`、`mysql`、
+`mysqladmin`。只看当前 solved 主包的 `depends`，不递归闭包、不按包名特判、不扫描
+prefix 文件名；`m2-base` → `m2-coreutils` 不匹配，仍不默认发布。请求包自己已有命令时
+（`postgresql`、`ruff`）不扩展。
+
+旧 prefix 没有保存这份信息，需要最小重装一次。重装继承当前生效的 `[tools]` 条目：
+`@版本` 只固定版本，不固定 `channels` / `with`，项目同名条目会覆盖全局条目。重装前
+从原选择的 `[tools]` 条目或该 prefix 的 `.osdk-install.json` `identity.material_options`
+读出原选项，存在项目覆盖或一次性选项时显式带进请求，例如
+`osdk install --force "conda:mysql[channels='conda-forge',with='ruff']@8.0.33"`。
+
+省略字段只在当前作用域的继承值同样缺失时才成立。原安装没有 `with`、当前项目写了
+`with = "jq"` 时，显式请求仍会继承 `jq`，装成的还是另一个身份；先离开带该工具项目覆盖
+的目录（回到原选择作用域，或任何不含该项目条目的目录）再重装。不要用 `with=''` 清空，
+空 `with` 会被配置校验拒绝。
+
+只有在默认频道、没有 `with`、当前作用域也没有覆盖该工具时，才可以直接用
+`osdk install --force conda:mysql@8.0.33`。在原选择的作用域里执行重装，验证
+`osdk where --bins` 和实际入口。
+
 ## 版本选择子
 
 - `@20`：版本前缀/约束，解析为满足条件的最高版本。

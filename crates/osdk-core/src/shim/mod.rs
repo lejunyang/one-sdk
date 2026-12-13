@@ -37,6 +37,189 @@ pub fn package_manager_backend_for_command(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Which copy of a package-manager launcher owns a command in the current
+/// context.
+///
+/// The shim dispatches the command and `osdk doctor` inspects the same
+/// manager's global packages, so both must agree on this decision. Keeping it
+/// in one place stops the doctor from evaluating a standalone npm the user
+/// installed but never selected while the shim actually runs the npm bundled
+/// with the selected Node, or the other way around.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageManagerRoute {
+    /// An explicitly selected standalone manager (or a `System` execution
+    /// source) owns the command.
+    Independent,
+    /// The `npm`/`npx` launcher bundled with the selected Node installation
+    /// owns the command.
+    NodeBundled,
+    /// Nothing selects the manager. Installed copies are only candidates;
+    /// the shim may still find the original command on the host PATH.
+    Unselected,
+}
+
+/// Resolve the package-manager route for `tool_name` in `cwd`.
+///
+/// This is the dispatch rule the shim has always used: an explicit independent
+/// selection, including a `System` execution source, wins; otherwise a selected
+/// Node owns `npm`/`npx` and any package-manager launcher that Node itself
+/// exposes. `None` means `tool_name` is not a package-manager launcher, or the
+/// Node backend is unavailable, so the caller should use its normal backend
+/// lookup.
+pub fn package_manager_route(
+    registry: &crate::Registry,
+    ctx: &Ctx,
+    cwd: &Path,
+    tool_name: &str,
+) -> Option<PackageManagerRoute> {
+    let manager_id = package_manager_backend_for_command(tool_name)?;
+    let manager = registry.get(manager_id).ok()?;
+    if crate::execution::enabled(ctx)
+        && matches!(
+            crate::execution::resolve_without_probes(ctx, manager.as_ref(), cwd)
+                .ok()
+                .and_then(|selection| selection.target),
+            Some(crate::execution::ExecutionTarget::System(_))
+        )
+    {
+        return Some(PackageManagerRoute::Independent);
+    }
+    // An explicit independent selection is authoritative even when the selected
+    // version is missing: falling back to Node would hide a broken project pin.
+    let manager_active = crate::version::resolver::resolve_active_config(
+        manager_id,
+        cwd,
+        &ctx.config,
+        manager.idiomatic_files(),
+    );
+    if !matches!(manager_active, Ok(None)) {
+        return Some(PackageManagerRoute::Independent);
+    }
+
+    let node = registry.get("node").ok()?;
+    let active = crate::version::resolver::resolve_active_config(
+        "node",
+        cwd,
+        &ctx.config,
+        node.idiomatic_files(),
+    );
+    // Send resolver errors to the selected backend as well. An invalid Node
+    // declaration must never qualify npm or npx for the host PATH fallback.
+    if matches!(tool_name, "npm" | "npx") && !matches!(active, Ok(None)) {
+        return Some(PackageManagerRoute::NodeBundled);
+    }
+    if let Ok(Some(active)) = active {
+        if let Ok(installed) = node.list_installed(ctx) {
+            if let Some(version) = crate::version::installed_match(
+                ctx,
+                "node",
+                &active.spec,
+                active.is_range,
+                &installed,
+            ) {
+                let version = ToolVersion::new("node", version);
+                if node
+                    .bin_paths(ctx, &version)
+                    .map(|paths| {
+                        crate::backend::bin_names_in_dirs(&paths)
+                            .iter()
+                            .any(|name| name == tool_name)
+                    })
+                    .unwrap_or(false)
+                {
+                    return Some(PackageManagerRoute::NodeBundled);
+                }
+            }
+        }
+    }
+
+    // The command lookup already identified the manager. Its aliases must
+    // reach the same unselected route as the primary launcher.
+    Some(PackageManagerRoute::Unselected)
+}
+
+/// Resolve the active declaration and its ordered installed fallbacks without
+/// executing a tool. The shim and doctor use this same declaration boundary.
+pub fn resolve_active_installed_config(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    cwd: &Path,
+) -> Result<Option<crate::version::resolver::ActiveVersion>> {
+    let Some(mut active) = crate::version::resolver::resolve_active_config(
+        backend.id(),
+        cwd,
+        &ctx.config,
+        backend.idiomatic_files(),
+    )?
+    else {
+        return Ok(None);
+    };
+    active.spec = active.choose_installed(|candidate| {
+        let candidate = active
+            .expand_alias(&ctx.config, candidate)
+            .unwrap_or_else(|_| candidate.to_string());
+        backend
+            .list_installed(ctx)
+            .ok()
+            .and_then(|installed| {
+                crate::version::installed_match(
+                    ctx,
+                    backend.id(),
+                    &candidate,
+                    active.is_range,
+                    &installed,
+                )
+            })
+            .is_some()
+    });
+    Ok(Some(active))
+}
+
+/// Select a concrete installed static version. A missing declaration or broken
+/// pin stays missing; it never selects an unrelated latest installation.
+pub fn selected_static_version(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    cwd: &Path,
+) -> Result<Option<ToolVersion>> {
+    let Some(active) = resolve_active_installed_config(ctx, backend, cwd)? else {
+        return Ok(None);
+    };
+    let spec = active.expand_alias(&ctx.config, &active.spec)?;
+    Ok(backend
+        .list_installed(ctx)
+        .ok()
+        .and_then(|installed| {
+            crate::version::installed_match(ctx, backend.id(), &spec, active.is_range, &installed)
+        })
+        .map(|version| ToolVersion::new(backend.id(), version)))
+}
+
+/// Find a static launcher with the same directory and suffix order as the shim.
+pub fn static_executable(
+    ctx: &Ctx,
+    backend: &dyn Backend,
+    version: &ToolVersion,
+    name: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let mut directories = backend.bin_paths(ctx, version)?;
+    directories.sort();
+    directories.dedup();
+    #[cfg(windows)]
+    let names = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let names = [name.to_string()];
+    Ok(directories
+        .into_iter()
+        .flat_map(|directory| names.iter().map(move |name| directory.join(name)))
+        .find(|path| path.is_file()))
+}
+
 /// Executable names that should route through the shim for an installed
 /// backend version. These are deliberately separate from backend ownership:
 /// Node does not own package-manager launchers, but its bundled copies still
@@ -967,6 +1150,76 @@ pub fn generate_shim(dirs: &Dirs, name: &str, osdk_shim_bin: &Path) -> Result<()
     generate_shim_in(&shims, name, osdk_shim_bin)
 }
 
+/// Publish a command while preserving any unrelated entry at its shim path.
+#[cfg(feature = "install")]
+pub fn ensure_shim(dirs: &Dirs, name: &str, osdk_shim_bin: &Path) -> Result<()> {
+    let _lock = crate::lock::FileLock::acquire(dirs.data.join("locks/shims.lock"))?;
+    let shims = dirs.shims();
+    let entry = shims.join(name);
+    #[cfg(unix)]
+    let existing = [(entry, None::<Vec<u8>>)];
+    #[cfg(windows)]
+    let wrapper = windows_cmd_wrapper_bytes(osdk_shim_bin);
+    #[cfg(windows)]
+    let existing = [
+        (entry, None),
+        (shims.join(format!("{name}.cmd")), Some(wrapper)),
+    ];
+    let mut missing = false;
+    for (path, wrapper) in existing {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(error) => return Err(Error::io(&path, error)),
+            Ok(_metadata) => {
+                let matches = match wrapper {
+                    Some(bytes) => std::fs::read(&path).is_ok_and(|actual| actual == bytes),
+                    None => {
+                        let same_file =
+                            same_file::is_same_file(&path, osdk_shim_bin).unwrap_or(false);
+                        #[cfg(windows)]
+                        let same_file = same_file
+                            || (_metadata.is_file()
+                                && copied_shim_matches(&path, osdk_shim_bin).unwrap_or(false));
+                        same_file
+                    }
+                };
+                if !matches {
+                    return Err(Error::other(format!(
+                        "refusing to replace unrelated shim entry {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+    if missing {
+        generate_shim_in(&shims, name, osdk_shim_bin)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, feature = "install"))]
+fn copied_shim_matches(path: &Path, binary: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    let (mut launcher, mut binary) = (std::fs::File::open(path)?, std::fs::File::open(binary)?);
+    let mut remaining = launcher.metadata()?.len();
+    if remaining != binary.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut actual, mut expected) = ([0; 8192], [0; 8192]);
+    while remaining > 0 {
+        let size = remaining.min(actual.len() as u64) as usize;
+        launcher.read_exact(&mut actual[..size])?;
+        binary.read_exact(&mut expected[..size])?;
+        if actual[..size] != expected[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(true)
+}
+
 #[cfg(unix)]
 fn generate_shim_in(shims: &Path, name: &str, osdk_shim_bin: &Path) -> Result<()> {
     create_dir_all(shims)?;
@@ -1247,6 +1500,37 @@ pub fn is_launcher_link(dirs: &Dirs, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn ensure_shim_accepts_a_copied_launcher_and_rejects_different_bytes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let dirs = crate::dirs::Dirs {
+            data: root.join("data"),
+            cache: root.join("cache"),
+            config: root.join("config"),
+            store: root.join("store"),
+            installs: root.join("installs"),
+        };
+        let binary = root.join("osdk-shim.exe");
+        std::fs::write(&binary, b"fixture shim binary").unwrap();
+        super::generate_shim(&dirs, "codex", &binary).unwrap();
+
+        // Model the copy fallback without depending on a second volume.
+        let launcher = dirs.shims().join("codex");
+        std::fs::remove_file(&launcher).unwrap();
+        std::fs::copy(&binary, &launcher).unwrap();
+        assert!(!same_file::is_same_file(&launcher, &binary).unwrap());
+        super::ensure_shim(&dirs, "codex", &binary).unwrap();
+        assert!(!same_file::is_same_file(&launcher, &binary).unwrap());
+
+        let unrelated = b"foreign shim binary";
+        std::fs::write(&launcher, unrelated).unwrap();
+        let error = super::ensure_shim(&dirs, "codex", &binary).unwrap_err();
+        assert!(error.to_string().contains("refusing to replace unrelated"));
+        assert_eq!(std::fs::read(&launcher).unwrap(), unrelated);
+    }
+
     #[test]
     fn concurrent_generation_of_one_shim_is_serialized() {
         let temporary = tempfile::tempdir().unwrap();
@@ -2870,5 +3154,128 @@ mod tests {
         for name in package_managers {
             assert!(routed.contains(&name.to_string()), "{name}");
         }
+    }
+
+    fn write_installed_manager(root: &Path, tool: &str, version: &str, bins: &[&str]) {
+        let install = root.join("installs").join(tool).join(version);
+        let bin = install.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+        for name in bins {
+            let path = bin.join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_unselected_standalone_npm_does_not_override_the_selected_node() {
+        // The shim runs the npm bundled with the selected Node. A newer
+        // standalone npm that is installed but never selected must not take
+        // that route, or doctor would evaluate a policy the user never ran.
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("node", "20.0.0")]);
+        let registry = crate::Registry::new();
+        for command in ["npm", "npx"] {
+            assert_eq!(
+                super::package_manager_route(&registry, &ctx, temporary.path(), command),
+                Some(super::PackageManagerRoute::NodeBundled),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_standalone_npm_selection_overrides_node() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("node", "20.0.0"), ("npm", "12.1.0")]);
+        let registry = crate::Registry::new();
+        assert_eq!(
+            super::package_manager_route(&registry, &ctx, temporary.path(), "npm"),
+            Some(super::PackageManagerRoute::Independent)
+        );
+    }
+
+    #[test]
+    fn a_missing_pin_never_selects_an_unrelated_installed_manager() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("npm", "8.19.4")]);
+        let backend = crate::Registry::new().get("npm").unwrap();
+        assert!(
+            selected_static_version(&ctx, backend.as_ref(), temporary.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn static_manager_launcher_prefers_exe_to_cmd() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm.exe", "npm.cmd"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[("npm", "12.1.0")]);
+        let backend = crate::Registry::new().get("npm").unwrap();
+        let executable = static_executable(
+            &ctx,
+            backend.as_ref(),
+            &ToolVersion::new("npm", "12.1.0"),
+            "npm",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            executable
+                .extension()
+                .and_then(|extension| extension.to_str()),
+            Some("exe")
+        );
+    }
+
+    #[test]
+    fn static_selection_uses_ordered_installed_fallbacks() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "node", "20.0.0", &["node", "npm"]);
+        std::fs::write(
+            temporary.path().join(".tool-versions"),
+            "nodejs 99.0.0 20.0.0\n",
+        )
+        .unwrap();
+        let ctx = jdk_test_ctx(temporary.path(), &[]);
+        let backend = crate::Registry::new().get("node").unwrap();
+        assert_eq!(
+            selected_static_version(&ctx, backend.as_ref(), temporary.path())
+                .unwrap()
+                .unwrap()
+                .version,
+            "20.0.0"
+        );
+    }
+
+    #[test]
+    fn an_installed_but_unselected_manager_is_only_a_candidate() {
+        let temporary = tempfile::tempdir().unwrap();
+        write_installed_manager(temporary.path(), "npm", "12.1.0", &["npm"]);
+        let ctx = jdk_test_ctx(temporary.path(), &[]);
+        let registry = crate::Registry::new();
+        for command in ["npm", "npx", "pnpm", "pnpx", "yarn", "yarnpkg"] {
+            assert_eq!(
+                super::package_manager_route(&registry, &ctx, temporary.path(), command),
+                Some(super::PackageManagerRoute::Unselected),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            super::package_manager_route(&registry, &ctx, temporary.path(), "unrelated"),
+            None
+        );
     }
 }

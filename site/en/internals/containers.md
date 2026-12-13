@@ -140,7 +140,22 @@ manifests at 2 MiB, general bodies at 4 MiB, and the layer Range sample at
 
 For an image, manifest bytes are SHA-256 hashed and checked against an explicit
 digest, `Docker-Content-Digest`, and selected child descriptor digest/size where
-applicable. An index requires exactly one descriptor for the requested platform.
+applicable. OCI image indexes and Docker manifest lists use the same selector.
+For both the request and the descriptor, an omitted `arm64` variant matches
+`v8`, and an omitted `arm` variant matches `v7`. Other variants match exactly.
+ARM defaults apply only when matching child manifests. Reports use the parsed
+request platform and keep the parsed `variant` value, including when it is
+absent: `requested_platform` is always the parsed request platform, while
+`manifest.selected_platform` is filled only after the upstream index selects a
+child manifest. For example, `linux/aarch64/v8` is reported with `architecture`
+set to `arm64` and `variant` set to `v8`; when the parsed platform has no
+`variant`, the JSON omits that field. The selector requires exactly one match
+after normalization. Two descriptors for the requested platform, one with an
+omitted variant and one with an explicit default, count as two matches. Upstream
+selection failure sets `manifest.status` to `platform-not-found`. A direct
+mirror check for a digest-pinned image uses the same selector and maps that
+failure to `invalid-response` in `mirrors[].status`; that path fills only
+`mirrors[]` and leaves the top-level `manifest.selected_platform` unset.
 The smallest layer is sampled with an exact bounded `Range`; a complete small
 layer is also digest-checked. No complete image is pulled or stored.
 

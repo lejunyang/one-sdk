@@ -1,0 +1,2 @@
+# Rust embeds these templates verbatim in shell hooks, including on Windows.
+crates/osdk-core/src/activate/path-* text eol=lf

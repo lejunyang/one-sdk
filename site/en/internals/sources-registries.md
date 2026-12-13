@@ -70,6 +70,10 @@ Discovery follows first-index order and installation receives the same default/e
 project and explicit package-only indexes do not participate. With no native index, it
 probes the requested project page and injects the winner as uv/pip's default index.
 
+## Explicit sources for installed tools
+
+Dynamic fast reuse checks the current pin or `--source` against local provenance first. Cargo compares the exact sparse index. Synthetic project npm installs compare the registry and include the selected registry in their install identities. Global npm installs use their own registry preflight and keep their existing install identity. Conda records solved channels and checks their source base. Go tools with an explicit pin or `--source` compare the install identity’s `proxy` with the selected source. Missing or different provenance enters normal resolution and installation. Matching installs remain reusable offline. A failed new source leaves the old install and completion marker intact.
+
 ## Project registry preflight
 
 The planner lives in [`package_registry.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/package_registry.rs), called by [`package_sources::apply`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/package_sources.rs). It handles only an explicit allow-list of commands that may fetch npm packages and first identifies the manager family. An unknown Yarn major is conservatively passed through.

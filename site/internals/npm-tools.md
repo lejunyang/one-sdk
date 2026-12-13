@@ -141,7 +141,7 @@ lock。`npm install --global` 不会写 lockfile，因此该作用域不会记�
 动态 npm backend 复用 npm CLI backend 的 artifact sources：默认候选为 npmmirror 和
 npmjs 官方 Registry。它们经过通用 [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs)：
 
-1. pin 优先，并保留其余来源作为失败回退；
+1. 合成项目安装设置了 pin 时，仅使用选定源；
 2. `ordered` 按 priority；
 3. 默认 `auto` 并发探测，吞吐优先、TTFB 为次要因子；
 4. 探测结果按 `cache_ttl` 复用，`--refresh-sources` 强制刷新。
@@ -167,6 +167,15 @@ osdk 自己发起的 npm metadata 请求和 source probe 会使用显式 `Source
 preflight 针对用户随后运行的
 npm/pnpm/Yarn/Bun/Deno 命令，每次调用独立判断，不能与这里的 TTL cache 等同。
 
+合成项目只解析原生默认 registry。仅 scope、代理、TLS 设置不改变工具源，仍沿用
+原有 `[sources]`；真实默认源必须可匿名使用。离线跳过原生预检，`precedence.npm=osdk`
+使用 `[registries.npm] default`。共享进程适配器标记注入的 registry；合成安装忽略匹配的
+osdk 标记值和 npm 生命周期导出的 registry（Windows 上忽略 `npm_config_registry`
+和 `NPM_CONFIG_REGISTRY` 两种拼写），然后重新读取用户原生配置。
+版本查询、精确 integrity、锁图与安装子进程仍使用同一选定源。
+默认全局配置路径与普通 npm 预检共用：显式 `GLOBALCONFIG` 优先，否则读取
+`NPM_CONFIG_PREFIX`、`npm_config_prefix` 或 `PREFIX` 下的 `etc/npmrc`，只提取默认 registry。
+
 ## 构建脚本策略与结构化配置
 
 对隔离和全局安装，默认 `BuildPolicy::Deny` 都会通过向受管 npm 子进程传入
@@ -174,19 +183,33 @@ npm/pnpm/Yarn/Bun/Deno 命令，每次调用独立判断，不能与这里的 TT
 `allow_builds` 从 CLI 字符串或结构化 `[tools]` 读取：
 
 - false 值或空值仍为 deny；
-- 包名数组会记录进安装身份，但 npm 没有 pnpm `onlyBuiltDependencies` 那样的包级机制——
-  `--ignore-scripts` 只能全开或全关——因此在 npm 下该 allowlist **fail closed 为 deny**，
-  而不会静默放行整个依赖图。确实需要包级 allowlist 时请选择 pnpm；
-- true 值会去掉 `--ignore-scripts`，是显式危险的全图放行。
+- 包名数组会记录进安装身份，但当前 osdk 的 npm 安装适配器不支持包名列表；npm 12 的
+  原生命令支持按包 `--allow-scripts`，受管安装尚未接入。因此在 npm 下该 allowlist 会在
+  安装前直接报错，而不会静默放行整个依赖图。确实需要包级 allowlist 时请选择 pnpm；
+- true 值是显式危险的全图放行。npm 12 起安装脚本默认被拦，此时会同时传入
+  `--ignore-scripts=false` 与 `--dangerously-allow-all-scripts`，否则省略
+  `--ignore-scripts` 并不等于放行；npm 12 以前脚本本就默认执行，只去掉
+  `--ignore-scripts`，不发送旧版不认识的参数。无法读出受管 npm 的主版本时，
+  `true` 在安装前报错，而不是发出一个无法兑现的放行承诺。
 
-由于该 allowlist 仍是 material option 身份的一部分，即使 npm 无法实施它，修改它也会重新
-计算安装指纹；这样当该包之后改用 pnpm 重新安装时，被记录的意图依然准确。
+由于该 allowlist 仍是 material option 身份的一部分，修改它也会重新计算安装指纹；这样当该
+包之后改用 pnpm 重新安装时，被记录的意图依然准确。
 
 `osdk lock` 的 graph-only 阶段无论最终安装策略如何都设置 `ignore_scripts = true`、
 `run_root_lifecycle = false` 和 `lockfile_only = true`。结构化工具项支持字符串、布尔值
 与字符串数组；合并配置时，更高优先级文件的同名工具项整体替换较低层条目，不逐字段
 继承。`use -o allow_builds=esbuild,sharp` 会规范化并持久化为字符串数组，true/false
 则持久化为布尔值，使生成的项目配置继续保持结构化。
+
+原生 pnpm 11 全局脚本诊断读取 `<PNPM_HOME>/global/v11/pnpm-workspace.yaml`，
+`--global-dir` 指定的根则使用其 `v11/pnpm-workspace.yaml`。共享 core 解析器以 `allowBuilds`
+的布尔规则判断当前包，匹配的拒绝规则先于允许规则；CLI `--allow-build` 覆盖同名键。
+`ignoreScripts` 和 `dangerouslyAllowAllBuilds` 也按 CLI 覆盖全局 workspace 的规则处理。
+本地压缩包按组内 `pnpm-lock.yaml` 的根依赖、版本与 tarball 路径匹配完整的
+`包名@file:路径`。包名规则能拒绝本地构建，单凭包名无法放行。
+调用项目及 XDG `config.yaml` 的 `allowBuilds` 不参与。超出可解析的规则或不可读文件报告
+未知和路径，不据此推断历史执行。包定位按安装键和物理包目录去重，避免同一全局安装组
+的实目录与 hash 链接重复诊断；不同版本和安装别名分别保留。pnpm 9/10 的版本分支保持各自的行为。
 
 ## lock schema 4、兼容 npm metadata 与原生依赖图所有权
 
@@ -281,6 +304,88 @@ bin owner 判定是另一项独立
 因此 fail closed 的边界是 **shim 发布与命令路由**。包内容可能已经成功物化到安装
 目录；冲突不会把这一步描述成已回滚的全局安装事务。
 
+## 全局安装脚本诊断
+
+`GlobalDiagnosticContext::from_owner` 为托管与 System 入口统一初始化有效全局模式，优先级为 CLI、环境、用户、全局、builtin 配置，显式 `--no-global` 保留覆盖。来源采集和安装后诊断使用同一规则。`native` 只额外解析原生目录，托管入口仍使用共享 prefix。
+
+包清单读取由 `backend::npm_package` 的 `InstalledNpmPackage` / `scan_node_modules` 统一负责：
+共享记录包含安装键、manifest 名称与版本、link/alias 标记、安装脚本声明和已校验的 bin。
+npm 迁移直接读取其 prefix 的 `node_modules`；pnpm 诊断的有界遍历只发现 `node_modules`，
+随后使用同一读取器。`manifest_bin_entries` 允许没有 bin 的包，受控安装的
+`package_bin_entries` 在它之上要求至少一个命令。迁移把单包解析错误升级为整体错误；
+诊断把单包错误记入 `unknowns` 并继续检查其他包。精确版本和迁移原生包保护仍由迁移入口负责。
+
+`osdk-core` 的 `global_scripts` 模块提供唯一的只读诊断。shim 在全局安装、更新或卸载退出后
+调用它，`osdk doctor` 对存量包复用同一入口。它不新增 `Backend` trait 方法，也不引入安装
+路径专属依赖；诊断代码本身会进入 shim，Linux release 实测 shim 由 5,145,080 增至
+5,218,328 字节（+1.4%），CLI 由 17,842,216 增至 17,907,304 字节（+0.4%），都远低于
+10% 的体积门槛。
+
+输入是实际 manager 身份（版本从可执行文件自身的 `package.json` 读取；Unix 解析符号链接，
+同时接受 `<node>/lib/node_modules/npm` 与 Windows 的 `<node>/node_modules/npm`）、调用
+分类、完整子进程环境和全局布局。输出逐包区分三件事：声明的脚本类别（含 `binding.gyp` 的
+隐式 node-gyp）、当前策略，以及 bin 目标观察（缺失、`ExeShellText`、不可读）。历史执行
+记录固定为未知；声明脚本或目标存在都不单独证明安装成功。
+
+管理器包根使用 `dunce::canonicalize` 简化 Windows 的 verbatim 路径。配置来源展示去掉
+`\\?\` 前缀，UNC 路径仍显示为 `\\server\share`；文件访问保留原生路径语义。
+
+npm 12 的策略按 CLI/环境、用户、全局、builtin 求值，全局安装跳过项目层；`ignore-scripts`
+优先于 allowlist。allow 条目接受包名、`name@*`、精确版本，以及用 `||` 连接、每段都是精确
+版本的写法；范围与 dist-tag 被忽略。列表只按逗号切分，与 npm 的解析一致。匹配对象是
+npm 原生锁、已核实的 osdk 来源记录或链接记录的解析来源（registry tarball URL、`file:`/`directory:` 路径或链接
+目标），不是包自报的 manifest 名：本地 tarball/目录要用记录的路径放行，别名按真实包名匹配，
+解析来源缺失时结论降为未知，不拿自报名字冒充许可身份。放行提示同样使用记录的来源，
+本地包给出 file 路径，别名给出真实包名；registry 重装目标取自解析 URL 的版本。
+未知来源保留查证位置，并提示核实许可身份后在原安装命令上添加参数，不推导 registry 目标。pnpm 9 默认执行
+构建，10/11 默认拒绝未批准的构建，并读取 `allow-build` 与 `only-built-dependencies`。
+读不出的配置文件把结论降级为未知并列出路径。先读取 builtin 的默认配置路径，再按 CLI/环境、
+用户配置的优先级选择 userconfig、globalconfig 和 prefix；全局安装跳过项目配置。
+`${VAR}` 按完整子进程环境展开，支持 `${VAR?}` 缺省为空与反斜杠转义。无法确定的必需变量
+按未知处理并列出所在配置文件，避免误用默认允许。
+
+原生 npm 全局安装不保存 hidden lock。shim 在安装开始前读取明确指定的本地 tarball；安装完成后只读 npm cache 的对应 packument 和归档，核对 cache 的 SHA 校验与 registry integrity、归档 manifest 和实际安装 manifest。记录写在实际 prefix 的 `.osdk-script-sources.json`，只保存解析来源、管理器身份和文件绑定，不保存 argv、环境、脚本正文或认证信息。`doctor` 复用仍与当前安装文件绑定的已核实来源；文件变化后重新核实。
+
+每次全局变更先使相关安装键的记录失效，并在内存中保留已有的来源与文件绑定。结束后优先记录新核实的来源；命令失败或没有取得新来源时，只有当前文件绑定与执行前完全一致才恢复旧记录。因此无变化的 update/rebuild 和失败重装保留原诊断，变化的安装仍按来源未知处理。非零退出不建立新来源。记录绑定 prefix、管理器路径和版本、安装键、完整 manifest，以及目录和 bin 的文件身份、时间与观察摘要。短锁只保护状态读写，不跨越 npm 子进程；重叠命令只允许拥有当前事务的操作更新记录。
+
+采集支持明确的本地 tarball、精确 registry/alias 请求和带安装键的 remote tarball。目录链接继续读取实际链接目标。没有可核实 metadata、归档或请求身份时，返回未知并沿原安装命令查证，不生成 npm 锁文件，也不执行包代码。
+
+`GlobalRequestedPolicy` 是受控构建策略的唯一模型。配置解析、原生安装参数和安装后诊断
+使用同一类型；`receipt_identity` 写入 `deny`、`allow-all` 或 `packages:...`，
+`from_receipt` 供 doctor 回读，旧版或未来回执中的未识别值保留为 Unknown。
+
+osdk 自有全局安装的策略在安装时来自已校验的选项，在存量检查时来自 receipt 的
+`build_policy`，不从用户 npmrc 重新推导：它的隔离
+环境用空 user/global npmrc 加显式参数运行。修复建议因此是 `osdk use -g ... -o
+allow_builds=...`，而不是原生 `npm config set`。link、alias 和本地 tarball 不会被编造成
+registry 重装规格。
+
+受控 `use/upgrade -g npm:` 在 `run_native_installer` 的真实执行边界捕获管理器身份、
+argv、完整隔离环境与 npm/pnpm 布局，复用 `inspect_osdk_global_packages`。策略来自
+已经校验的安装选项，因此尚未生成 receipt 的失败也能诊断。管理器失败或后续产物校验
+失败时，在 `StagedInstall` 清理前输出提示，不写暂存身份的去重记录。正常安装等发布
+完成后把诊断布局换成最终根，保留真实执行参数，再记录最终安装身份的观察。成功提示中的产物路径因此指向发布后的安装根。已有安装
+复用不触发额外扫描；诊断不参与安装结果、发布回滚或清理判定。
+
+System 与托管 shim 共用全局变更判定、扫描范围、检查和去重编排，各入口保留自己的未知项提示。
+托管 shim 在子进程启动前只构造一次上下文，来源采集与退出后的诊断使用同一份 manager、调用和环境。
+
+shim 在 `run_and_sync_global` 中保留子进程真实退出码，只对全局、非 dry-run 的
+install/update/remove 触发检查。install/update 的显式目标收窄扫描范围，无明确目标时检查
+完整布局；remove 即使指定包名也先读取完整布局，再清理该根下已经消失的键，保留仍存在
+且观察未变化的其他包记录。
+去重状态写在 `<data>/global/.script-diagnostics.toml`，键由 manager、全局根与安装身份组成，
+只保存观察指纹（不含 argv、环境、token 或配置正文）。同一观察不重复提示，策略或产物变化
+会重新提示，卸载后清理对应键；`npm --version` 这类非安装命令不做包扫描。诊断输出全部走
+stderr，任何失败都只是提示。
+状态和原因在显示边界按当前语言翻译，包括 receipt 中无法识别的 `build_policy`；
+原始策略值、包名和路径保持原样，切换语言不改变持久化的观察指纹。
+
+`doctor` 用当前可执行文件与当前环境重建上下文，并与 shim 共用同一条 package-manager 路由：
+显式选中独立 npm/pnpm 或 `System` 执行来源时检查该副本，否则检查所选 Node 随附的 npm；
+已安装但未选中的独立 manager 只作为候选单独标注，不冒充当前 manager。osdk 自有工具从安装清单和 receipt 读取；receipt 缺失或 manifest 不可读
+时只把该包标为未知。某个 manager 或包失败不影响其余 doctor 输出。
+
 ## 主要验证点
 
 相关单元与契约测试覆盖 namespaced/scoped parser、选项规范化、规范 `b3-v2:` 安装身份、
@@ -292,7 +397,7 @@ Linux workspace 测试与完整 Windows GNU Wine 套件。
 
 ## 原生全局命令路由
 
-直接原生全局安装与动态 npm receipt 分开。shim 扫描已知共享 bin 目录；npm/pnpm/Yarn 应用共用 Managed/System Node resolver，不解析或要求包管理器本身的安装。未选择宿主或所选宿主损坏时，在执行 launcher 前失败；已安装版本清单绝不充当默认选择。系统宿主通过完整子进程环境恢复注入的目录变量。所选宿主 bin 排在全局 bin 前面。可识别的原生可执行头跳过运行时选择，直接 env shebang 可选择 Bun/Deno。原生 wrapper 和绝对解释器保持不变，不转换成替代安装计划。
+直接原生全局安装与动态 npm receipt 分开。shim 扫描已知共享 bin 目录；npm/pnpm/Yarn 应用共用 Managed/System Node resolver，不解析或要求包管理器本身的安装。未选择宿主或所选宿主损坏时，在执行 launcher 前失败；已安装版本清单绝不充当默认选择。系统宿主通过完整子进程环境恢复注入的目录变量。所选宿主为受管 Node 时，`execution::node_child_path` 决定子进程 PATH：第一个 Node 目录之后列出的显式工具目录和共享 npm bin 排在完整 Node 目录之前，因此其中的普通命令优先于旧全局副本。遇到运行时命令重名时，osdk 在 PATH 更前面加一个缓存目录，只为发生重名的 `node`、`npm`、`npx` 或 `corepack` 放入所选 Node 已有的入口。原安装目录与共享命令仍可供子进程使用。Node shim、动态 npm 工具、npm/pnpm/Yarn shim（含系统包管理器搭配受管 Node）和 `osdk exec --tool` 共用这条规则；外部 Node 目录保持原顺序。可识别的原生可执行头跳过运行时选择，直接 env shebang 可选择 Bun/Deno。原生 wrapper 和绝对解释器保持不变，不转换成替代安装计划。
 
 Yarn Classic 扫描 `node_modules/.bin`。Go/Cargo 输出目录也参与全局发现，其应用 shim 不解析编译器版本。Rust SDK 二进制及保留名称/文件身份确认的 rustup proxy 仍属于工具链。`reshim` 发现这些原生应用，不创建托管 receipt 或可移植 lock；原生包删除仍由原生管理器负责。
 
@@ -323,6 +428,13 @@ Node 随附 npm（Unix 的 `lib/node_modules/npm`、Windows 的 `node_modules/np
 不交给暂存 npm；npm 退出且迁移产物校验通过后，按原始链接文本恢复，再发布目录。恢复前
 检查位置未被 npm 占用、父目录未被换成链接，冲突则中止发布。因此不会复制或写入外部项目，
 相对链接在发布回原位置后仍指向原目标。
+
+`--keep-shared --package NAME` 同时持有共享迁移锁和 osdk 全局 npm 状态锁。它检查包安装键、
+真实目录、bin 目标和 launcher 归属。Unix 核对符号链接，Windows 核对批处理及已存在的 shell 包装器。
+未选链接仍引用旧包时会停止。共享命令可通过 shim 路由后，先把归属旧包的入口再把包目录移入
+源 prefix 内的同卷暂存目录。移动失败会逆序恢复，恢复遇到已占用的路径会保留暂存并报告位置。
+进程中断时可从 `.npm-keep-shared-*` 按原相对路径恢复已移动的条目。共享 prefix 无写入，
+清理和恢复都不调用 npm。直接运行 npm 的进程不受 osdk 锁约束。
 
 Node 版本间迁移（`--to`）也显式指定 prefix，不受激活变量或 builtin 默认值影响。
 执行前解析目标 prefix，在实际目录内备份全局 `node_modules` 和命令入口。Unix 上也按
@@ -355,3 +467,14 @@ Node `bin_names` 只接受 `node`/`corepack`，不再从目录位置推导第三
 
 `reshim` 的 npm 默认值维护先于 execution target 与 owner 快照解析，单独枚举已有
 Node/npm 安装；当前目录选择 system 目标不会跳过这些托管安装，也不会修改外部目标。
+
+System 全局诊断复用托管入口的调用初始化，再解析独立的原生目录：选中的 manager、恢复的 child_env 和有效原生 prefix/global-dir 一起传入共享只读检查。原生目录解析复用脚本策略的配置层级；未知目录给查询位置，不回退到 osdk 共享目录。版本查询不执行新增包诊断，安装后提示保持原命令退出码。
+
+Linux 上可用独立的 Node 和 npm 12 目录复测更新、重复安装、脚本策略和诊断去重。
+加上 `--pnpm-root` 可对照 pnpm 11 的全局构建权限。测试使用本地压缩包，保留每次调用的退出码和产物。
+
+```bash
+osdk run npm-shim-global-mode --shim target/debug/osdk-shim \
+  --node /path/to/node --npm-root /path/to/npm-12 \
+  --pnpm-root /path/to/pnpm-11 --work-dir /path/to/new-state
+```

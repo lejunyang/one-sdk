@@ -19,6 +19,8 @@ pub struct ActiveVersion {
     pub spec: String,
     pub source: VersionOrigin,
     pub is_range: bool,
+    /// The lock supplied an exact install identity that bypasses version aliases.
+    pub(super) has_exact_lock_identity: bool,
     /// Versions to fall back to, in order, when `spec` has no install: the
     /// rest of an asdf `.tool-versions` line (`nodejs 20.11.1 18.19.0`) or of
     /// a multi-line pyenv `.python-version`. Both tools use the first entry
@@ -27,6 +29,18 @@ pub struct ActiveVersion {
 }
 
 impl ActiveVersion {
+    pub fn expand_alias(
+        &self,
+        config: &crate::config::Config,
+        spec: &str,
+    ) -> crate::Result<String> {
+        if self.has_exact_lock_identity {
+            Ok(spec.to_owned())
+        } else {
+            config.expand_alias(&self.tool, spec)
+        }
+    }
+
     /// The spec to run: the declared one when `installed` accepts it, else
     /// the first fallback that it accepts, else the declared one (which is
     /// then reported as not installed, naming what the file asked for first).
@@ -261,6 +275,7 @@ pub fn resolve_active(
                     spec: package_manager.version,
                     source: VersionOrigin::ProjectMetadata(package_manager.source),
                     is_range: false,
+                    has_exact_lock_identity: false,
                     fallbacks: Vec::new(),
                 });
             }
@@ -279,6 +294,7 @@ pub fn resolve_active(
                         spec,
                         source: VersionOrigin::ProjectConfig(p),
                         is_range: false,
+                        has_exact_lock_identity: false,
                         fallbacks: Vec::new(),
                     });
                 }
@@ -298,6 +314,7 @@ pub fn resolve_active(
                         spec: spec.clone(),
                         source: VersionOrigin::ToolVersions(tv),
                         is_range: false,
+                        has_exact_lock_identity: false,
                         fallbacks: Vec::new(),
                     });
                 }
@@ -316,6 +333,7 @@ pub fn resolve_active(
                         spec,
                         source: VersionOrigin::IdiomaticFile(p),
                         is_range: false,
+                        has_exact_lock_identity: false,
                         fallbacks: Vec::new(),
                     });
                 }
@@ -334,6 +352,7 @@ pub fn resolve_active(
                         spec,
                         source: VersionOrigin::ProjectMetadata(package),
                         is_range: true,
+                        has_exact_lock_identity: false,
                         fallbacks: Vec::new(),
                     });
                 }
@@ -347,6 +366,7 @@ pub fn resolve_active(
         spec: spec.clone(),
         source: VersionOrigin::GlobalConfig,
         is_range: false,
+        has_exact_lock_identity: false,
         fallbacks: Vec::new(),
     })
 }

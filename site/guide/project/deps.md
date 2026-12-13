@@ -162,6 +162,11 @@ provider 直接由 `[deps.<provider>]` 选择，归属由清单和锁文件校�
 会被搁置并以 note 列出，而不是让整个 workspace 报错。
 同理，什么都没声明的成员在启用了多个 provider 时也归 workspace 的安装器，不算歧义。
 
+npm 原生 workspace 的成员是另一回事：它不并入共享安装，仍在成员目录、按成员范围执行，
+只是用最近的、在 `workspaces` 里声明了它的祖先的根 `package-lock.json`（或
+`npm-shrinkwrap.json`）判断冻结。成员自己带锁时用自己的锁。祖先搜索不越过有效
+`osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。
+
 清单本身无法解析时同样报错而不跳过——静默走过一个坏 `package.json`，
 结果会是装了错的项目或什么都没装，却报告成功。
 
@@ -172,6 +177,21 @@ osdk 自己检查原生 lockfile 在不在，而不是传一个 flag 就当作�
 - 有 lockfile → 冻结安装（`npm ci`、`pnpm --frozen-lockfile`、
   yarn berry `--immutable`、yarn classic 与 bun `--frozen-lockfile`）。
 - 没有 lockfile → 退回普通安装，并打印一条 `warning:` 说明将会创建 lockfile。
+
+npm 工作区成员沿用最近的、在祖先 `workspaces` 里声明了它的根锁，即使成员目录里
+没有自己的 `package-lock.json`。`npm ci` 仍在成员目录执行，安装范围仍是这个成员，
+不会扩成整个工作区。根锁被移走后，冻结检查报错并同时写出成员目录和查过的根；
+没被任何祖先 `workspaces` 声明的子目录不借用祖先锁。搜索只在有效配置目录及其内部
+进行；要沿用该目录上方的根锁，就在工作区根目录的配置里声明成员。同一次选中同一根下的
+多个成员时，合并成一条带 `--workspace=<成员>` 的 `npm ci`，只保留所选成员；成员共用
+根目录的 `node_modules`，换装另一个成员后先前成员会被判为过期，再次选中会重新安装。
+这一条命令只能使用一套设置，因此同组选中的成员必须配置相同的构建脚本权限、环境变量、
+源、工具版本（含 `.nvmrc` 等原生文件解析出的 Node 版本）与超时；设置冲突时报错并要求
+统一配置，不会把某个成员的构建脚本权限或运行时套用到其他成员。
+
+osdk 从各成员目录解析相对的 `npm_config_userconfig`、`HOME` 和 `USERPROFILE`，
+包括从终端继承的值。两个成员的 `../policy.npmrc` 若指向不同文件，osdk 会在执行前置任务前
+报错。指向同一文件时，路径里的 `./` 和 npm 配置键的大小写差异不影响合并。
 
 **为什么不能交给包管理器判断**：`yarn@1.22.19` 和 `bun` 在缺少 lockfile 时
 退出码为 0、照常安装，`yarn@1` 甚至会静默接受 berry 的 `--immutable` 然后既不冻结
@@ -406,15 +426,14 @@ osdk deps --verify
   | --- | --- | --- |
   | pip / uv | `dist-info/RECORD` | 逐文件 size + sha256 |
   | npm | `node_modules/.package-lock.json` | 逐包 version + integrity |
-  | pnpm | store 的 `*-index.json` | 逐文件 size + sha512 |
+  | pnpm | v3 / v10 store 的包索引 | 逐文件 size + sha512 |
   | yarn | 不支持，如实报告 | — |
 
-  pnpm 的收据比 npm 细：它是**逐文件**的，与 Python 同级。pnpm 不写
-  `.package-lock.json`，`.modules.yaml` 里也只有布局信息；逐文件摘要在内容寻址
-  store 的索引里，而索引地址正好能从 `pnpm-lock.yaml` 记的 integrity 算出来。
-  所以 pnpm 项目要校验需要两样都在：项目里的 lockfile，和本机上的 store。从别的
-  机器 clone 过来、或 store 被 prune 过时，`--verify` 会说「没有收据可读」，而不是
-  报一切正常。
+  用 `osdk deps pnpm --verify` 单独校验 pnpm 项目。支持 pnpm 9 的 v3 store 和
+  pnpm 10 的 v10 store。校验需要默认虚拟 store `node_modules/.pnpm`、项目的
+  `pnpm-lock.yaml` 和安装时使用的 store。
+  某个索引缺失或无法读取时，输出会给出预期索引路径和 store 版本，继续检查其他可读索引，
+  并以非零状态退出。
 
   yarn 明确不做：Berry 的 PnP 把依赖放在单个 zip 支撑的存储里，没有可逐包比对的
   目录树。与其加一个不管环境怎样都会通过的判据，不如如实说不支持。
@@ -481,7 +500,15 @@ pnpm、uv 原生 workspace 仅从显式声明的根展开，原生成员模式�
 迁移：显式 `sources`/`outputs` 路径统一属于声明它的配置文件，根配置声明子项目时需要项目路径前缀（如 `sources = ["apps/api/package.json"]`）；内置默认路径仍属于识别的项目。`sources = []` 去掉默认输入，无法证明 freshness；pnpm 和 uv 的共享安装仍保留必需的成员与锁输入。自动准备工具会应用子项目工具选项和来源设置；共享 workspace 要求有效工具上下文一致。
 
 裸 `depends` 名称限定同项目或共享 workspace 内的 provider；跨安装单元使用 `//path:provider`。依赖顺序不会隐式启用未选择的 provider。共享成员的包管理器版本声明冲突会报错。
-可用 `osdk run deps-monorepo-live` 或 `python scripts/test-deps-monorepo.py --bin target/debug/osdk` 运行真实项目验证；使用临时状态与小 npm/Python 包，检查实际产物、共享覆盖、成员变化、继承、auto/禁用及锁/离线失败。子配置可以用显式 `disable = []` 替换继承的禁用列表。
+用 `osdk run deps-monorepo-live` 验证小型 npm 和 Python 项目。任务先运行 `deps-monorepo-selftest`，
+检查退出码、环境隔离、URL 脱敏、超时记录和进程树清理。随后检查安装产物、工作区覆盖范围、
+成员变更、配置继承、自动安装、禁用规则，以及锁定和离线模式下的失败场景。
+子配置可用 `disable = []` 清空继承的禁用列表。
+
+如需保留每条命令的记录，运行
+`python scripts/test-deps-monorepo.py --bin target/debug/osdk --record-dir <目录>`。
+子进程使用独立的状态和缓存目录，不继承外部的索引、代理或工具链设置。
+日志会隐藏 URL 中的凭据和敏感查询参数。
 
 ## 包源与原生配置优先级
 

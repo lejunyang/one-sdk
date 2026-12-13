@@ -32,6 +32,9 @@ console-less cmd that falls back to the OEM code page can still reach a non-ASCI
 install path; characters the OEM code page cannot express fall back to a
 `chcp 65001` line before the quoted path and UTF-8 bytes.
 
+With no matching version declaration, existing shims with a known tool owner can use
+[qualified executables on the original PATH](../config/tool-selection#unselected-shims).
+
 Shell activation syntax is:
 
 ```text
@@ -65,7 +68,24 @@ Each refresh replaces only the PATH entries osdk added itself, in the same
 position. A directory you put on PATH after activation stays where you put it:
 a Python venv activated in the shell keeps its place in front of osdk's
 Python, and an entry an IDE added for its terminal is kept. `deactivate`
-removes osdk's entries and leaves the rest of PATH as it is.
+removes the inserted entries. Directories already on PATH, including persistent
+shims, keep their order and the same number of occurrences through refresh and
+deactivation.
+When Zsh's PATH is already unique before activation (`typeset -U PATH path`,
+for example), activation temporarily moves existing directories forward and puts
+them back when you leave the project or deactivate. A child shell that inherits
+that activation state can also restore those positions. If you delete the last
+copy of an unrelated directory in Zsh or an inheriting Bash, Zsh, Fish, or
+PowerShell session, it stays gone after refresh or deactivation. Existing
+directories that match the inserted segment return to their original positions.
+
+If Zsh enables deduplication after activation or after inheriting a PATH with
+tool directories inserted by another shell, `osdk exec`, or a task, it can
+fold original entries, including persistent shims. osdk restores only entries
+recorded during activation. Leaving the project, deactivating, or exporting
+the environment can therefore omit the folded entries.
+If you normally use a unique PATH, enable it in a fresh Zsh session without
+inherited activation state, then load osdk activation.
 
 ### Without a shell hook
 

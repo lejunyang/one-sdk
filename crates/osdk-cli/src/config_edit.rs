@@ -7,6 +7,8 @@ use anyhow::{Context, Result};
 use osdk_core::backend::Ctx;
 use osdk_core::config::PROJECT_CONFIG_NAMES;
 use osdk_core::config::{StructuredToolConfig, ToolConfigValue};
+use osdk_core::tasks::{TaskEntry, TaskSet};
+use serde::{de::IntoDeserializer, Deserialize};
 
 static NEXT_CONFIG_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -17,64 +19,114 @@ static NEXT_CONFIG_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 /// config is something a person wrote, with their comments and their ordering,
 /// and a command that reformats the file as a side effect of adding one entry
 /// makes the diff unreviewable.
+///
+/// When the project uses an external binding, the task lands in the binding's
+/// config file. Creating a local `osdk.toml` instead would shadow the binding
+/// and silently hide every other task, tool and lock it declares.
 pub fn set_project_task(
     name: &str,
     run: &[String],
     description: Option<&str>,
     depends: &[String],
 ) -> Result<PathBuf> {
+    if run.iter().any(|command| command.trim().is_empty()) {
+        anyhow::bail!("task `{name}`: empty command in `--run`");
+    }
     let cwd = std::env::current_dir()?;
-    let path = find_project_config(&cwd).unwrap_or_else(|| cwd.join("osdk.toml"));
+    let path = project_task_config_path(&cwd)?;
     let mut doc = load_doc(&path)?;
 
-    let tasks = doc
-        .entry("tasks")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
-        .as_table_mut()
+    let tasks = doc.entry("tasks").or_insert_with(|| {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(true);
+        toml_edit::Item::Table(table)
+    });
+    let inline_tasks = tasks.is_inline_table();
+    let tasks = tasks
+        .as_table_like_mut()
         .with_context(|| format!("{}: `tasks` is not a table", path.display()))?;
-    // Implicit so `[tasks.build]` renders as its own section rather than
-    // forcing a bare `[tasks]` header above it.
-    tasks.set_implicit(true);
 
-    // A single command with no metadata stays on one line: the shorthand is
-    // what most tasks are, and expanding every one into a table would make the
-    // file harder to read than the user's own hand-written entries.
-    let simple = run.len() == 1 && description.is_none() && depends.is_empty();
-    if simple {
-        tasks.insert(name, toml_edit::value(run[0].clone()));
-        save_doc(&path, &doc)?;
-        return Ok(path);
-    }
-
-    let entry = tasks
-        .entry(name)
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    let table = entry
-        .as_table_mut()
-        .with_context(|| format!("{}: task `{name}` is not a table", path.display()))?;
-
-    if run.len() == 1 {
-        table.insert("run", toml_edit::value(run[0].clone()));
+    let shorthand = run.len() == 1 && description.is_none() && depends.is_empty();
+    let run = if run.len() == 1 {
+        toml_edit::Value::from(run[0].as_str())
     } else {
-        let mut array = toml_edit::Array::new();
-        for command in run {
-            array.push(command.as_str());
+        toml_edit::Value::Array(run.iter().map(String::as_str).collect())
+    };
+    let entry = match tasks.entry(name) {
+        toml_edit::Entry::Vacant(entry) if shorthand => entry.insert(toml_edit::Item::Value(run)),
+        entry => {
+            let entry = entry.or_insert_with(|| {
+                if inline_tasks {
+                    toml_edit::value(toml_edit::InlineTable::new())
+                } else {
+                    toml_edit::Item::Table(toml_edit::Table::new())
+                }
+            });
+            // Promote shorthand in place so its position and comments survive.
+            if entry.is_array_of_tables() {
+                // `[[tasks.name]]` is the multi-step shorthand. Collapsing it into
+                // a regular table through a fresh `Table` would drop the header
+                // comment and move the entry, so reuse the first element table and
+                // only clear its key/value pairs: the header decor and document
+                // position live on the table itself.
+                let first = entry
+                    .as_array_of_tables()
+                    .expect("array of tables checked above")
+                    .iter()
+                    .next()
+                    .expect("a parsed array of tables holds at least one table")
+                    .clone();
+                *entry = toml_edit::Item::Table(first);
+                entry.as_table_mut().expect("table assigned above").clear();
+            } else if let Some(value) = entry.as_value_mut().filter(|v| v.is_str() || v.is_array())
+            {
+                replace_keeping_decor(value, toml_edit::InlineTable::new());
+            }
+            let table = entry
+                .as_table_like_mut()
+                .with_context(|| format!("{}: task `{name}` is not a table", path.display()))?;
+            set_task_field(table, "run", run);
+            if let Some(description) = description {
+                set_task_field(table, "description", description.into());
+            }
+            if !depends.is_empty() {
+                let depends = depends.iter().map(String::as_str).collect();
+                set_task_field(table, "depends", toml_edit::Value::Array(depends));
+            }
+            entry
         }
-        table.insert("run", toml_edit::value(array));
-    }
-    if let Some(description) = description {
-        table.insert("description", toml_edit::value(description));
-    }
-    if !depends.is_empty() {
-        let mut array = toml_edit::Array::new();
-        for dependency in depends {
-            array.push(dependency.as_str());
-        }
-        table.insert("depends", toml_edit::value(array));
-    }
+    };
 
+    // Validate the edited definition, including fields retained from disk.
+    let value = entry.clone().into_value().expect("task value or table");
+    let task = TaskEntry::deserialize(value.into_deserializer())
+        .with_context(|| format!("{}: task `{name}`", path.display()))?;
+    TaskSet::default().apply([(name.to_owned(), task)].into())?;
     save_doc(&path, &doc)?;
     Ok(path)
+}
+
+fn set_task_field(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_edit::Value) {
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(slot) => replace_keeping_decor(slot, value),
+        None => {
+            table.insert(key, toml_edit::Item::Value(value));
+        }
+    }
+}
+
+/// Resolve the project config a task edit must write to.
+///
+/// External bindings own their config under the osdk config directory, so an
+/// edit there must follow `project::discover` to the binding file instead of
+/// creating a local `osdk.toml` that shadows it. Local and unbound projects
+/// keep the nearest-file walk, creating `osdk.toml` in the cwd when there is
+/// none. This mirrors `set_project_tool`.
+fn project_task_config_path(cwd: &Path) -> Result<PathBuf> {
+    match osdk_core::project::discover(cwd, &osdk_core::dirs::Dirs::resolve()?.config)? {
+        Some(ctx) if ctx.is_external() => Ok(ctx.config_path),
+        _ => Ok(find_project_config(cwd).unwrap_or_else(|| cwd.join("osdk.toml"))),
+    }
 }
 
 /// Remove a task from the nearest project config.
@@ -83,8 +135,11 @@ pub fn set_project_task(
 /// "deleted" from "was not there" instead of reporting success either way.
 pub fn remove_project_task(name: &str) -> Result<(PathBuf, bool)> {
     let cwd = std::env::current_dir()?;
-    let Some(path) = find_project_config(&cwd) else {
-        return Err(anyhow::anyhow!("no osdk project config found"));
+    let path = match osdk_core::project::discover(&cwd, &osdk_core::dirs::Dirs::resolve()?.config)?
+    {
+        Some(ctx) if ctx.is_external() => ctx.config_path,
+        _ => find_project_config(&cwd)
+            .ok_or_else(|| anyhow::anyhow!("no osdk project config found"))?,
     };
     let mut doc = load_doc(&path)?;
 
@@ -914,9 +969,9 @@ fn set_tool_version_in_doc(doc: &mut toml_edit::DocumentMut, tool: &str, spec: &
 }
 
 /// Overwrite a value but keep the whitespace and comments around it.
-fn replace_keeping_decor(slot: &mut toml_edit::Value, spec: &str) {
+fn replace_keeping_decor(slot: &mut toml_edit::Value, value: impl Into<toml_edit::Value>) {
     let decor = slot.decor().clone();
-    *slot = toml_edit::Value::from(spec);
+    *slot = value.into();
     *slot.decor_mut() = decor;
 }
 

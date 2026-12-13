@@ -41,7 +41,23 @@ jobs:
           } >> "$GITHUB_ENV"
           printf 'target=%s\n' "$root/target" > "$root/logs/setup.log"
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.0
+      # The checked-out Action installs the published CLI as a bootstrap tool.
+      # The smoke binaries built below come from this checkout, not from it.
+      - name: Write minimal tool configuration
+        shell: bash
+        run: ./scripts/ci-tool-config.sh "$RUNNER_TEMP/osdk-tools" 1.98.0 "" "" 3.12
+      - name: Install Rust through the checked-out Action
+        uses: ./
+        with:
+          working-directory: ${{ runner.temp }}/osdk-tools
+          cache-key: live-upstream-build-v1
+          install-tools: true
+          install-deps: false
+      # Select once, before the first download; the build's cargo invocations
+      # read the replacement written into the managed CARGO_HOME.
+      - name: Select a Cargo source
+        shell: bash
+        run: python scripts/cargo-source.py prepare
       - name: Build smoke binaries
         shell: bash
         run: |

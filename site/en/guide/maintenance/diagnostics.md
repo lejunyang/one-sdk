@@ -5,12 +5,30 @@
 Plain `doctor` also reads legacy npm globals inside each Node version and lists
 their names, versions and paths, including duplicates in the shared prefix.
 Preview with the suggested `node migrate-packages --from VERSION --to-global`;
-use `--package NAME` to explicitly select a source version when versions differ.
+use `--keep-shared --package NAME` to keep the shared version, or
+`--package NAME` alone to replace it with the Node copy.
 Linked and aliased packages are marked for separate handling from their original
 source rather than suggested for registry migration. Native or install-script
 packages are retained by default; shared migration supports explicit
 `--package NAME --allow-scripts`, followed by `--apply` after preview.
 Diagnosis does not change packages or configuration.
+
+Plain `doctor` also inspects the install-script policy and command targets of
+existing global npm/pnpm packages, including global `npm:` tools that osdk
+installed itself. The manager it inspects follows the same route as the shim: an
+explicitly selected standalone npm/pnpm or a `System` execution source, otherwise
+the npm bundled with the selected Node; an installed but unselected manager is
+labeled only as a candidate. It lists packages that declare
+`preinstall`/`install`/`postinstall` while the effective policy blocks them,
+where that policy comes from, and any missing or clearly malformed bin target.
+Policy, whether a script actually ran, and current artifacts are three separate
+facts; execution history is usually unknown, so only what can be read now is
+reported. `doctor` does not edit npmrc, does not run package scripts, and does
+not change its exit code for these findings; an unreadable package or receipt is
+marked unknown while the rest of the check continues. For remedies, see
+[npm global install scripts](../tools/npm#when-global-install-scripts-are-blocked).
+
+Diagnostics localize artifact states, policy reasons, and configuration sources. Package names, flags, and paths retain their original spelling.
 
 ## Diagnostics
 
@@ -137,3 +155,7 @@ the point of pinning it.
 Managed npm prefix updates maintain the config file’s integrity record, avoiding
 false drift for legitimate refreshes. Existing npmrc edits and other damaged
 files remain detectable; missing old baselines are not rebuilt.
+
+System npm/pnpm diagnosis uses its native global directory and restored environment, separately from packages in the osdk shared directory. npm prefix follows CLI, environment and effective npmrc settings; pnpm uses PNPM_HOME or an explicit global-dir. If the directory cannot be determined, diagnosis gives a prefix/global-dir query instead.
+
+npm 12 global installs have no native lockfile. `doctor` reuses sources verified by the npm shim during installation. Missing records or changed installed files produce an unknown-source result with inspection locations.

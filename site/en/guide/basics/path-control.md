@@ -101,12 +101,17 @@ Every element of the three lists is a pattern, with the same rules:
 Both forms work inside a per-tool list, but since the scope is already fixed, a
 bare command name reads better there.
 
-## Metapackages: no shims at all by default
+## Metapackages: direct dependencies decide the default {#metapackages-no-shims-at-all-by-default}
 
-A metapackage such as `conda:m2-base` installs no commands of its own — everything
-in the prefix belongs to the packages it pulls in — so nothing is shimmed by
-default. That is deliberate: otherwise the msys `ls`, `test` and `sort` would
-shadow their Windows namesakes.
+`conda:mysql` and `conda:m2-base` are both metapackages (they install no commands
+of their own), but their defaults differ: `conda:mysql` directly depends on
+`mysql-server` and `mysql-client`, whose names start with `mysql-`, so `mysqld`,
+`mysql` and `mysqladmin` are published; `conda:m2-base` depends on
+`m2-coreutils`, which does not match the prefix, so none of the prefix's commands
+is shimmed by default. Only the solved main package's direct `depends` count: the
+closure is not searched recursively, no name is special-cased, and prefix
+filenames are not scanned. Withholding `m2-base`'s commands is deliberate:
+otherwise the msys `ls`, `test` and `sort` would shadow their Windows namesakes.
 
 Name the ones you need with `expose`:
 

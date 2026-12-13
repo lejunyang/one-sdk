@@ -1,4 +1,4 @@
-//! 交互延迟基准：`hook-env` 与 shim 路径上的遍历量与耗时。
+//! 交互延迟基准：`hook-env`、shim 路径的遍历量及 shell 侧 PATH 刷新耗时。
 //!
 //! 为什么不用 criterion：本仓库把依赖数量当产品指标（见 AGENTS.md「二进制体积」），
 //! 而这里真正要守的指标是**遍历量**——目录数与 stat 次数。它是确定性的，
@@ -16,6 +16,10 @@ use osdk_core::inventory::{
     scan_installs, DynamicToolBin, DynamicToolManifest, ScanOptions, INVENTORY_FILE,
 };
 use osdk_core::tool::{InstallIdentity, InstallScope};
+
+#[cfg(unix)]
+#[path = "support/shell_path.rs"]
+mod shell_path;
 
 /// 一次扫描走过的目录数与 stat 次数。
 ///
@@ -130,6 +134,9 @@ fn bench(label: &str, iterations: u32, mut body: impl FnMut()) -> f64 {
 
 fn main() {
     println!("== 交互延迟基准（每个提示符都会付一次 hook-env）==\n");
+
+    #[cfg(unix)]
+    shell_path::measure();
 
     let temporary = tempfile::tempdir().expect("tempdir");
     let installs = temporary.path();

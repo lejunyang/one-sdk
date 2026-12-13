@@ -8,17 +8,71 @@
 
 PowerShell 的包装会保留你已有的 `prompt`：激活时捕获当前 `prompt`（没有则用内置默认），在自己的 hook 之后调用它；`osdk deactivate powershell` 再把它装回去。因此 Oh My Posh、Starship 或自定义 `prompt` 都不会被顶掉。早期版本改用 `PostCommandLookupAction`，它在**每次命令查找**时触发，一个十次迭代的循环会重跑整套激活 22 次，已改为现在的提示符级 hook。
 
-每次 hook 调用都会执行 `osdk hook-env`。[`compute_env_delta`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L217) 遍历 backend，按当前目录重新解析版本，只选已安装版本，并收集真实 bin 目录与 backend 环境变量。随后 CLI 叠加共享包管理器缓存变量和已启用的模型 provider 环境。输出脚本把 `OSDK_ADDED_PATH` 记录的 PATH 条目原位替换为本次的条目（没有记录时前置），再恢复已不再受管的变量，最后设置本次变量，因此反复刷新不会持续堆叠路径。PATH 刻意不从首次激活时保存的副本重建：那份副本会丢掉之后的所有改动，例如在 shell 里激活的 venv。替换由 shell 自己完成，按 shell 自己的写法比较条目，因此 Git Bash 的 `/c/dir` 形式不需要转换回去；只有原生一侧的 `ambient_path` 需要同时解析两种写法。其他变量的原值通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 保存；仍带 `OSDK_ORIGINAL_PATH*` 的旧版本会话会先按它恢复一次再迁移；[`deactivation_script`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L107) 据此恢复。
+每次 hook 调用都会执行 `osdk hook-env`。`compute_env_delta` 重新选择当前目录下已安装的
+版本，收集真实 bin 目录和 backend 环境变量。CLI 再叠加共享缓存和已启用的模型 provider
+变量。刷新时，shell 在当前 PATH 的原位置替换上一轮插入的段，恢复已结束作用域的变量，
+再设置当前目录的变量。两次提示符之间加入的前缀（例如 venv）留在原位。
+
+`OSDK_ADDED_PATH` 以所在 shell 的 PATH 格式保存插入段。`OSDK_ADDED_PATH_MATCH` 保存
+`序号/总数`，两个数字从 1 开始。匹配时每次滑动一个条目，重叠的匹配也计数。匹配总数和
+记录一致时，刷新替换对应的那一段，停用移除那一段。记录无效或无法定位该段时，保留
+当前 PATH 中的条目。此时如需加入新段，刷新会把它前置并记录位置。
+
+激活时 Zsh 的 `PATH` 或绑定的 `path` 数组已带唯一属性，插入段仍保有优先级。
+激活把去重时移出的每一项及前后相邻的保留项写入 `OSDK_ZSH_PATH_MOVED`。
+四种 shell 和原生读端在匹配到同一次激活段后，优先把这些条目放到原前邻之后，
+前邻消失时放到原后邻之前。如果两边原本就没有保留项，则放回插入段的位置。
+原有邻居都已移除时，条目放到 PATH 末尾。与插入段同名的条目总是放回；被去重折叠的普通目录
+只在撤下插入段后仍有该目录时放回。在启动子 shell 后删掉最后一份也适用。
+跳过的移动项不参与计算其他条目的位置。移动记录随所属插入段更新或清除。
+`osdk exec` 和任务重建子进程 PATH 时，移交的是新插入段的记录。子进程据此
+移除新段，已恢复到继承 PATH 的条目保持原位。
+
+只有 Zsh 激活时实际移出的条目才有移动记录。手动删除原目录与 Zsh 后续去重可能产生
+同样的 PATH，刷新、停用和原生读端都按插入段和已有移动记录清理。后续去重折叠的原有目录
+可能无法恢复。详见 [Shell 激活的已知限制](../guide/basics/shell)。
+
+原生读端 `ambient_path` 用同一规则为 dotenv/JSON 导出、不带 `--tool` 的 `exec` 和
+任务计算继承 PATH，支持 Windows 原生盘符和 Git Bash 写法。各读端保留其余条目的顺序和
+拼写。从 Git Bash 启动的 PowerShell 按同一规则识别继承的插入段记录，停用和刷新都会撤下它。
+只有 `OSDK_ADDED_PATH` 的旧会话采用第一个完整匹配。仍带
+`OSDK_ORIGINAL_PATH*` 的会话在 shell 中恢复一次快照后迁移，迁移前原生读端也使用该快照。
+其他受管变量通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 恢复。
 
 ## 解析顺序与 shim 优先级
 
 活跃版本由共享 `resolve_active_config` / `resolve_selection` 路径选择。`settings.precedence.tool_order` 按来源类型排序，同类选最近声明；`tool_conflicts` 控制冲突检查。项目 `extends`、原生文件与全局配置的完整规则见[版本解析](./resolution#可配置的声明优先级)。显式版本与锁重放不参与重新排序。
 
+激活、shim 和 `osdk where` 共用已安装版本匹配。Java 和 Python 按各自的发行版
+或实现身份查找。Rust 按完整登记名查找自定义工具链，包括 `1.98.0-local.1` 这类
+看起来像版本号的名字。数字版本回退只匹配发行版本。其他工具先用完整
+选择器匹配，找不到时再尝试去掉发行版前缀。
+Rust 的 `stable` 按渠道身份查找，接受 `stable` 和按隔离 rustup 的宿主设置限定的登记名。
+Rust 运行和安装复用工具链目录校验。目标短名通过隔离 rustup 的 `which` 解析，
+查询期间关闭自动安装。仅剩完成标记时，Cargo shim 会直接提示缺失，
+再次运行 `osdk install` 会恢复实际工具链。安装复用前还会核对编译器和 rustup
+记录的显式组件与目标，请求全部满足后才写入完成标记。
+运行时把有效锁选出的 Android 包名作为精确身份匹配，版本别名只参与锁定前的声明解析。
+
 项目选择和全局选择分别以配置为入口。`osdk use <tool>` 写最近的项目配置，找不到时在当前目录创建 `osdk.toml`，并 upsert 实际工具和注入 runtime 的当前平台 lock 条目；`osdk use --global <tool>` 写用户配置目录的 `config.toml`，不修改当前项目 lock。对项目感知的 `npm:<package>`，本地 `use` 还会在真实 Node 项目根更新 package manifest、原生 lock 和筛选 launcher；`use --global npm:<package>` 则更新 `$OSDK_CONFIG_DIR/osdk.lock`，全局 `go:<path>` 也维护用户 lock。[`config_edit`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-cli/src/config_edit.rs) 通过唯一临时文件、sync 与 replace 发布单个配置。项目 `use` 在按项目 identity 的进程锁下快照配置和 `osdk.lock`，任一步失败都恢复两者；已完成的共享工具安装不回滚。全局 npm 变更另用专用 global-state lock 串行发布用户 lock、shim 和配置；全局 Go 工具的配置与 lock 仍是两次独立原子替换。
 
-激活 PATH 是 shim-first，但只在至少存在一个已生成 shim 且存在活跃真实 bin 目录时加入 shim 目录。其后 package-manager 路径排在 Node 路径之前，再是其他运行时，参见 [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300)。Unix shim 是指向 `osdk-shim` 的符号链接；Windows 同时生成 `.cmd` 与 Git Bash wrapper。调用托管 `.cmd` 或 `.bat` 前，`osdk-shim` 会解析 Windows 短路径，使 `cmd.exe` 能执行完整路径超过传统 `MAX_PATH` 的安装，同时保持参数、标准流和退出码透传。安装完成后生成 shim，`reshim` 可重建；缺少 shim 二进制只警告，真实 bin 目录仍可通过 activation 使用。
+激活 PATH 是 shim-first，但只在至少存在一个已生成 shim 且存在活跃真实 bin 目录时加入 shim 目录。其后 package-manager 路径排在 Node 路径之前，再是其他运行时，参见 [`prioritize_managed_paths`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/activate/mod.rs#L300)。Unix shim 是指向 `osdk-shim` 的符号链接；Windows 同时生成 `.cmd` 包装器和供 Git Bash 使用的无扩展名入口。无扩展名入口优先用硬链接，跨卷等无法建硬链接时复制 `osdk-shim.exe`。保留共享 npm 版本的迁移会确认入口指向当前 shim，或与当前 shim 的字节一致。调用托管 `.cmd` 或 `.bat` 前，`osdk-shim` 会解析 Windows 短路径，使 `cmd.exe` 能执行完整路径超过传统 `MAX_PATH` 的安装，同时保持参数、标准流和退出码透传。安装完成后生成 shim，`reshim` 可重建；缺少 shim 二进制只警告，真实 bin 目录仍可通过 activation 使用。
 
-shim 启动时重新加载配置并按当前工作目录选择已安装版本，不访问网络。它会从子进程 PATH 中移除 shim 目录以阻止递归，加入真实 backend bin；JavaScript 包管理器还会加入受管 Node。npm、pnpm、Yarn、Bun 和 Deno 的依赖获取命令在真正执行前运行 registry preflight。Node 自带的 npm/npx 可被路由，但 Node backend 不取得独立 npm backend 的所有权，详见 [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) 与 [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27)。
+shim 启动时重新加载配置并按当前工作目录选择已安装版本，不访问网络。托管执行会前置解析出的 backend bin，并保留兄弟命令的 shim。递归检查核对目标文件的分发器身份。JavaScript 包管理器还会加入受管 Node。npm、pnpm、Yarn、Bun 和 Deno 的依赖获取命令在真正执行前运行 registry preflight。Node 自带的 npm/npx 可被路由，但 Node backend 不取得独立 npm backend 的所有权，详见 [`routed_bin_names`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/shim/mod.rs#L25) 与 [`osdk-shim::real_main`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-shim/src/main.rs#L27)。
+
+宿主回退的归属来自 backend 声明的命令、已安装版本发布的命令和包管理器路由。
+各版 JDK 的标准工具（包括 `native2ascii`、`jaotc` 和 `jwebserver`）和
+已知 rustup 代理仍可为残留 shim 提供归属。已安装版本只为实际提供的可选伴随命令发布 shim。
+归属冲突且没有优先规则、动态包或可路由的原生全局包有同名归属时，shim 不进入回退。
+重定向的 npm 目录不认领 `node`、`npm` 或 `npx` 的运行时 shim。对于 `corepack`、
+pnpm、Yarn 和 Bun，shim 在已选 Node 可提供解释器且已选工具无对应启动器时，才使用
+npm 全局启动器。选中的 Node 缺少可选的 Corepack 时，可以用该 Node 运行 npm 全局
+Corepack。选中系统 Node 时也能运行共享 Corepack。共享包管理器复用托管工具的选源检查，
+Yarn 主版本取自它自己的包清单。缺少 Node 选择时保留宿主回退，Node 选择无效或不可用时报错。
+完成版本解析后，shim 从原 PATH 查找目标，跳过 osdk 目录和分发器，并恢复所属工具的
+原生环境。普通命令直接执行，Node、npm 和 Go 保留原有校验。Windows 下的 npm/npx
+通过 Node 直接运行 `node_modules/npm/bin` 下的 JavaScript 入口。
+见 [shim 回退契约](../guide/config/tool-selection#unselected-shims)。
 
 隔离与全局 `npm:<package>` 安装会把受控安装根中发现的命令和相对路径写入 inventory；
 真实项目安装则校验请求包声明的 bin，并生成筛选后的

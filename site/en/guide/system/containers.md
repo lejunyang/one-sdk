@@ -335,10 +335,18 @@ the upstream must first freeze it to a digest.
 
 `--image` accepts tags and digests. A digest selector must match the returned
 manifest bytes. For an image index, `--platform` selects exactly one child and
-verifies its descriptor digest and size. The CLI value overrides an explicit
-`container.platform`; when neither supplies a platform, an index reports
-`platform-not-found`. After validating an image manifest, osdk sends a bounded
-Range request for up to 16 KiB from its smallest layer and validates the exact
+verifies its descriptor digest and size. Registry tests and mirror benchmarks
+treat an omitted `arm64` variant as `v8` and an omitted `arm` variant as `v7`.
+For example, `linux/arm64` and `linux/arm64/v8` can select the same child, while
+`linux/arm/v6` requires a `v6` descriptor. The CLI value overrides an explicit
+`container.platform`. For an upstream index, the JSON report sets
+`manifest.status` to `platform-not-found` when no platform is supplied or when
+zero or multiple descriptors match. When a mirror is checked directly for a
+digest-pinned image, the same selection failure appears as `invalid-response`
+in `mirrors[].status` for that mirror.
+
+After validating an image manifest, osdk sends a bounded Range request for up to
+16 KiB from its smallest layer and validates the exact
 `Content-Range`; when the complete layer fits in the sample, it also verifies
 the layer digest. The command never pulls or stores the complete image.
 
