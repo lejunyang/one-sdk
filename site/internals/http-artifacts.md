@@ -63,13 +63,13 @@ client 的 connect timeout 为 15 秒，HTTP 请求 timeout 为 10 分钟，连�
 header 或凭据选项。
 
 下载 cache path 包含完整安装身份与文件名，所以不同 URL、checksum 或布局不会仅因 URL
-文件名相同而共享未经校验的字节。cache 条目必须是最大 512 MiB 的普通非 symlink 文件。
+文件名相同而共享未经校验的字节。cache 条目必须是最大 4 GiB 的普通非 symlink 文件。
 `prepare_cached_artifact` 始终重新计算 SHA-256。有效 offline hit 不查询 DNS；offline miss
 或 mismatch 会失败。online 模式下，已有普通且未超限 cache 条目摘要错误时，backend 会
 删除它、恰好重新下载一次并校验替代文件一次；再次 mismatch 后不会循环或再次获取。
 超限、symlink 或非普通条目直接失败，不会被自动驱逐。
 
-`download_bounded` 会拒绝超过 512 MiB 的 `Content-Length`，同时独立统计流式字节并检查
+`download_bounded` 会拒绝超过 4 GiB 的 `Content-Length`，同时独立统计流式字节并检查
 溢出。它写入进程专属 partial 文件，成功 `sync_all` 后才 rename；失败会删除 partial。
 
 准备完成后，两个分支都会以强制 offline 模式调用共享 pipeline helper。这是在内部保证

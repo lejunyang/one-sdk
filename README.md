@@ -384,7 +384,7 @@ The same backend supports `tar.gz`, `tar.xz`, and ZIP archives with explicit
 options. Plain HTTP, credentials, query strings, cross-origin redirects,
 floating versions, and missing checksums fail closed. Downloads bypass proxies,
 pin DNS results only after every address passes a conservative public-address
-check, and have a 512 MiB transfer cap and 10-minute HTTP request timeout.
+check, and have a 4 GiB transfer cap and 10-minute HTTP request timeout.
 Archives are limited to 16,384 entries and 2 GiB of cumulative declared expanded
 size; publication also requires at least one executable, and Windows publishes
 only `.exe`-named outputs. After an online install and `osdk lock`,

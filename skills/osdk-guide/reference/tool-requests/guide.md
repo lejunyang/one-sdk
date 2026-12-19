@@ -29,7 +29,7 @@
 | `conda:<package>` | `conda:cuda-toolkit@12.8` | `channels=`、`with=` |
 | `pypi:<project>` | `pypi:httpie@3` | `extras=a,b`、`allow_builds=true`（默认只装 wheel；打开即允许构建 sdist，需要 `osdk trust`） |
 | `github:owner/repo` | `github:sharkdp/fd@10` | `asset-regex=` / `asset-template=`、`os=` / `arch=` / `libc=`、`bin=` / `bins=`、`strip-components=` |
-| `http:https://...{version}` | 直接 HTTPS 制品 | `sha256=`、`kind=file\|zip\|tar.gz\|tar.xz`、`bin=` / `bins=`、`subdir=`、`rename=`、`strip-components=` |
+| `http:https://...{version}` | 直接 HTTPS 制品，单文件最多 4 GiB，归档声明展开量最多 2 GiB | `sha256=`、`kind=file\|zip\|tar.gz\|tar.xz`、`bin=` / `bins=`、`subdir=`、`rename=`、`strip-components=` |
 
 动态工具名作为 TOML 键时要加引号：
 

@@ -174,7 +174,7 @@ set rather than resolving a new host.
 The connect timeout is 15 seconds and the HTTP request timeout is 10 minutes.
 The latter covers the request and body transfer, not DNS or local checksum,
 extraction, copying, and publication work. A downloaded or cached artifact may
-be at most 512 MiB; both `Content-Length` and the actual streamed byte count are
+be at most 4 GiB; both `Content-Length` and the actual streamed byte count are
 bounded. Partial downloads are not published as cache entries.
 
 It always verifies the required SHA-256, including cached bytes. An archive may

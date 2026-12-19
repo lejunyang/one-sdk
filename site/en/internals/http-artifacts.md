@@ -79,14 +79,14 @@ headers or credentials.
 The download cache path includes the complete install identity and filename, so
 different URLs, checksums, or layouts cannot share unverified bytes merely
 because the URL filename matches. A cache entry must be a regular, non-symlink
-file no larger than 512 MiB. `prepare_cached_artifact` always recomputes SHA-256.
+file no larger than 4 GiB. `prepare_cached_artifact` always recomputes SHA-256.
 A valid offline hit performs no DNS lookup; an offline miss or mismatch fails.
 For one existing regular, within-limit online cache entry with the wrong digest,
 the backend deletes it, performs exactly one bounded refetch, and verifies the
 replacement once. It does not loop or refetch again after another mismatch;
 oversized, symlinked, and non-regular entries fail instead of being evicted.
 
-`download_bounded` rejects `Content-Length` above 512 MiB and independently
+`download_bounded` rejects `Content-Length` above 4 GiB and independently
 counts streamed bytes with overflow checking. It writes to a process-specific
 partial file, calls `sync_all`, and renames only on success; failure removes the
 partial file.

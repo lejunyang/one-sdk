@@ -147,7 +147,7 @@ redirect 因而继续使用已固定的地址集合，不会解析新 host。
 
 连接 timeout 是 15 秒，HTTP 请求 timeout 是 10 分钟；后者覆盖请求和 body 传输，
 不是包含 DNS、本地 checksum、解压、复制和发布在内的总安装 deadline。下载或缓存制品
-最大为 512 MiB，同时约束 `Content-Length` 与实际流式读取字节数；不完整下载不会发布
+最大为 4 GiB，同时约束 `Content-Length` 与实际流式读取字节数；不完整下载不会发布
 为 cache 条目。
 
 它始终校验必填 SHA-256，包括缓存中的字节。归档最多包含 16,384 个条目，累计声明

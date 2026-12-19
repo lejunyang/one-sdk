@@ -341,7 +341,7 @@ osdk install \
 `subdir`、`strip-components` 和单 binary `rename` 布局选项。明文 HTTP、凭据、query、
 跨源 redirect、浮动版本和缺失 checksum 都会 fail closed。联网安装并执行 `osdk lock`
 该下载不使用代理；只有 DNS 返回的每个地址都通过保守的公网地址检查后才会固定使用，
-并受 512 MiB 传输上限和 10 分钟 HTTP 请求 timeout 约束。归档最多 16,384 个条目，
+并受 4 GiB 传输上限和 10 分钟 HTTP 请求 timeout 约束。归档最多 16,384 个条目，
 累计声明展开大小最多 2 GiB；发布还要求至少发现一个可执行文件，Windows 只发布以
 `.exe` 命名的输出。联网安装并执行 `osdk lock` 后，`osdk --offline install` 可以从精确
 身份对应的缓存重放锁定 URL、文件名和 checksum；lock 本身不包含制品字节。

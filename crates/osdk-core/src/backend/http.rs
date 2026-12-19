@@ -16,7 +16,7 @@ use crate::source::Source;
 use crate::tool::{InstallIdentity, InstallScope};
 use crate::version::{ToolRequest, ToolVersion, VersionInfo, VersionSpec};
 
-const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 16 * 1024;
 const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -719,7 +719,11 @@ fn validate_cached_artifact(cached: &Path) -> Result<()> {
             "HTTP artifact cache entry must be a regular non-symlink file",
         ));
     }
-    if metadata.len() > MAX_ARTIFACT_BYTES {
+    validate_artifact_size(metadata.len())
+}
+
+fn validate_artifact_size(bytes: u64) -> Result<()> {
+    if bytes > MAX_ARTIFACT_BYTES {
         return Err(Error::other(format!(
             "HTTP artifact exceeds the {MAX_ARTIFACT_BYTES} byte download limit"
         )));
@@ -738,13 +742,8 @@ async fn download_bounded(client: &reqwest::Client, url: &str, destination: &Pat
         .map_err(|error| Error::network(url, error))?
         .error_for_status()
         .map_err(|error| Error::network(url, error))?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_ARTIFACT_BYTES)
-    {
-        return Err(Error::other(format!(
-            "HTTP artifact exceeds the {MAX_ARTIFACT_BYTES} byte download limit"
-        )));
+    if let Some(bytes) = response.content_length() {
+        validate_artifact_size(bytes)?;
     }
     let parent = destination
         .parent()
@@ -761,11 +760,7 @@ async fn download_bounded(client: &reqwest::Client, url: &str, destination: &Pat
             downloaded = downloaded
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| Error::other("HTTP artifact download size overflow"))?;
-            if downloaded > MAX_ARTIFACT_BYTES {
-                return Err(Error::other(format!(
-                    "HTTP artifact exceeds the {MAX_ARTIFACT_BYTES} byte download limit"
-                )));
-            }
+            validate_artifact_size(downloaded)?;
             temporary
                 .write_all(&chunk)
                 .map_err(|error| Error::io(temporary.path(), error))?;
@@ -1146,6 +1141,30 @@ mod tests {
                 "{address}"
             );
         }
+    }
+
+    #[test]
+    fn artifact_limit_includes_four_gibibytes_without_wrapping() {
+        let four_gib = u64::from(u32::MAX) + 1;
+        for size in [0, 512 * 1024 * 1024 + 1, four_gib - 1, four_gib] {
+            validate_artifact_size(size).unwrap();
+        }
+        for size in [four_gib + 1, u64::MAX] {
+            assert!(validate_artifact_size(size)
+                .unwrap_err()
+                .to_string()
+                .contains("4294967296 byte download limit"));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)] // set_len on a new file creates a hole here, not a 4 GiB allocation.
+    fn cached_artifact_accepts_the_limit_and_rejects_one_more_byte() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(1_u64 << 32).unwrap();
+        validate_cached_artifact(file.path()).unwrap();
+        file.as_file().set_len((1_u64 << 32) + 1).unwrap();
+        assert!(validate_cached_artifact(file.path()).is_err());
     }
 
     #[test]
