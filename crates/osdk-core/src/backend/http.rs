@@ -22,6 +22,11 @@ const MAX_ARCHIVE_EXPANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 const DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[cfg(feature = "install")]
+mod fetch;
+#[cfg(feature = "install")]
+pub use fetch::fetch_file;
+
 #[derive(Debug)]
 pub struct HttpBackend {
     id: String,
@@ -552,7 +557,7 @@ fn artifact_url_hash(url: &str) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-async fn secure_client(url: &str) -> Result<reqwest::Client> {
+async fn secure_client(url: &str, timeout: std::time::Duration) -> Result<reqwest::Client> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|error| Error::config(format!("invalid HTTP artifact URL: {error}")))?;
     let url_host = parsed
@@ -574,7 +579,7 @@ async fn secure_client(url: &str) -> Result<reqwest::Client> {
         ))
         .no_proxy()
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(HTTP_REQUEST_TIMEOUT)
+        .timeout(timeout)
         .pool_idle_timeout(std::time::Duration::from_secs(30))
         .resolve_to_addrs(host, &addresses)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -706,10 +711,13 @@ async fn prepare_cached_artifact(
             cached.display()
         )));
     }
-    let client = secure_client(url).await?;
-    download_bounded(&client, url, cached).await?;
-    validate_cached_artifact(cached)?;
-    pipeline::verify::verify_file(cached, &checksum.hex, checksum.algo, file_name)
+    let client = secure_client(url, HTTP_REQUEST_TIMEOUT).await?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| Error::network(url, error))?;
+    store_download(response, url, cached, &checksum.hex).await
 }
 
 fn validate_cached_artifact(cached: &Path) -> Result<()> {
@@ -731,28 +739,35 @@ fn validate_artifact_size(bytes: u64) -> Result<()> {
     Ok(())
 }
 
-async fn download_bounded(client: &reqwest::Client, url: &str, destination: &Path) -> Result<()> {
+async fn store_download(
+    response: reqwest::Response,
+    url: &str,
+    destination: &Path,
+    sha256: &str,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
     if let Some(parent) = destination.parent() {
         crate::dirs::create_dir_all(parent)?;
     }
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| Error::network(url, error))?
+    let response = response
         .error_for_status()
         .map_err(|error| Error::network(url, error))?;
-    if let Some(bytes) = response.content_length() {
-        validate_artifact_size(bytes)?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(Error::other("expected a complete HTTP artifact response"));
     }
     let parent = destination
         .parent()
         .ok_or_else(|| Error::other("HTTP artifact cache path has no parent"))?;
+    if let Some(bytes) = response.content_length() {
+        validate_artifact_size(bytes)?;
+        crate::cache::downloads::check_free_space(parent, bytes)?;
+    }
     let mut temporary = tempfile::Builder::new()
         .prefix(".osdk-http-download.")
         .tempfile_in(parent)
         .map_err(|error| Error::io(parent, error))?;
     let result = async {
+        let mut digest = Sha256::new();
         let mut stream = response.bytes_stream();
         let mut downloaded = 0_u64;
         while let Some(chunk) = stream.next().await {
@@ -761,9 +776,18 @@ async fn download_bounded(client: &reqwest::Client, url: &str, destination: &Pat
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| Error::other("HTTP artifact download size overflow"))?;
             validate_artifact_size(downloaded)?;
+            digest.update(&chunk);
             temporary
                 .write_all(&chunk)
                 .map_err(|error| Error::io(temporary.path(), error))?;
+        }
+        let actual = hex::encode(digest.finalize());
+        if !actual.eq_ignore_ascii_case(sha256) {
+            return Err(Error::ChecksumMismatch {
+                name: "HTTP artifact".into(),
+                expected: sha256.into(),
+                actual,
+            });
         }
         temporary
             .as_file()
@@ -1500,7 +1524,7 @@ mod tests {
         builder.finish().unwrap();
     }
 
-    fn test_ctx(root: &Path) -> Ctx {
+    pub(super) fn test_ctx(root: &Path) -> Ctx {
         let dirs = crate::dirs::Dirs::resolve_from(|key| match key {
             "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
             "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),

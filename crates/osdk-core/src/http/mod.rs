@@ -37,7 +37,7 @@ pub fn client_with_read_timeout(read_timeout_ms: u64) -> Result<reqwest::Client>
         .map_err(Error::from)
 }
 
-fn client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("osdk/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))

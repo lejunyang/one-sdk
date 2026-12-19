@@ -448,7 +448,7 @@ async fn dispatch(app: &mut App, command: Command) -> Result<Option<ExitStatus>>
             .await
         }
         Command::Rust { command } => commands::rust(app, command).await,
-        Command::Cache { command } => commands::cache(app, command),
+        Command::Cache { command } => commands::cache(app, command).await,
         Command::Container { command } => return container::run(app, command).await,
         Command::Pkg { command } => pkg::run(app, command).await,
         Command::SelfCmd { command } => commands::self_command(app, command).await,

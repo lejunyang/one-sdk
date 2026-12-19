@@ -69,12 +69,18 @@ header 或凭据选项。
 删除它、恰好重新下载一次并校验替代文件一次；再次 mismatch 后不会循环或再次获取。
 超限、symlink 或非普通条目直接失败，不会被自动驱逐。
 
-`download_bounded` 会拒绝超过 4 GiB 的 `Content-Length`，同时独立统计流式字节并检查
+`store_download` 会拒绝超过 4 GiB 的 `Content-Length`，同时独立统计流式字节并检查
 溢出。它写入进程专属 partial 文件，成功 `sync_all` 后才 rename；失败会删除 partial。
 
 准备完成后，两个分支都会以强制 offline 模式调用共享 pipeline helper。这是在内部保证
 “只获取一次”：物化只能消费刚刚校验的 cache 条目，通用 helper 不会再发起第二个请求；
 它不表示在线 HTTP 安装会跳过最初下载。
+
+### 数据文件
+
+[`cache fetch`](../guide/maintenance/cache) 与 `http:` 共用大小检查和流式 SHA-256 校验。摘要不符时丢弃临时文件。下载副本按摘要保存在 `downloads/files/sha256`，同一摘要的写入持互斥锁。缓存会话覆盖目标文件的复制、复核与发布，发布时禁止覆盖。
+
+只有 `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>` 这类公开链接走 GitHub 下载。两个固定的 HTTPS 域名都使用系统 DNS 和 443 端口。关闭自动重定向，只允许跳转一次到 `release-assets.githubusercontent.com`，签名参数不入缓存和错误消息。工具安装继续执行原有的地址与跳转限制。
 
 ## 文件与归档物化
 

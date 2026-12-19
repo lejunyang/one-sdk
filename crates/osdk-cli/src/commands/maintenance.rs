@@ -1039,10 +1039,18 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
     Ok(())
 }
 
-pub fn cache(app: &App, command: crate::cli::CacheCommand) -> Result<()> {
+pub async fn cache(app: &App, command: crate::cli::CacheCommand) -> Result<()> {
     use crate::cli::CacheCommand;
     use osdk_core::backend::pypi::{self, UvCacheAction, UvCacheOutcome};
     match command {
+        CacheCommand::Fetch {
+            url,
+            sha256,
+            output,
+        } => {
+            osdk_core::backend::http::fetch_file(&app.ctx, &url, &sha256, &output).await?;
+            println!("{}", output.display());
+        }
         CacheCommand::Status { json } => {
             let mut report = osdk_core::cache::downloads::collect(
                 &app.ctx.dirs,

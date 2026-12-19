@@ -1095,6 +1095,8 @@ osdk pkg mirrors apply --dry-run
 ## 场景：检查缓存并回收空间
 
 ```bash
+# 把可信来源提供的摘要放进 SHA256，单独下载数据文件。
+osdk cache fetch https://downloads.example.org/v1/image.img --sha256 "$SHA256" --output image.img
 osdk cache dir
 osdk cache env
 osdk --yes cache clean

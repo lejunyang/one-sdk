@@ -13,6 +13,7 @@ osdk prune [--dry-run]
 
 | 命令 | 当前行为 |
 | --- | --- |
+| `cache fetch <URL> --sha256 <HEX> --output <FILE>` | 下载并校验 HTTPS 文件，保留独立副本 |
 | `cache status [--json]` | 查看下载副本占用、策略、重试和可回收候选 |
 | `cache trim [--dry-run] [--json]` | 按策略回收已登记的下载副本；不清 CAS 或原生缓存 |
 | `cache prune` | 委托受管 uv 回收未使用的 uv 缓存，无预览 |
@@ -51,6 +52,20 @@ Cargo 开发工具 provider 不会把两者当作构建 cache：每次安装都�
 Go 开发工具 provider 则把 module/build cache 固定到 `<cache>/pkg/go-mod` 和
 `<cache>/pkg/go-build`；其 `HOME`、`GOPATH`、`GOBIN` 与临时目录属于 stage 私有状态，
 发布前会删除。
+
+## 下载数据文件
+
+把发布方提供的 64 位十六进制 SHA-256 放进环境变量 `SHA256`，再下载镜像。
+
+```bash
+osdk cache fetch https://downloads.example.org/v1/image.img --sha256 "$SHA256" --output image.img
+```
+
+命令成功后打印保存路径。每个文件最多 4 GiB，压缩包保留原样。osdk 不会安装工具、设置可执行权限或创建 shim。目标文件已存在时，摘要一致就复用，不一致就报错并保留原文件。
+
+普通 HTTPS 链接沿用[直接 HTTPS 制品](../tools/http-artifacts)的地址和跳转规则。标准 GitHub Release 下载地址允许跳转一次到 `release-assets.githubusercontent.com`。请传公开的发布地址，临时签名链接不能用作输入。每次请求最长两小时。
+
+`osdk --offline cache fetch` 会按 SHA-256 复用目标文件或下载缓存。首次下载需要为两份文件预留空间。把目标文件放在缓存目录之外，清理缓存时就能保留它。
 
 ## 下载副本保留策略
 

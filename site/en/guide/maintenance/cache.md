@@ -13,6 +13,7 @@ osdk prune [--dry-run]
 
 | Command | Current behavior |
 | --- | --- |
+| `cache fetch <URL> --sha256 <HEX> --output <FILE>` | Save a verified HTTPS file without installing it |
 | `cache status [--json]` | Inspect download usage, policy, retries and eligible entries |
 | `cache trim [--dry-run] [--json]` | Reclaim registered downloads by policy; exclude CAS/native stores |
 | `cache prune` | Delegate unused uv cache cleanup to managed uv, with no preview |
@@ -54,6 +55,20 @@ Only an eligible controlled `cargo-binstall` executable is discovered at
 Go developer-tool providers force their module and build caches to
 `<cache>/pkg/go-mod` and `<cache>/pkg/go-build`. Their `HOME`, `GOPATH`, `GOBIN`,
 and temp directories are stage-private and removed before publication.
+
+## Download a data file
+
+Set `SHA256` to the 64-digit hex digest from the publisher. For example, to keep a disk image outside the cache, run
+
+```bash
+osdk cache fetch https://downloads.example.org/v1/image.img --sha256 "$SHA256" --output image.img
+```
+
+The command prints the output path. It accepts a single file up to 4 GiB, including archives, and leaves the bytes intact. It creates no executable, shim, or tool installation. If the destination exists, osdk verifies it and refuses to overwrite different content.
+
+Public HTTPS links follow the [direct artifact rules](../tools/http-artifacts) for addresses and redirects. A standard GitHub release link may also redirect once to `release-assets.githubusercontent.com`. Start with the public release URL, never the temporary signed URL. Each request can take up to two hours.
+
+`osdk --offline cache fetch` can reuse a matching output or cached download by SHA-256. Allow space for both files on a fresh download. Trimming the cache leaves the output in place when it is stored outside the cache.
 
 ## Download-copy retention
 

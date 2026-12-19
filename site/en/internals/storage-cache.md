@@ -83,6 +83,8 @@ uv 0.8.19 introduced a shared lock on `<cache>/pkg/uv/.lock` during installation
 
 `cache prune` leaves entry selection to managed uv 0.8.19 or later. For both delegated commands, osdk resolves the validated cache path to an absolute path in its own working directory and passes it to uv through `--cache-dir` and `UV_CACHE_DIR`. Both commands ignore uv configuration files and `UV_NO_CACHE`. Native failures surface uv's diagnostics and stop cleanup. Coordination depends on other processes participating in the cache lock and on filesystem support for that lock.
 
+`cache fetch` registers the download copy by SHA-256. The caller keeps a separate output file outside the cache, with no install or CAS record.
+
 ### Downstream cache cleanup scope
 
 | Cache and default location | `cache clean` | `cache prune` | Native command and concurrency evidence |

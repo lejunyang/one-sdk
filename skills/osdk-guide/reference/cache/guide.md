@@ -2,14 +2,18 @@
 
 查看或清理共享下载缓存与下游包管理器缓存；不等同于 store GC。
 
+`cache fetch` 需要可信来源的 64 位十六进制 SHA-256 和公开 HTTPS 地址。单文件最多 4 GiB，普通链接要求同源跳转，GitHub Release 允许跳转一次到官方资源域名。目标已存在时必须校验一致。`--offline` 可用目标文件或下载缓存。目标放在缓存目录外，首次下载预留两份空间。
+
 | 子命令 | 语义 |
 | --- | --- |
+| `fetch <URL> --sha256 <HEX> --output <FILE>` | 下载普通数据文件，校验后另存，不安装或解压 |
 | `dir` | 打印共享缓存目录 |
 | `env` | 打印 uv/pip/npm 等下游缓存重定向变量 |
 | `clean` | 删除下载归档和 uv/pip 缓存，保留 CAS store 与安装 |
 | `prune` | 委托受管 uv 回收它判定未使用的条目 |
 
 ```bash
+osdk cache fetch https://downloads.example.org/v1/image.img --sha256 "$SHA256" --output image.img
 osdk cache dir
 osdk cache env
 osdk --yes cache clean

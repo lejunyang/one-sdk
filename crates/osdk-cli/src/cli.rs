@@ -1358,6 +1358,17 @@ pub enum RustToolchainCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum CacheCommand {
+    /// Fetch a SHA-256 pinned HTTPS data file without installing or executing it.
+    Fetch {
+        /// Public HTTPS URL, including GitHub release download links.
+        url: String,
+        /// Expected SHA-256 (64 hex digits).
+        #[arg(long)]
+        sha256: String,
+        /// File to keep outside the cache. Existing files must already match.
+        #[arg(short, long)]
+        output: std::path::PathBuf,
+    },
     /// Report download-cache usage and its effective retention policy.
     Status {
         #[arg(long)]
@@ -1746,6 +1757,30 @@ mod tests {
         };
         assert!(dry_run);
         assert!(global);
+    }
+
+    #[test]
+    fn cache_fetch_requires_digest_and_destination() {
+        let base = ["osdk", "cache", "fetch", "https://example.org/data.img"];
+        let digest = "a".repeat(64);
+        assert!(Cli::try_parse_from(base).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--sha256", &digest])).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--output", "data.img"])).is_err());
+        let cli = Cli::try_parse_from(base.into_iter().chain([
+            "--sha256",
+            &digest,
+            "--output",
+            "data.img",
+            "--offline",
+        ]))
+        .unwrap();
+        assert!(cli.global.offline);
+        assert!(matches!(
+            cli.command,
+            Command::Cache {
+                command: CacheCommand::Fetch { .. }
+            }
+        ));
     }
 
     #[test]

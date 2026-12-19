@@ -86,7 +86,7 @@ the backend deletes it, performs exactly one bounded refetch, and verifies the
 replacement once. It does not loop or refetch again after another mismatch;
 oversized, symlinked, and non-regular entries fail instead of being evicted.
 
-`download_bounded` rejects `Content-Length` above 4 GiB and independently
+`store_download` rejects `Content-Length` above 4 GiB and independently
 counts streamed bytes with overflow checking. It writes to a process-specific
 partial file, calls `sync_all`, and renames only on success; failure removes the
 partial file.
@@ -96,6 +96,12 @@ offline mode. This is an internal single-fetch guarantee: the verified cache
 entry is the only input to materialization, and the generic helper cannot make a
 second request. It does not mean that an online HTTP installation skips its
 initial download.
+
+### Data files
+
+[`cache fetch`](../guide/maintenance/cache) shares the size checks and streaming SHA-256 verification with `http:`. A digest mismatch discards the temporary file before publication. The digest identifies the download in `downloads/files/sha256`. A per-digest lock prevents competing writers. The cache session covers the separate verified output copy and its no-clobber publication.
+
+Only a public `https://github.com/<owner>/<repo>/releases/download/<tag>/<file>` request uses the GitHub transport. The two fixed HTTPS hosts use system DNS on port 443. Automatic redirects are disabled. Only one hop to `release-assets.githubusercontent.com` is allowed, and its query is kept out of the cache and error messages. This exception applies only to data files. Tool installs retain their original address and redirect restrictions.
 
 ## File and archive materialization
 

@@ -1265,6 +1265,8 @@ Guide: [System Package Managers](site/en/guide/system/packages.md)
 ## Scenario: inspect caches and reclaim storage
 
 ```bash
+# Set SHA256 to the trusted digest. Save a data file without installing a tool.
+osdk cache fetch https://downloads.example.org/v1/image.img --sha256 "$SHA256" --output image.img
 osdk cache dir
 osdk cache env
 osdk --yes cache clean
