@@ -830,7 +830,7 @@ error: task `linuxonly` is not available on this platform (os=linux)
 | `osdk task deps <name>` | Print the execution order, `wait_for` included |
 | `osdk task add <name> --run <cmd>` | Add or update a task in the project config |
 | `osdk task rm <name>` | Remove it from the project config |
-| `osdk task edit <name>` | Open the config in `$EDITOR` |
+| `osdk task edit <name>` | Open the config in `$EDITOR`, which may carry arguments, as in `code --wait` |
 
 `add` edits the nearest project TOML and replaces the entire `run` field.
 Repeat `--run` to supply the new steps in order. To change Windows-specific

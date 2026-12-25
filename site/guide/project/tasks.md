@@ -739,7 +739,7 @@ error: task `linuxonly` is not available on this platform (os=linux)
 | `osdk task deps <名字>` | 打印执行顺序，`wait_for` 也计入 |
 | `osdk task add <名字> --run <命令>` | 在项目配置中新增或更新任务 |
 | `osdk task rm <名字>` | 从项目配置删除 |
-| `osdk task edit <名字>` | 用 `$EDITOR` 打开配置 |
+| `osdk task edit <名字>` | 用 `$EDITOR` 打开配置，可带参数，如 `code --wait` |
 
 `add` 编辑最近的项目 TOML，并替换其中整个 `run` 字段。重复传入 `--run`，按顺序给出
 新的步骤。要修改 Windows 专用命令，请在 TOML 中编辑 `run_windows`。
