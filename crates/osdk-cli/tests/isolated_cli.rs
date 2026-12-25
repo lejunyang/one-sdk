@@ -5339,6 +5339,27 @@ fn read_only_commands_see_the_project_config_they_report_on() {
 }
 
 #[test]
+fn task_deps_lists_the_order_tasks_run_in() {
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temporary.path().join("osdk.toml"),
+        r#"[tasks]
+format = "echo format"
+lint = { run = "echo lint", wait_for = ["format"] }
+check = { run = "echo check", depends = ["lint", "format"] }
+"#,
+    )
+    .unwrap();
+    let output = run_isolated(temporary.path(), &["task", "deps", "check"]);
+    assert!(output.status.success());
+    let listed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        listed.lines().collect::<Vec<_>>(),
+        ["1. format", "2. lint", "3. check"]
+    );
+}
+
+#[test]
 fn task_add_preserves_metadata_and_execution_order() {
     let shell_path = if cfg!(windows) {
         PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))

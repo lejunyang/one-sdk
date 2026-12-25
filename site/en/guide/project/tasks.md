@@ -827,7 +827,7 @@ error: task `linuxonly` is not available on this platform (os=linux)
 | `osdk run <name> --dry-run` | Print what would run |
 | `osdk task list` | List tasks (`--hidden` includes hidden ones) |
 | `osdk task info <name>` | Show the merged definition |
-| `osdk task deps <name>` | Print the execution order |
+| `osdk task deps <name>` | Print the execution order, `wait_for` included |
 | `osdk task add <name> --run <cmd>` | Add or update a task in the project config |
 | `osdk task rm <name>` | Remove it from the project config |
 | `osdk task edit <name>` | Open the config in `$EDITOR` |

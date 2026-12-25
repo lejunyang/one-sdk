@@ -982,7 +982,8 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             println!("{}", toml::to_string_pretty(def).unwrap_or_default());
         }
         TaskCommand::Deps { task } => {
-            let order = set.execution_order(&task)?;
+            let mut order = set.execution_order(&task)?;
+            set.apply_wait_for(&mut order);
             for (index, name) in order.iter().enumerate() {
                 println!("{}. {name}", index + 1);
             }
