@@ -518,40 +518,52 @@ pub struct GlobalBinSource {
 /// non-empty. Enumerating the *expected* dirs unconditionally lets the post-run
 /// sync detect a directory that an uninstall just emptied, where a scan that
 /// only keeps non-empty dirs would see nothing.
-fn global_bin_dirs(ctx: &Ctx) -> Vec<(&'static str, std::path::PathBuf)> {
+fn global_bin_dirs(ctx: &Ctx) -> Vec<(&'static str, std::path::PathBuf, std::path::PathBuf)> {
     let mut dirs = Vec::new();
 
-    // npm places global bins at the prefix root on Windows and under bin/ on Unix.
+    // (provider, launcher directory, package installation root). Keep this
+    // single table shared by shim dispatch, reconciliation, and resolution.
     let npm_prefix = ctx.dirs.npm_global_prefix();
     #[cfg(windows)]
-    dirs.push(("npm", npm_prefix));
+    dirs.push(("npm", npm_prefix.clone(), npm_prefix));
     #[cfg(not(windows))]
-    dirs.push(("npm", npm_prefix.join("bin")));
+    dirs.push(("npm", npm_prefix.join("bin"), npm_prefix));
 
     // pnpm 11 places global bins under bin/; pnpm 9 scattered them at the home
     // root, so watch both (names dedupe because both are owned by pnpm).
     let pnpm_home = ctx.dirs.pnpm_global_home();
-    dirs.push(("pnpm", pnpm_home.join("bin")));
-    dirs.push(("pnpm", pnpm_home));
+    dirs.push(("pnpm", pnpm_home.join("bin"), pnpm_home.clone()));
+    dirs.push(("pnpm", pnpm_home.clone(), pnpm_home));
 
-    // yarn classic places global bins under <global folder>/node_modules/.bin.
+    let yarn_home = ctx.dirs.yarn_global_folder();
     dirs.push((
         "yarn",
-        ctx.dirs
-            .yarn_global_folder()
-            .join("node_modules")
-            .join(".bin"),
+        yarn_home.join("node_modules").join(".bin"),
+        yarn_home,
     ));
+    let bun_home = ctx.dirs.bun_global_home();
+    dirs.push(("bun", bun_home.join("bin"), bun_home));
+    let deno_home = ctx.dirs.deno_global_root();
+    dirs.push(("deno", deno_home.join("bin"), deno_home));
 
-    // bun places global bins under BUN_INSTALL/bin.
-    dirs.push(("bun", ctx.dirs.bun_global_home().join("bin")));
-
-    // deno places globally installed bins under DENO_INSTALL_ROOT/bin.
-    dirs.push(("deno", ctx.dirs.deno_global_root().join("bin")));
-    dirs.push(("rust", ctx.dirs.cargo_home().join("bin")));
-    dirs.push(("go", ctx.dirs.go_global_bin()));
-
+    // Native Go and Cargo applications only need their binaries; Cargo's
+    // broader home can contain registry credentials and is not an install root.
+    let rust_bin = ctx.dirs.cargo_home().join("bin");
+    dirs.push(("rust", rust_bin.clone(), rust_bin));
+    let go_bin = ctx.dirs.go_global_bin();
+    dirs.push(("go", go_bin.clone(), go_bin));
     dirs
+}
+
+/// Installation roots corresponding to a managed global launcher directory.
+pub fn global_install_roots(ctx: &Ctx, bin: &Path) -> Vec<std::path::PathBuf> {
+    global_bin_dirs(ctx)
+        .into_iter()
+        .filter(|(_, _, root)| bin.starts_with(root))
+        .map(|(_, _, root)| root)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Scan the redirected global bin directories for every package manager.
@@ -559,7 +571,7 @@ fn global_bin_dirs(ctx: &Ctx) -> Vec<(&'static str, std::path::PathBuf)> {
 /// cannot be blocked by an absent global dir.
 pub fn global_bin_sources(ctx: &Ctx) -> Vec<GlobalBinSource> {
     let mut sources = Vec::new();
-    for (owner, bin_dir) in global_bin_dirs(ctx) {
+    for (owner, bin_dir, _) in global_bin_dirs(ctx) {
         push_global_bin_source(&mut sources, owner, bin_dir);
     }
     sources
@@ -681,8 +693,8 @@ pub fn sync_owner_global_shims(
     // an uninstall that emptied a dir is still observed.
     let bin_dirs: Vec<std::path::PathBuf> = global_bin_dirs(ctx)
         .into_iter()
-        .filter(|(candidate, _)| *candidate == owner)
-        .map(|(_, dir)| dir)
+        .filter(|(candidate, _, _)| *candidate == owner)
+        .map(|(_, dir, _)| dir)
         .collect();
 
     let mut latest: Option<std::time::SystemTime> = None;

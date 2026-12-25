@@ -35,3 +35,8 @@ osdk where conda:mysql --bins
 卸载前核对 Rust 目标，请在 `where` 和 `uninstall` 中都使用实际工具链名。没有同名
 登记时，`uninstall rust@latest` 按 `stable` 在已安装登记中定位（等价工具链名如
 `stable-gnu` 也会命中），与 `where rust@latest` 查看当前选择的回退不同。
+
+
+若要查询某个可执行命令实际由哪个工具、哪个运行时提供（尤其是动态包或全局 CLI），
+用 `osdk-shim --resolve-json <命令>`，而不是从工具名猜 `osdk where` 的参数。
+该接口不执行目标程序；详见 [shim 查询](../reshim/guide.md)。

@@ -620,6 +620,7 @@ fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
 pub const SHIM_HOST_FALLBACK_ENV: &str = "OSDK_SHIM_HOST_FALLBACK";
 
 pub struct ShimHostCommand {
+    pub bin_dirs: Vec<PathBuf>,
     pub executable: PathBuf,
     /// A native Windows npm launcher is run as its JS entry through Node.
     pub script: Option<PathBuf>,
@@ -644,6 +645,24 @@ fn shim_host_exe(ctx: &Ctx, dir: &Path, name: &str, cli: Option<&Path>) -> Optio
 /// Resolve and qualify an unselected static shim. This neither participates in
 /// source precedence nor mutates installation or package-manager state.
 pub fn shim_host_command(ctx: &Ctx, tool: &str, name: &str) -> Result<Option<ShimHostCommand>> {
+    shim_host_command_inner(ctx, tool, name, true)
+}
+
+/// Inspect the fallback launcher without running its version command.
+pub fn shim_host_command_without_probes(
+    ctx: &Ctx,
+    tool: &str,
+    name: &str,
+) -> Result<Option<ShimHostCommand>> {
+    shim_host_command_inner(ctx, tool, name, false)
+}
+
+fn shim_host_command_inner(
+    ctx: &Ctx,
+    tool: &str,
+    name: &str,
+    probe: bool,
+) -> Result<Option<ShimHostCommand>> {
     let cli_name = format!("osdk{}", std::env::consts::EXE_SUFFIX);
     let cli = on_ambient_path(|dir| {
         let path = dir.join(&cli_name);
@@ -680,9 +699,12 @@ pub fn shim_host_command(ctx: &Ctx, tool: &str, name: &str) -> Result<Option<Shi
     } else {
         None
     };
-    let directories = node
+    let directories: Vec<_> = node
         .iter()
-        .map(|node| node.parent().expect("absolute node").to_path_buf());
+        .map(|node| node.parent().expect("absolute node").to_path_buf())
+        .collect();
+    let mut bin_dirs = directories.clone();
+    bin_dirs.push(bin.to_path_buf());
     let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
     restore_tool_environment(tool, &mut env);
     env.insert("PATH".into(), ambient_path_with(ctx, directories)?);
@@ -695,14 +717,22 @@ pub fn shim_host_command(ctx: &Ctx, tool: &str, name: &str) -> Result<Option<Shi
             .envs(env.clone())
             .env(SHIM_HOST_FALLBACK_ENV, "0")
     };
-    if let Some(node) = &node {
-        probe_version("node", &spec(node).arg("--version"))?;
+    if probe {
+        if let Some(node) = &node {
+            probe_version("node", &spec(node).arg("--version"))?;
+        }
     }
     let executable = if let Some(entry) = script.take() {
         let node = node.expect("only npm scripts require a launcher");
         #[cfg(windows)]
-        let entry = windows_npm_prefix_entry(ctx, &entry, &spec(&node), cli).unwrap_or(entry);
-        probe_version(tool, &spec(&node).arg(&entry).arg("--version"))?;
+        let entry = if probe {
+            windows_npm_prefix_entry(ctx, &entry, &spec(&node), cli).unwrap_or(entry)
+        } else {
+            entry
+        };
+        if probe {
+            probe_version(tool, &spec(&node).arg(&entry).arg("--version"))?;
+        }
         script = Some(entry);
         node
     } else if tool == "go" && matches!(name, "go" | "gofmt") {
@@ -712,15 +742,18 @@ pub fn shim_host_command(ctx: &Ctx, tool: &str, name: &str) -> Result<Option<Shi
             shim_host_exe(ctx, bin, "go", cli)
                 .ok_or_else(|| Error::config("gofmt on PATH requires a Go executable beside it"))?
         };
-        probe_version(tool, &spec(&go).arg("version"))?;
+        if probe {
+            probe_version(tool, &spec(&go).arg("version"))?;
+        }
         launcher
     } else {
-        if matches!((tool, name), ("node", "node") | ("npm", "npm" | "npx")) {
+        if probe && matches!((tool, name), ("node", "node") | ("npm", "npm" | "npx")) {
             probe_version(tool, &spec(&launcher).arg("--version"))?;
         }
         launcher
     };
     Ok(Some(ShimHostCommand {
+        bin_dirs,
         executable,
         script,
         env,
@@ -1012,14 +1045,42 @@ pub fn node_child_path(
     paths: Vec<PathBuf>,
     node_bins: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
+    let mut plan = node_child_path_plan(ctx, paths, node_bins);
+    if !plan.launchers.is_empty() {
+        plan.paths.insert(
+            plan.insert_at,
+            node_runtime_bin(&ctx.dirs.cache, &plan.launchers)?,
+        );
+    }
+    Ok(plan.paths)
+}
+
+/// The same PATH ordering without publishing the collision-only launcher directory.
+/// An embedding host can build an isolated replacement from `launchers` at `insert_at`.
+pub struct NodeChildPathPlan {
+    pub paths: Vec<PathBuf>,
+    pub launchers: Vec<PathBuf>,
+    pub insert_at: usize,
+}
+
+pub fn node_child_path_plan(
+    ctx: &Ctx,
+    paths: Vec<PathBuf>,
+    node_bins: &[PathBuf],
+) -> NodeChildPathPlan {
+    let unchanged = |paths| NodeChildPathPlan {
+        paths,
+        launchers: Vec::new(),
+        insert_at: 0,
+    };
     let Some(first) = paths.iter().position(|path| node_bins.contains(path)) else {
-        return Ok(paths);
+        return unchanged(paths);
     };
     if !node_bins
         .iter()
         .all(|path| path.starts_with(&ctx.dirs.installs))
     {
-        return Ok(paths);
+        return unchanged(paths);
     }
     let shared = if cfg!(windows) {
         ctx.dirs.npm_global_prefix()
@@ -1052,12 +1113,14 @@ pub fn node_child_path(
                 .find(|path| path.is_file())
         })
         .collect();
-    if !launchers.is_empty() {
-        paths.push(node_runtime_bin(&ctx.dirs.cache, &launchers)?);
-    }
+    let insert_at = paths.len();
     paths.extend(others);
     paths.extend(nodes);
-    Ok(paths)
+    NodeChildPathPlan {
+        paths,
+        launchers,
+        insert_at,
+    }
 }
 
 fn node_launcher_names(command: &str) -> impl Iterator<Item = String> + '_ {
@@ -1182,6 +1245,16 @@ pub fn runtime_environment(
     runtime_environment_inner(ctx, registry, cwd, tool, true)
 }
 
+/// Return the selected runtime's installed paths without executing a version probe.
+pub fn runtime_environment_without_probes(
+    ctx: &Ctx,
+    registry: &crate::backend::registry::Registry,
+    cwd: &Path,
+    tool: &str,
+) -> Result<RuntimeEnvironment> {
+    runtime_environment_inner(ctx, registry, cwd, tool, false)
+}
+
 fn runtime_environment_inner(
     ctx: &Ctx,
     registry: &crate::backend::registry::Registry,
@@ -1272,10 +1345,31 @@ pub fn jdk_environment(
     registry: &crate::backend::registry::Registry,
     cwd: &Path,
 ) -> Result<Option<RuntimeEnvironment>> {
+    jdk_environment_inner(ctx, registry, cwd, true)
+}
+
+/// Inspect the selected external JDK without running it.
+pub fn jdk_environment_without_probes(
+    ctx: &Ctx,
+    registry: &crate::backend::registry::Registry,
+    cwd: &Path,
+) -> Result<Option<RuntimeEnvironment>> {
+    jdk_environment_inner(ctx, registry, cwd, false)
+}
+
+fn jdk_environment_inner(
+    ctx: &Ctx,
+    registry: &crate::backend::registry::Registry,
+    cwd: &Path,
+    probe: bool,
+) -> Result<Option<RuntimeEnvironment>> {
     if enabled(ctx) {
         let java = registry.get("java")?;
-        if resolve(ctx, java.as_ref(), cwd)?.target.is_some() {
-            return runtime_environment(ctx, registry, cwd, "java").map(Some);
+        if resolve_inner(ctx, java.as_ref(), cwd, probe, true)?
+            .target
+            .is_some()
+        {
+            return runtime_environment_inner(ctx, registry, cwd, "java", probe).map(Some);
         }
     }
     Ok(crate::shim::managed_jdk_env(ctx, registry, cwd).map(|(env, paths)| (paths, env)))

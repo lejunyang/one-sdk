@@ -6,6 +6,8 @@
 //! on a synchronous hot path; dependency-fetching package-manager commands
 //! create a short-lived current-thread runtime for a fresh registry preflight.
 
+mod resolution;
+
 use std::cell::LazyCell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -49,7 +51,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
     let lang = osdk_core::i18n::detect(None, |key| std::env::var(key).ok());
     osdk_core::i18n::set_lang(lang);
     // The tool name is argv[0]'s basename (e.g. the shim named "node"), unless
@@ -66,6 +68,16 @@ fn real_main() -> i32 {
     {
         println!("osdk-shim {}", env!("CARGO_PKG_VERSION"));
         return 0;
+    }
+    let resolve_only =
+        is_direct_invocation(&args) && args.get(1).is_some_and(|arg| arg == "--resolve-json");
+    if resolve_only {
+        // This flag is reserved for direct invocation, never consumed from a normal tool shim.
+        if args.len() != 3 || !args[2].to_str().is_some_and(resolution::valid_name) {
+            eprintln!("Usage: osdk-shim --resolve-json <command>");
+            return 2;
+        }
+        args.remove(1);
     }
     let (tool_name, native_args) = parse_invocation(&args);
     let forward_args = LazyCell::new(|| {
@@ -207,7 +219,14 @@ fn real_main() -> i32 {
                 .as_ref()
                 .filter(|command| command.preferred_backend.is_none())
             {
-                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+                return exec_global_command(
+                    &ctx,
+                    &registry,
+                    &tools,
+                    command,
+                    &forward_args,
+                    resolve_only,
+                );
             }
             if let Some((request, version)) =
                 configured_dynamic_request_for_bin(&registry, &ctx, &tool_name, &dynamic_report)
@@ -233,7 +252,11 @@ fn real_main() -> i32 {
     };
 
     if system_enabled {
-        match osdk_core::execution::resolve(&ctx, backend.as_ref(), &idiomatic_probe_cwd) {
+        match if resolve_only {
+            execution::resolve_without_probes(&ctx, backend.as_ref(), &idiomatic_probe_cwd)
+        } else {
+            execution::resolve(&ctx, backend.as_ref(), &idiomatic_probe_cwd)
+        } {
             Ok(selection) => {
                 if let Some(osdk_core::execution::ExecutionTarget::System(target)) =
                     selection.target
@@ -248,6 +271,7 @@ fn real_main() -> i32 {
                                 &tools,
                                 command,
                                 &forward_args,
+                                resolve_only,
                             );
                         }
                     }
@@ -258,6 +282,7 @@ fn real_main() -> i32 {
                         target,
                         &tool_name,
                         &forward_args,
+                        resolve_only,
                     );
                 }
             }
@@ -292,13 +317,26 @@ fn real_main() -> i32 {
         Some(active) => active,
         None => {
             if let Some(command) = *npm_runtime_global {
-                return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+                return exec_global_command(
+                    &ctx,
+                    &registry,
+                    &tools,
+                    command,
+                    &forward_args,
+                    resolve_only,
+                );
             }
             if host_owner
                 .as_ref()
                 .is_some_and(|owner| owner.id() == backend.id())
             {
-                return exec_unselected_host(&ctx, backend.id(), &tool_name, native_args);
+                return exec_unselected_host(
+                    &ctx,
+                    backend.id(),
+                    &tool_name,
+                    native_args,
+                    resolve_only,
+                );
             }
             eprintln!(
                 "osdk-shim: no version of `{}` selected (set one with `osdk use {}@<version>`)",
@@ -378,7 +416,14 @@ fn real_main() -> i32 {
             // can use that same Node when the installation has no launcher.
             if backend.id() == "node" && tool_name == "corepack" {
                 if let Some(command) = *npm_runtime_global {
-                    return exec_global_command(&ctx, &registry, &tools, command, &forward_args);
+                    return exec_global_command(
+                        &ctx,
+                        &registry,
+                        &tools,
+                        command,
+                        &forward_args,
+                        resolve_only,
+                    );
                 }
             }
             eprintln!(
@@ -416,14 +461,23 @@ fn real_main() -> i32 {
     // directory the last prompt saw, so it is recomputed here rather than
     // allowed to outlive that directory. Injected before the tool's own bins so
     // those stay in front.
+    let mut jdk_bins = Vec::new();
     if osdk_core::shim::requires_external_jdk(backend.id())
         && !exec_env.contains_key("JAVA_HOME")
         && !osdk_core::shim::process_java_home_is_user_owned()
     {
-        match osdk_core::execution::jdk_environment(&ctx, &registry, &idiomatic_probe_cwd) {
+        match if resolve_only {
+            execution::jdk_environment_without_probes(&ctx, &registry, &idiomatic_probe_cwd)
+        } else {
+            execution::jdk_environment(&ctx, &registry, &idiomatic_probe_cwd)
+        } {
             Ok(Some((jdk_paths, jdk_env))) => {
                 exec_env.extend(jdk_env);
-                prepend_env_path(&mut exec_env, jdk_paths);
+                if resolve_only {
+                    jdk_bins = jdk_paths;
+                } else {
+                    prepend_env_path(&mut exec_env, jdk_paths);
+                }
             }
             Ok(None) => {}
             Err(error) => {
@@ -457,18 +511,19 @@ fn real_main() -> i32 {
         paths
     } else if osdk_core::execution::enabled(&ctx) && matches!(backend.id(), "npm" | "pnpm" | "yarn")
     {
-        let (mut node_bins, node_env) = match osdk_core::execution::runtime_environment(
-            &ctx,
-            &registry,
-            &idiomatic_probe_cwd,
-            "node",
-        ) {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                eprintln!("osdk-shim: {error}");
-                return 1;
-            }
+        let select_runtime = if resolve_only {
+            execution::runtime_environment_without_probes
+        } else {
+            execution::runtime_environment
         };
+        let (mut node_bins, node_env) =
+            match select_runtime(&ctx, &registry, &idiomatic_probe_cwd, "node") {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("osdk-shim: {error}");
+                    return 1;
+                }
+            };
         exec_env.extend(node_env);
         runtime_bins = node_bins.clone();
         node_bins.extend(bin_dirs);
@@ -519,6 +574,39 @@ fn real_main() -> i32 {
         }
         bin_dirs
     };
+    if resolve_only {
+        let root = dynamic_install
+            .as_ref()
+            .map(|install| install.install_root().to_path_buf())
+            .unwrap_or_else(|| ctx.dirs.install_path(backend.id(), &version));
+        let mut roots = vec![root];
+        if backend.id() == "rust" {
+            if let Some(linked) = osdk_core::backend::rust::RustBackend::linked_path(&ctx, &version)
+            {
+                roots.push(linked);
+            }
+        }
+        let mut plan = execution::node_child_path_plan(&ctx, child_bins, &runtime_bins);
+        if let Some(bin) = pnpm_global_bin {
+            plan.paths.insert(0, bin);
+            plan.insert_at += 1;
+        }
+        plan.paths.extend(jdk_bins);
+        return resolution::emit(
+            &ctx,
+            &tool_name,
+            backend.id(),
+            "managed",
+            Some(&version),
+            &exe,
+            alias_subcommand.into_iter().map(OsString::from).collect(),
+            plan.paths,
+            roots,
+            Some((plan.insert_at, plan.launchers)),
+            &exec_env,
+            system_enabled,
+        );
+    }
     let child_bins = match osdk_core::execution::node_child_path(&ctx, child_bins, &runtime_bins) {
         Ok(paths) => paths,
         Err(error) => {
@@ -587,14 +675,45 @@ fn real_main() -> i32 {
     }
 }
 
-fn exec_unselected_host(ctx: &Ctx, tool: &str, name: &str, args: &[OsString]) -> i32 {
+fn exec_unselected_host(
+    ctx: &Ctx,
+    tool: &str,
+    name: &str,
+    args: &[OsString],
+    resolve_only: bool,
+) -> i32 {
     let reason = if std::env::var_os(execution::SHIM_HOST_FALLBACK_ENV).as_deref()
         == Some(OsStr::new("0"))
     {
         "host PATH fallback is disabled by OSDK_SHIM_HOST_FALLBACK=0".to_string()
     } else {
-        match execution::shim_host_command(ctx, tool, name) {
+        match if resolve_only {
+            execution::shim_host_command_without_probes(ctx, tool, name)
+        } else {
+            execution::shim_host_command(ctx, tool, name)
+        } {
             Ok(Some(target)) => {
+                if resolve_only {
+                    let bins = target.bin_dirs;
+                    return resolution::emit(
+                        ctx,
+                        name,
+                        tool,
+                        "host",
+                        None,
+                        &target.executable,
+                        target
+                            .script
+                            .into_iter()
+                            .map(PathBuf::into_os_string)
+                            .collect(),
+                        bins,
+                        vec![],
+                        None,
+                        &Default::default(),
+                        true,
+                    );
+                }
                 let args = target
                     .script
                     .into_iter()
@@ -645,7 +764,46 @@ fn exec_system_target(
     mut target: osdk_core::execution::SystemTarget,
     name: &str,
     args: &[String],
+    resolve_only: bool,
 ) -> i32 {
+    if resolve_only {
+        let result = (|| -> osdk_core::error::Result<_> {
+            let (executable_name, subcommand) = routed_launcher(name, &target.tool);
+            let executable = target.command(ctx, executable_name)?;
+            let (mut bins, mut env) = if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn")
+                || matches!(name, "npm" | "npx")
+            {
+                execution::runtime_environment_without_probes(ctx, registry, cwd, "node")?
+            } else {
+                (Vec::new(), Default::default())
+            };
+            let runtime_bins = bins.clone();
+            bins.push(target.bin_dir().to_path_buf());
+            let plan = execution::node_child_path_plan(ctx, bins, &runtime_bins);
+            env.extend(target.env.clone());
+            Ok((executable, subcommand, plan, env))
+        })();
+        return match result {
+            Ok((executable, subcommand, plan, env)) => resolution::emit(
+                ctx,
+                name,
+                &target.tool,
+                "system",
+                target.version.as_deref(),
+                &executable,
+                subcommand.into_iter().map(OsString::from).collect(),
+                plan.paths,
+                vec![],
+                Some((plan.insert_at, plan.launchers)),
+                &env,
+                true,
+            ),
+            Err(error) => {
+                eprintln!("osdk-shim: {error}");
+                1
+            }
+        };
+    }
     let prepare = || -> osdk_core::error::Result<_> {
         if matches!(target.tool.as_str(), "npm" | "pnpm" | "yarn") || matches!(name, "npm" | "npx")
         {
@@ -1287,6 +1445,7 @@ fn exec_global_command(
     _tools: &std::collections::BTreeMap<String, String>,
     command: &GlobalCommand,
     forward_args: &[String],
+    resolve_only: bool,
 ) -> i32 {
     if refuse_dispatcher_target(ctx, &command.name, &command.launcher) {
         return 126;
@@ -1300,20 +1459,32 @@ fn exec_global_command(
         let mut external = None;
         if let Some(host) = host {
             let backend = registry.get(host)?;
-            match osdk_core::execution::resolve(ctx, backend.as_ref(), &cwd)?.target {
+            match (if resolve_only {
+                execution::resolve_without_probes(ctx, backend.as_ref(), &cwd)
+            } else {
+                execution::resolve(ctx, backend.as_ref(), &cwd)
+            })?
+            .target
+            {
                 Some(osdk_core::execution::ExecutionTarget::System(mut target)) => {
                     env.insert(
                         "PATH".into(),
                         osdk_core::execution::path_with(ctx, [target.bin_dir().to_path_buf()])?,
                     );
-                    target.verify(ctx, &env)?;
+                    if !resolve_only {
+                        target.verify(ctx, &env)?;
+                    }
                     bins.push(target.bin_dir().to_path_buf());
                     external = Some(target);
                 }
                 _ => {
                     let runtime_env;
-                    (runtime_bins, runtime_env) =
-                        osdk_core::execution::runtime_environment(ctx, registry, &cwd, host)?;
+                    let select_runtime = if resolve_only {
+                        execution::runtime_environment_without_probes
+                    } else {
+                        execution::runtime_environment
+                    };
+                    (runtime_bins, runtime_env) = select_runtime(ctx, registry, &cwd, host)?;
                     let executable = find_exe(&runtime_bins, host).filter(|path| {
                         #[cfg(unix)]
                         {
@@ -1338,6 +1509,18 @@ fn exec_global_command(
             }
         }
         bins.push(command.bin_dir.clone());
+        if resolve_only {
+            let plan = if host == Some("node") && external.is_none() {
+                execution::node_child_path_plan(ctx, bins, &runtime_bins)
+            } else {
+                execution::NodeChildPathPlan {
+                    paths: bins,
+                    launchers: Vec::new(),
+                    insert_at: 0,
+                }
+            };
+            return Ok((env, external, plan));
+        }
         if external.is_some() {
             env.insert("PATH".into(), osdk_core::execution::path_with(ctx, bins)?);
         } else {
@@ -1348,9 +1531,17 @@ fn exec_global_command(
             };
             prepend_env_path(&mut env, bins);
         }
-        Ok((env, external))
+        Ok((
+            env,
+            external,
+            execution::NodeChildPathPlan {
+                paths: Vec::new(),
+                launchers: Vec::new(),
+                insert_at: 0,
+            },
+        ))
     };
-    let (mut env, external) = match prepare() {
+    let (mut env, external, plan) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
             eprintln!("osdk-shim: {error}");
@@ -1360,6 +1551,27 @@ fn exec_global_command(
             return 1;
         }
     };
+    if resolve_only {
+        let roots = resolution::global_roots(ctx, &command.bin_dir);
+        let requires_verification = external.is_some() || execution::enabled(ctx);
+        if let Some(target) = &external {
+            env.extend(target.env.clone());
+        }
+        return resolution::emit(
+            ctx,
+            &command.name,
+            command.owner.id(),
+            "global",
+            None,
+            &command.launcher,
+            Vec::new(),
+            plan.paths,
+            roots,
+            Some((plan.insert_at, plan.launchers)),
+            &env,
+            requires_verification,
+        );
+    }
     if matches!(command.preferred_backend, Some("pnpm" | "yarn" | "bun")) {
         // A shared Yarn launcher has its own version, independent of Node.
         // Unknown versions keep the user's native settings.

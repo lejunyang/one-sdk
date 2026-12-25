@@ -117,3 +117,10 @@ The shared execution adapter is `package_sources.rs`; version policy is in `vers
 ### Opt-in external execution
 
 `tool_order` also accepts `system`, only when explicitly listed. Defaults and `[]` keep it disabled. The [system-tool reference](../guide/config/tool-selection#system-tools) defines supported adapters, home-before-PATH search, Windows `.exe` limits, probing and examples. External tools are absolute execution targets rather than managed versions or installations. Explicit CLI versions, managed lock replay and frozen deps retain authority. Non-frozen deps can use unpinned external tools, revalidates each run under this policy and does not write portable receipts for external paths. Dynamic package-tool runtime receipts remain managed; mixing them with system execution is rejected.
+
+
+### Shim resolution for embedding hosts
+
+Only the direct invocation `osdk-shim --resolve-json <command>` selects inspection mode; normal shim arguments are unchanged. It shares shim ownership, validated dynamic identities, global routing and the selected launcher and runtime directories. System and original-PATH fallback selection omits version probes and marks `requires_verification`; compatibility is not claimed to have been verified. Managed Node collision handling uses the same pure PATH plan as execution, reporting overrides instead of materializing the cache directory.
+
+`install_roots` identifies installation files; `bin_dirs` includes manager-selected directories rather than the caller's full PATH; `runtime_env` permits only explicit runtime location/selection variables, not arbitrary backend variables or registry credentials. Actual execution still runs registry preflight, version qualification, cache launcher materialization and global reconciliation as applicable. Inspection stops beforehand. An embedding sandbox must authorize paths and supply its own identity, writable state and execution policy.

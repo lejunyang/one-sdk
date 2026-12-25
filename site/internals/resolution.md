@@ -98,3 +98,10 @@ Conda、HTTP 分别验证解释器和制品记录，并检查损坏状态及跨 
 ### 主动启用外部工具执行
 
 `tool_order` 还接受 `system`，但必须明确列出；默认值和 `[]` 都禁用它。[系统工具参考](../guide/config/tool-selection#system-tools) 列出适配器、home 优先于 PATH、Windows 仅 `.exe` 的限制、探测及示例。外部工具是绝对执行目标，不伪装成托管版本或安装。显式 CLI 版本、托管锁重放及 frozen deps 保持权威；非 frozen deps 可使用未固定的外部工具，该策略下每次重新验证，不为外部路径写可移植 receipt。动态包工具的运行时 receipt 仍保持托管，不允许与 system 执行混用。
+
+
+### 供其他执行器使用的 shim 解析
+
+直接执行 `osdk-shim --resolve-json <命令>` 进入查询模式；普通 shim 参数保持原样。复用 shim 的归属识别、动态安装验证、全局命令路由、实际 launcher 和运行时路径决策。系统与原 PATH 回退只做无探针的选择，标记 `requires_verification`，因此不承诺原生版本兼容已经验证。托管 Node 的 PATH 冲突采用与实际执行共享的纯路径计划，查询以 override 列表代替生成缓存目录。
+
+`install_roots` 说明安装文件的位置，`bin_dirs` 仅列管理器选中的目录，不复制整个调用方 PATH；`runtime_env` 只包含明确的运行时定位变量，不输出任意后端环境或认证信息。正常执行仍做 registry preflight、版本核验、PATH 缓存入口物化和全局变更对账；查询在这些动作之前退出。沙箱集成方必须检查安装路径、自己提供登录身份与可写状态，并按自己的权限和路径策略执行。

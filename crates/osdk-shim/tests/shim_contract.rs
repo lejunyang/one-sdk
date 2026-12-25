@@ -18,6 +18,144 @@ fn shim() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_osdk-shim"))
 }
 
+fn resolve_json(root: &Path, cwd: &Path, name: &str) -> serde_json::Value {
+    let output = isolated_command(root, cwd)
+        .args(["--resolve-json", name])
+        .env("FIXTURE_PRIVATE_TOKEN", "not-for-output")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{name}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("not-for-output"));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_json_reports_managed_go_without_running_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = root.join("installs/go/1.24.1");
+    let executable = install.join("bin/go");
+    let touched = root.join("ran");
+    write_executable(
+        &executable,
+        &format!("#!/bin/sh\necho ran > '{}'\nexit 7\n", touched.display()),
+    );
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\ngo='1.24.1'\n").unwrap();
+    let info = resolve_json(root, root, "go");
+    assert_eq!(info["schema_version"], 1);
+    assert_eq!(info["selection"], "managed");
+    assert_eq!(info["backend"], "go");
+    assert_eq!(info["executable"], executable.to_str().unwrap());
+    assert!(info["install_roots"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(install)));
+    assert_eq!(info["runtime_env"]["GOROOT"], install.to_str().unwrap());
+    assert_eq!(info["argv_prefix"], serde_json::json!([]));
+    assert!(!touched.exists());
+    // The reserved flag is only for direct invocation; tools still receive their own flags.
+    use std::os::unix::process::CommandExt;
+    let ordinary = isolated_command(root, root)
+        .arg0("go")
+        .arg("--resolve-json")
+        .output()
+        .unwrap();
+    assert_eq!(ordinary.status.code(), Some(7));
+    assert!(touched.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_json_global_runtime_and_collisions_are_reported_without_creating_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let node = root.join("installs/node/24.18.1");
+    let global = root.join("data/global/npm");
+    let bin = global.join("bin");
+    let touched = root.join("executed");
+    write_executable(
+        &node.join("bin/node"),
+        &format!("#!/bin/sh\necho node > '{}'\nexit 9\n", touched.display()),
+    );
+    std::fs::write(node.join(".osdk-complete"), "").unwrap();
+    let entry = bin.join("sample-app");
+    write_executable(
+        &entry,
+        &format!("#!/usr/bin/env node\n// {}\n", touched.display()),
+    );
+    write_executable(&bin.join("node"), "#!/bin/sh\nexit 11\n");
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode='24.18.1'\n").unwrap();
+    let info = resolve_json(root, root, "sample-app");
+    assert_eq!(info["selection"], "global");
+    assert_eq!(info["executable"], entry.to_str().unwrap());
+    assert_eq!(info["bin_dirs"][0], bin.to_str().unwrap());
+    assert_eq!(info["launcher_overrides"][0]["name"], "node");
+    assert_eq!(
+        info["launcher_overrides"][0]["executable"],
+        node.join("bin/node").to_str().unwrap()
+    );
+    assert!(info["install_roots"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(global)));
+    assert!(info["install_roots"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(node)));
+    assert!(!root.join("cache/node-runtime-path").exists());
+    assert!(!touched.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_json_system_and_host_fallback_do_not_probe_the_executable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let executable = root.join("external/bin/node");
+    let log = root.join("probed");
+    write_executable(
+        &executable,
+        &format!("#!/bin/sh\necho probed > '{}'\nexit 9\n", log.display()),
+    );
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let config = root.join("config/config.toml");
+    std::fs::write(&config, "[settings.precedence]\ntool_order=['system']\n").unwrap();
+    let query = || {
+        let output = isolated_command(root, root)
+            .args(["--resolve-json", "node"])
+            .env("PATH", executable.parent().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let info = query();
+    assert_eq!(info["executable"], executable.to_str().unwrap());
+    assert_eq!(info["selection"], "system");
+    assert_eq!(info["requires_verification"], true);
+    assert!(!log.exists());
+    std::fs::remove_file(config).unwrap();
+    let info = query();
+    assert_eq!(info["selection"], "host");
+    assert!(!log.exists());
+    let unknown = isolated_command(root, root)
+        .args(["--resolve-json", "not-installed-fixture"])
+        .output()
+        .unwrap();
+    assert!(!unknown.status.success());
+    assert!(unknown.stdout.is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn system_target_shim_executes_external_node_once_and_preserves_exit() {
@@ -2875,6 +3013,19 @@ fn dynamic_npm_shim_restarts_from_global_only_canonical_root() {
         b"",
     )
     .unwrap();
+
+    let info = resolve_json(temporary.path(), &project, "fixture-cli");
+    assert_eq!(info["backend"], "npm:fixture-cli");
+    assert_eq!(info["selection"], "managed");
+    assert_eq!(
+        info["executable"],
+        global_root.join("bin/fixture-cli").to_str().unwrap()
+    );
+    assert!(info["install_roots"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(global_root)));
+    assert!(!log.exists());
 
     let output = isolated_command(temporary.path(), &project)
         .arg("fixture-cli")

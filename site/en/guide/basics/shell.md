@@ -35,6 +35,19 @@ install path; characters the OEM code page cannot express fall back to a
 With no matching version declaration, existing shims with a known tool owner can use
 [qualified executables on the original PATH](../config/tool-selection#unselected-shims).
 
+### Inspect what a shim would run
+
+For IDEs, sandboxes, or other integrations, query the launcher directly without running the command:
+
+```bash
+osdk-shim --resolve-json python
+osdk-shim --resolve-json my-cli
+```
+
+The query uses the current directory and existing installs, including the same dynamic identity, global-package and version selection rules. It does not install, update, or run version probes. JSON reports `schema_version`, `selection`, `backend`, `version`, `executable` (invocation path), `real_executable`, `argv_prefix`, `bin_dirs`, `install_roots`, `runtime_env`, and `requires_verification`. Runtime PATH collisions are represented by `launcher_overrides` and `override_insert_at`, without creating a cache launcher. A missing command returns a nonzero exit status.
+
+`requires_verification` indicates that actual execution may still qualify external versions or system selection. Inherited environment and registry credentials are not exported. Installation paths describe requirements, not permission to mount them. See [resolution internals](../../internals/resolution) for the boundary between inspection and execution.
+
 Shell activation syntax is:
 
 ```text
