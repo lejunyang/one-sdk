@@ -13043,6 +13043,125 @@ fn native_container_help_is_localized() {
     }
 }
 
+/// A complete isolated install of @antfu/ni on node 1.0.0, as npm leaves it.
+#[cfg(unix)]
+fn write_isolated_ni(root: &Path, version: &str) -> PathBuf {
+    let options = std::collections::BTreeMap::from([
+        ("__osdk_node_version".into(), "1.0.0".into()),
+        ("__osdk_npm_scope".into(), "project".into()),
+    ]);
+    let identity = osdk_core::tool::InstallIdentity::new(
+        "npm:@antfu/ni",
+        version,
+        osdk_core::platform::Platform::current().to_string(),
+        osdk_core::tool::InstallScope::Isolated,
+        &options,
+        vec![osdk_core::tool::InstallDependency {
+            kind: osdk_core::tool::InstallDependencyKind::Runtime,
+            id: "node".into(),
+            version: "1.0.0".into(),
+            identity: None,
+        }],
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let dirs = osdk_core::dirs::Dirs::resolve_from(|key| match key {
+        "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
+        "OSDK_CACHE_DIR" => Some(root.join("cache").display().to_string()),
+        "OSDK_CONFIG_DIR" => Some(root.join("config").display().to_string()),
+        "OSDK_INSTALL_DIR" => Some(root.join("installs").display().to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let install_root = osdk_core::dirs::InstallLocator::new(&dirs, identity.clone())
+        .unwrap()
+        .install_root()
+        .to_path_buf();
+    let project_root = install_root.join("project");
+    let package_root = project_root.join("node_modules/@antfu/ni");
+    let target = package_root.join("bin/ni.js");
+    write_executable(&target, "#!/bin/sh\nexit 0\n");
+    std::fs::write(
+        package_root.join("package.json"),
+        format!(r#"{{"name":"@antfu/ni","version":"{version}","bin":{{"ni":"bin/ni.js"}}}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        project_root.join("package.json"),
+        format!(
+            r#"{{"name":"osdk-dynamic-npm-tool","private":true,"dependencies":{{"@antfu/ni":"{version}"}}}}"#
+        ),
+    )
+    .unwrap();
+    // A real npm lockfile: JSON, `lockfileVersion` 2 or 3, with the tool
+    // keyed by its install path. Feeding pnpm's YAML to a file named
+    // package-lock.json makes the graph unparseable, and the install is then
+    // dropped for "invalid provider evidence" without anything saying so.
+    let lockfile = serde_json::to_string_pretty(&serde_json::json!({
+        "name": "osdk-dynamic-npm-tool",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {
+                "name": "osdk-dynamic-npm-tool",
+                "dependencies": { "@antfu/ni": version },
+            },
+            "node_modules/@antfu/ni": {
+                "version": version,
+                "resolved": format!(
+                    "https://registry.example.test/@antfu/ni/-/ni-{version}.tgz"
+                ),
+                "integrity": "sha512-fixture-integrity",
+            },
+        },
+    }))
+    .unwrap();
+    std::fs::write(project_root.join("package-lock.json"), &lockfile).unwrap();
+    let launcher = project_root.join("node_modules/.bin/ni");
+    std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &launcher).unwrap();
+    let mut manifest = osdk_core::inventory::DynamicToolManifest::from_identity(identity).unwrap();
+    manifest.bins = vec![osdk_core::inventory::DynamicToolBin {
+        name: "ni".into(),
+        path: "project/node_modules/.bin/ni".into(),
+        ..Default::default()
+    }];
+    manifest.write_atomic(&install_root).unwrap();
+    std::fs::write(
+        osdk_core::backend::npm_package::npm_receipt_path(&install_root),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "provider": "npm-package",
+            "package": "@antfu/ni",
+            "installer": "npm",
+            "node_version": "1.0.0",
+            "build_policy": "deny",
+            "graph_sha256": osdk_core::pipeline::verify::hash_bytes(
+                lockfile.as_bytes(),
+                osdk_core::pipeline::HashAlgo::Sha256,
+            ),
+            "root_integrity": "sha512-fixture-integrity",
+            // The graph's root_source is the lockfile's `resolved` URL, not
+            // the request string -- it must match what npm_graph_identity
+            // reads back out of the lockfile written above.
+            "root_source": format!(
+                "https://registry.example.test/@antfu/ni/-/ni-{version}.tgz"
+            )
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(install_root.join(".osdk-complete"), b"").unwrap();
+    install_root
+}
+
+#[cfg(unix)]
+fn write_fixture_node(root: &Path) {
+    let node_install = root.join("installs/node/1.0.0/bin/node");
+    write_executable(&node_install, "#!/bin/sh\nexit 0\n");
+    std::fs::write(root.join("installs/node/1.0.0/.osdk-complete"), b"").unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn reshim_keeps_same_dynamic_backend_across_multiple_installed_versions() {
@@ -13065,121 +13184,9 @@ fn reshim_keeps_same_dynamic_backend_across_multiple_installed_versions() {
     std::os::unix::fs::symlink(shim_bin_dir.join("osdk-shim"), data_bin.join("osdk-shim")).unwrap();
 
     for version in ["1.0.0", "1.1.0"] {
-        let options = std::collections::BTreeMap::from([
-            ("__osdk_node_version".into(), "1.0.0".into()),
-            ("__osdk_npm_scope".into(), "project".into()),
-        ]);
-        let identity = osdk_core::tool::InstallIdentity::new(
-            "npm:@antfu/ni",
-            version,
-            osdk_core::platform::Platform::current().to_string(),
-            osdk_core::tool::InstallScope::Isolated,
-            &options,
-            vec![osdk_core::tool::InstallDependency {
-                kind: osdk_core::tool::InstallDependencyKind::Runtime,
-                id: "node".into(),
-                version: "1.0.0".into(),
-                identity: None,
-            }],
-            std::collections::BTreeMap::new(),
-        )
-        .unwrap();
-        let dirs = osdk_core::dirs::Dirs::resolve_from(|key| match key {
-            "OSDK_DATA_DIR" => Some(temporary.path().join("data").display().to_string()),
-            "OSDK_CACHE_DIR" => Some(temporary.path().join("cache").display().to_string()),
-            "OSDK_CONFIG_DIR" => Some(temporary.path().join("config").display().to_string()),
-            "OSDK_INSTALL_DIR" => Some(temporary.path().join("installs").display().to_string()),
-            _ => None,
-        })
-        .unwrap();
-        let install_root = osdk_core::dirs::InstallLocator::new(&dirs, identity.clone())
-            .unwrap()
-            .install_root()
-            .to_path_buf();
-        let project_root = install_root.join("project");
-        let package_root = project_root.join("node_modules/@antfu/ni");
-        let target = package_root.join("bin/ni.js");
-        write_executable(&target, "#!/bin/sh\nexit 0\n");
-        std::fs::write(
-            package_root.join("package.json"),
-            format!(r#"{{"name":"@antfu/ni","version":"{version}","bin":{{"ni":"bin/ni.js"}}}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            project_root.join("package.json"),
-            format!(
-                r#"{{"name":"osdk-dynamic-npm-tool","private":true,"dependencies":{{"@antfu/ni":"{version}"}}}}"#
-            ),
-        )
-        .unwrap();
-        // A real npm lockfile: JSON, `lockfileVersion` 2 or 3, with the tool
-        // keyed by its install path. Feeding pnpm's YAML to a file named
-        // package-lock.json makes the graph unparseable, and the install is then
-        // dropped for "invalid provider evidence" without anything saying so.
-        let lockfile = serde_json::to_string_pretty(&serde_json::json!({
-            "name": "osdk-dynamic-npm-tool",
-            "lockfileVersion": 3,
-            "requires": true,
-            "packages": {
-                "": {
-                    "name": "osdk-dynamic-npm-tool",
-                    "dependencies": { "@antfu/ni": version },
-                },
-                "node_modules/@antfu/ni": {
-                    "version": version,
-                    "resolved": format!(
-                        "https://registry.example.test/@antfu/ni/-/ni-{version}.tgz"
-                    ),
-                    "integrity": "sha512-fixture-integrity",
-                },
-            },
-        }))
-        .unwrap();
-        std::fs::write(project_root.join("package-lock.json"), &lockfile).unwrap();
-        let launcher = project_root.join("node_modules/.bin/ni");
-        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&target, &launcher).unwrap();
-        let mut manifest =
-            osdk_core::inventory::DynamicToolManifest::from_identity(identity).unwrap();
-        manifest.bins = vec![osdk_core::inventory::DynamicToolBin {
-            name: "ni".into(),
-            path: "project/node_modules/.bin/ni".into(),
-            ..Default::default()
-        }];
-        manifest.write_atomic(&install_root).unwrap();
-        std::fs::write(
-            osdk_core::backend::npm_package::npm_receipt_path(&install_root),
-            serde_json::to_vec_pretty(&serde_json::json!({
-                "schema": 1,
-                "provider": "npm-package",
-                "package": "@antfu/ni",
-                "installer": "npm",
-                "node_version": "1.0.0",
-                "build_policy": "deny",
-                "graph_sha256": osdk_core::pipeline::verify::hash_bytes(
-                    lockfile.as_bytes(),
-                    osdk_core::pipeline::HashAlgo::Sha256,
-                ),
-                "root_integrity": "sha512-fixture-integrity",
-                // The graph's root_source is the lockfile's `resolved` URL, not
-                // the request string -- it must match what npm_graph_identity
-                // reads back out of the lockfile written above.
-                "root_source": format!(
-                    "https://registry.example.test/@antfu/ni/-/ni-{version}.tgz"
-                )
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(install_root.join(".osdk-complete"), b"").unwrap();
+        write_isolated_ni(temporary.path(), version);
     }
-    let node_install = temporary.path().join("installs/node/1.0.0/bin/node");
-    write_executable(&node_install, "#!/bin/sh\nexit 0\n");
-    std::fs::write(
-        temporary.path().join("installs/node/1.0.0/.osdk-complete"),
-        b"",
-    )
-    .unwrap();
+    write_fixture_node(temporary.path());
 
     let output = run_isolated_in_with_env(
         temporary.path(),
@@ -13207,6 +13214,147 @@ fn reshim_keeps_same_dynamic_backend_across_multiple_installed_versions() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A complete global install of @antfu/ni on node 1.0.0, as npm leaves it.
+#[cfg(unix)]
+fn write_global_ni(root: &Path, version: &str) -> PathBuf {
+    let identity = osdk_core::tool::InstallIdentity::new(
+        "npm:@antfu/ni",
+        version,
+        osdk_core::platform::Platform::current().to_string(),
+        osdk_core::tool::InstallScope::Global,
+        &std::collections::BTreeMap::new(),
+        vec![osdk_core::tool::InstallDependency {
+            kind: osdk_core::tool::InstallDependencyKind::Runtime,
+            id: "node".into(),
+            version: "1.0.0".into(),
+            identity: None,
+        }],
+        std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let installs = root.join("installs").display().to_string();
+    let dirs = osdk_core::dirs::Dirs::resolve_from(|key| match key {
+        "OSDK_DATA_DIR" => Some(root.join("data").display().to_string()),
+        "OSDK_INSTALL_DIR" => Some(installs.clone()),
+        _ => None,
+    })
+    .unwrap();
+    let install_root = osdk_core::dirs::InstallLocator::new(&dirs, identity.clone())
+        .unwrap()
+        .install_root()
+        .to_path_buf();
+    write_executable(
+        &install_root.join("bin/ni"),
+        &format!("#!/bin/sh\necho global {version}\n"),
+    );
+    let mut manifest = osdk_core::inventory::DynamicToolManifest::from_identity(identity).unwrap();
+    manifest.bins = vec![osdk_core::inventory::DynamicToolBin {
+        name: "ni".into(),
+        path: "bin/ni".into(),
+        ..Default::default()
+    }];
+    manifest.write_atomic(&install_root).unwrap();
+    // Global installs live in the prefix's own node_modules and record no lock.
+    let package = install_root.join("lib/node_modules/@antfu/ni");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        format!(r#"{{"name":"@antfu/ni","version":"{version}"}}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        install_root.join(".osdk-npm-receipt.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "provider": "npm-package",
+            "package": "@antfu/ni",
+            "installer": "npm",
+            "node_version": "1.0.0",
+            "build_policy": "deny",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(install_root.join(".osdk-complete"), b"").unwrap();
+    install_root
+}
+
+/// A plain npm uninstall removes the isolated install and nothing of the
+/// user-level one: not its selection, its files, or its command.
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_leaves_the_global_install_alone() {
+    const PIN: &str = "[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = { version = \"=1.0.0\", __osdk_node_version = \"1.0.0\" }\n";
+    for (isolated, declared, selector) in [
+        // The global version itself, another one, and the `=` spelling.
+        ("1.0.0", true, "npm:@antfu/ni@1.0.0"),
+        ("1.1.0", true, "npm:@antfu/ni@1.1.0"),
+        ("1.1.0", false, "npm:@antfu/ni@1.1.0"),
+        ("1.1.0", true, "npm:@antfu/ni@=1.1.0"),
+    ] {
+        let case = format!("{selector}, declared: {declared}");
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/config.toml"), PIN).unwrap();
+        let tools = if declared {
+            format!("[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = \"{isolated}\"\n")
+        } else {
+            String::new()
+        };
+        std::fs::write(project.join("osdk.toml"), tools).unwrap();
+        let shim = root.join("bin/osdk-shim");
+        write_executable(&shim, "#!/bin/sh\nprintf 'shim placeholder\\n'\n");
+        std::fs::create_dir_all(root.join("data/bin")).unwrap();
+        std::os::unix::fs::symlink(&shim, root.join("data/bin/osdk-shim")).unwrap();
+        write_fixture_node(root);
+        let global = write_global_ni(root, "1.0.0");
+        let local = write_isolated_ni(root, isolated);
+        let run = |directory: &Path, arguments: &[&str]| {
+            run_isolated_in_with_env(
+                root,
+                directory,
+                arguments,
+                &[
+                    ("PATH", root.join("bin").to_str().unwrap()),
+                    ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
+                ],
+            )
+        };
+        let reshim = run(root, &["reshim"]);
+        let command = root.join("data/shims/ni");
+        assert!(
+            command.exists(),
+            "{case}: {}",
+            String::from_utf8_lossy(&reshim.stderr)
+        );
+
+        let output = run(&project, &["--offline", "--yes", "uninstall", selector]);
+        assert!(
+            output.status.success(),
+            "{case}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!local.exists(), "{case}");
+        assert!(global.join("bin/ni").is_file(), "{case}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/config.toml")).unwrap(),
+            PIN,
+            "{case}"
+        );
+        assert!(command.exists(), "{case}: the global command is gone");
+
+        // Nothing isolated is left, and the global one needs to be asked for.
+        let again = run(&project, &["--offline", "--yes", "uninstall", selector]);
+        assert!(!again.status.success(), "{case}");
+        let reason = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert!(reason.contains("--global"), "{case}: {reason}");
+        assert!(global.join("bin/ni").is_file(), "{case}");
+    }
 }
 
 #[cfg(unix)]

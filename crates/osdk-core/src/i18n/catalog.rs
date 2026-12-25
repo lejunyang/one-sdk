@@ -2149,6 +2149,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.npm_installed_globally",
+        (
+            "{tool} has no isolated installation; pass --global to remove the global one",
+            "{tool} 没有隔离安装；要删除全局安装请加 --global",
+        ),
+    );
+    m.insert(
         "err.no_installed_match",
         (
             "no installed {tool} version matches `{spec}`",
