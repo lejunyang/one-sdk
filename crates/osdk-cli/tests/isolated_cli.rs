@@ -3571,6 +3571,52 @@ fn model_import_rejects_conflicting_project_state_and_non_reproducible_views() {
         .exists());
 }
 
+/// A restore script reads the exit code, so a view that lost a member must not
+/// count as rebuilt.
+#[test]
+fn rebuilding_a_view_names_the_models_it_could_not_restore() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    for name in ["base", "addon"] {
+        let input = root.join(format!("{name}.safetensors"));
+        std::fs::write(&input, name).unwrap();
+        let imported = run_isolated(
+            root,
+            &[
+                "model",
+                "import",
+                name,
+                input.to_str().unwrap(),
+                "--kind",
+                "lora",
+                "--view",
+                "comfyui",
+            ],
+        );
+        assert!(
+            imported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&imported.stderr)
+        );
+    }
+    let view = root.join("data/views/comfyui/default/loras");
+    let rebuild = || {
+        std::fs::remove_dir_all(&view).unwrap();
+        run_isolated(root, &["model", "view", "rebuild", "comfyui"])
+    };
+    assert!(rebuild().status.success());
+    assert!(view.join("base.safetensors").is_file());
+    assert!(view.join("addon.safetensors").is_file());
+
+    std::fs::remove_file(root.join("data/models/addon/current.json")).unwrap();
+    let partial = rebuild();
+    assert!(!partial.status.success());
+    let reasons = String::from_utf8_lossy(&partial.stderr).into_owned();
+    assert!(reasons.contains("addon"), "{reasons}");
+    assert!(!reasons.contains("base"), "{reasons}");
+    assert!(view.join("base.safetensors").is_file());
+}
+
 #[test]
 fn model_view_add_rejects_hf_cache_for_an_imported_local_model_without_state() {
     let temporary = tempfile::tempdir().unwrap();

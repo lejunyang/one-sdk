@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use osdk_core::model::view::{ViewEntry, ViewEntrySpec, ViewKind, ViewState, ViewStore};
 
 /// Reconcile one model's consumer views from a lock/config declaration into the
@@ -242,6 +242,7 @@ pub fn model_view(app: &App, command: ModelViewCommand) -> anyhow::Result<()> {
                 Some(k) => vec![k],
                 None => ViewKind::all().to_vec(),
             };
+            let mut missing = 0;
             for k in kinds {
                 for profile in state.profiles(k).keys().cloned().collect::<Vec<_>>() {
                     let entries = entries_for(&state, k, &profile);
@@ -250,7 +251,17 @@ pub fn model_view(app: &App, command: ModelViewCommand) -> anyhow::Result<()> {
                     for (model, report) in &reports {
                         print_render_report(model, Some(report));
                     }
+                    for entry in entries.iter().filter(|e| !reports.contains_key(&e.model)) {
+                        missing += 1;
+                        let reason = views
+                            .unavailable(&entry.model)
+                            .map_or_else(String::new, |error| error.to_string());
+                        eprintln!("[{k}/{profile}] {}: {reason}", entry.model);
+                    }
                 }
+            }
+            if missing > 0 {
+                bail!(osdk_core::t!("err.view_members_missing", count = missing));
             }
         }
         ModelViewCommand::Remove {

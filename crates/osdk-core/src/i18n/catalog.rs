@@ -376,6 +376,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     );
     m.insert("msg.uninstalled", ("uninstalled {tool}", "已卸载 {tool}"));
     m.insert(
+        "err.view_members_missing",
+        (
+            "{count} model(s) could not be restored to their view; pull or import them again, then rebuild",
+            "有 {count} 个模型没能恢复到视图里；重新拉取或导入后再重建",
+        ),
+    );
+    m.insert(
         "msg.model_env_enabled",
         (
             "enabled global {provider} model environment{mode}",

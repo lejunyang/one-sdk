@@ -298,7 +298,11 @@ osdk model use flux hf:org/flux-GGUF --include 'unet/*' --include 'vae/*' --sync
 osdk model view add comfyui flux
 osdk model view export comfyui --to extra_model_paths.yaml   # 源码版
 osdk model view path comfyui                                 # Desktop：贴这个路径
+osdk model view rebuild comfyui                              # 从本地快照重建目录
 ```
+
+`rebuild` 会还原视图里登记的每个模型。某个模型的快照缺失或读不出时，其余照常还原，命令在标准错误里
+逐个说明原因，并以非零状态退出。
 
 ## 全局模型环境
 

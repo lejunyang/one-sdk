@@ -341,7 +341,12 @@ osdk model use flux hf:org/flux-GGUF --include 'unet/*' --include 'vae/*' --sync
 osdk model view add comfyui flux
 osdk model view export comfyui --to extra_model_paths.yaml   # source edition
 osdk model view path comfyui                                 # Desktop: paste this
+osdk model view rebuild comfyui                              # recreate it from local snapshots
 ```
+
+`rebuild` restores every model registered in the view. When a snapshot is missing
+or unreadable, the others are still restored, each failure is explained on
+standard error, and the command exits non-zero.
 
 ## Global model environment
 
