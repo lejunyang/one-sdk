@@ -280,14 +280,27 @@ fn which_resolves_global_canonical_dynamic_install() {
     let info = resolve_json(temporary.path(), &project, "fixture-cli");
     assert_eq!(info["backend"], "npm:fixture-cli");
     assert_eq!(info["selection"], "managed");
+    // Validated dynamic installs canonicalize the root. macOS TempDir may
+    // use /var while the selected install correctly reports /private/var.
+    // Compare the actual filesystem identities, preserving the exact
+    // fixture binary and installation-root checks.
+    let expected_executable = dunce::canonicalize(global_root.join("bin/fixture-cli")).unwrap();
     assert_eq!(
-        info["executable"],
-        global_root.join("bin/fixture-cli").to_str().unwrap()
+        dunce::canonicalize(info["executable"].as_str().unwrap()).unwrap(),
+        expected_executable
     );
+    assert_eq!(
+        Path::new(info["real_executable"].as_str().unwrap()),
+        expected_executable
+    );
+    let expected_root = dunce::canonicalize(&global_root).unwrap();
     assert!(info["install_roots"]
         .as_array()
         .unwrap()
-        .contains(&serde_json::json!(global_root)));
+        .iter()
+        .any(|root| {
+            dunce::canonicalize(root.as_str().unwrap()).is_ok_and(|path| path == expected_root)
+        }));
     assert!(!log.exists());
 }
 
