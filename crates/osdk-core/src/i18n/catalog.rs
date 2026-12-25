@@ -731,6 +731,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "warn.lock_archive_other_arch",
+        (
+            "{tool}: only its {host} archive is known here, so {platform} is locked to the version without an archive",
+            "{tool}：这里只有它的 {host} 归档，{platform} 只锁定版本，不记录归档",
+        ),
+    );
+    m.insert(
         "warn.lock_requests_changed",
         (
             "warning: osdk.toml changed {changes} since osdk.lock was written; this install still uses the locked versions. Run `osdk lock` (or `osdk upgrade`) to re-resolve",

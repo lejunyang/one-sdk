@@ -34,7 +34,10 @@ publish new commands.
 
 `arch` can generate another architecture's lock section, but osdk has no
 download-only cross-architecture mode; actual installation rejects a Node
-artifact that cannot execute on the host.
+artifact that cannot execute on the host. The other tools of the same resolution
+go into that section too. One whose locally installed archive is built for the
+host architecture is locked to its version alone, and the target machine picks
+its own archive.
 
 Node merges version indexes from every reachable source while retaining the
 higher-ranked source's LTS metadata for duplicates. A responsive but stale

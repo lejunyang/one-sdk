@@ -223,8 +223,43 @@ pub fn merge_resolved(
     merge_resolved_with_scope(path, platform, dirs, resolved, LockScope::Project)
 }
 
+/// [`merge_resolved`] for a `target` this machine is not: a node declared with
+/// another `arch` puts the whole project under that architecture's section.
+pub fn merge_resolved_for_target(
+    path: &Path,
+    host: Platform,
+    target: Platform,
+    dirs: &osdk_core::dirs::Dirs,
+    resolved: &[(ToolRequest, ToolVersion)],
+) -> Result<()> {
+    merge_resolved_from(path, host, target, dirs, resolved, LockScope::Project)
+}
+
+/// Whether the archive was built for `host` and so cannot stand in `target`'s
+/// section. An archive that names no architecture serves both.
+fn built_for_host_only(artifact: &LockedArtifact, host: Platform, target: Platform) -> bool {
+    let name = artifact.file_name.to_ascii_lowercase();
+    let names = |arch: osdk_core::platform::Arch| {
+        [arch.node_token(), arch.go_token(), arch.llvm_token()]
+            .iter()
+            .any(|token| name.contains(token))
+    };
+    host.arch != target.arch && names(host.arch) && !names(target.arch)
+}
+
 pub fn merge_resolved_with_scope(
     path: &Path,
+    platform: Platform,
+    dirs: &osdk_core::dirs::Dirs,
+    resolved: &[(ToolRequest, ToolVersion)],
+    scope: LockScope,
+) -> Result<()> {
+    merge_resolved_from(path, platform, platform, dirs, resolved, scope)
+}
+
+fn merge_resolved_from(
+    path: &Path,
+    host: Platform,
     platform: Platform,
     dirs: &osdk_core::dirs::Dirs,
     resolved: &[(ToolRequest, ToolVersion)],
@@ -260,7 +295,24 @@ pub fn merge_resolved_with_scope(
         if npm_metadata.is_some() {
             options.remove("node_version");
         }
-        let artifact = locked_artifact_for(dirs, platform, version)?;
+        let mut artifact = locked_artifact_for(dirs, platform, version)?;
+        if artifact
+            .as_ref()
+            .is_some_and(|artifact| built_for_host_only(artifact, host, platform))
+        {
+            // The version alone still pins the tool; the machine that installs it
+            // picks its own archive.
+            eprintln!(
+                "{}",
+                osdk_core::t!(
+                    "warn.lock_archive_other_arch",
+                    tool = version.backend,
+                    host = host.arch.node_token(),
+                    platform = platform_key(platform)
+                )
+            );
+            artifact = None;
+        }
         platform_lock.tools.insert(
             request.backend.clone(),
             LockedTool {

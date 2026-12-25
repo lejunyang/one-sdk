@@ -85,7 +85,13 @@ pub async fn install(
     if update_project_lock && !installed.is_empty() {
         let path = project_lock_path(app, &cwd);
         let target_platform = crate::lockfile::platform_for_resolved(app.ctx.platform, &installed);
-        crate::lockfile::merge_resolved(&path, target_platform, &app.ctx.dirs, &installed)?;
+        crate::lockfile::merge_resolved_for_target(
+            &path,
+            app.ctx.platform,
+            target_platform,
+            &app.ctx.dirs,
+            &installed,
+        )?;
         println!("updated {}", path.display());
     }
     Ok(())
@@ -354,7 +360,13 @@ pub async fn lock(app: &mut App, tools: Vec<String>, opts: Vec<String>) -> Resul
     let cwd = std::env::current_dir()?;
     let path = project_lock_path(app, &cwd);
     let target_platform = crate::lockfile::platform_for_resolved(app.ctx.platform, &resolved);
-    crate::lockfile::merge_resolved(&path, target_platform, &app.ctx.dirs, &resolved)?;
+    crate::lockfile::merge_resolved_for_target(
+        &path,
+        app.ctx.platform,
+        target_platform,
+        &app.ctx.dirs,
+        &resolved,
+    )?;
     println!("wrote {}", path.display());
     Ok(())
 }
