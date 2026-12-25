@@ -1073,10 +1073,25 @@ pub(crate) fn global_npm_uninstall_lock_entry(
 
 pub(crate) fn refreshed_global_npm_app(app: &App) -> Result<App> {
     let cwd = std::env::current_dir()?;
+    with_config(
+        app,
+        osdk_core::config::Config::load(&app.ctx.dirs.user_config_file(), &cwd)?,
+    )
+}
+
+/// The same installation as seen from outside any project.
+pub(crate) fn user_level_app(app: &App) -> Result<App> {
+    with_config(
+        app,
+        osdk_core::config::Config::load_user(&app.ctx.dirs.user_config_file())?,
+    )
+}
+
+fn with_config(app: &App, config: osdk_core::config::Config) -> Result<App> {
     let ctx = osdk_core::backend::Ctx {
         dirs: app.ctx.dirs.clone(),
         platform: app.ctx.platform,
-        config: osdk_core::config::Config::load(&app.ctx.dirs.user_config_file(), &cwd)?,
+        config,
         client: app.ctx.client.clone(),
         cas: app.ctx.cas.clone(),
         show_progress: app.ctx.show_progress,

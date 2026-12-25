@@ -117,6 +117,9 @@ osdk reshim
 osdk reshim
 ```
 
+项目级设置只影响在该项目里新生成的命令：在一个项目里排除某个命令后 reshim，不会删掉用户级
+仍要发布的同名 shim。
+
 `osdk where --bins <tool>` 可以核对结果，它分别列出 `published`（生成 shim）与
 `withheld`（挡下）两组。
 

@@ -11503,6 +11503,55 @@ fn node_only_exec_provides_cache_for_bundled_npm() {
     assert!(stdout.lines().any(|line| line == expected));
 }
 
+/// The shim directory serves every project, so one project's exclusion must not
+/// delete the command another one runs.
+#[cfg(unix)]
+#[test]
+fn a_projects_shim_exclusion_leaves_the_command_for_the_others() {
+    const EXCLUSION: &str = "[settings.shims.tools.node]\nexclude = ['corepack']\n";
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("osdk.toml"), EXCLUSION).unwrap();
+    write_fixture_node(root);
+    write_executable(
+        &root.join("installs/node/1.0.0/bin/corepack"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let shim = root.join("bin/osdk-shim");
+    write_executable(&shim, "#!/bin/sh\nexit 0\n");
+    std::fs::create_dir_all(root.join("data/bin")).unwrap();
+    std::os::unix::fs::symlink(&shim, root.join("data/bin/osdk-shim")).unwrap();
+    let reshim = |directory: &Path| {
+        let output = run_isolated_in_with_env(
+            root,
+            directory,
+            &["reshim"],
+            &[
+                ("PATH", root.join("bin").to_str().unwrap()),
+                ("OSDK_TRUSTED_CONFIG_PATHS", project.to_str().unwrap()),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let command = root.join("data/shims/corepack");
+    reshim(root);
+    assert!(command.exists());
+    reshim(&project);
+    assert!(command.exists());
+
+    // Excluded at user level too, nothing expects it any more.
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(root.join("config/config.toml"), EXCLUSION).unwrap();
+    reshim(&project);
+    assert!(!command.exists());
+}
+
 /// `exec --tool node@X` keeps that Node authoritative for `node`, yet lets a
 /// shared npm command win over the legacy copy left inside its directory.
 #[cfg(unix)]

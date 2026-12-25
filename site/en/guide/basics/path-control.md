@@ -132,6 +132,10 @@ it with:
 osdk reshim
 ```
 
+A project-level setting only affects what is generated for that project. Excluding
+a command in one project and reshimming there does not delete the shim the user
+level still publishes.
+
 `osdk where --bins <tool>` verifies the outcome, listing `published` (shimmed) and
 `withheld` separately.
 
