@@ -2918,7 +2918,7 @@ dependencies = [
 
 [[package]]
 name = "osdk-cli"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "anyhow",
  "bzip2",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "osdk-core"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3007,7 +3007,7 @@ dependencies = [
 
 [[package]]
 name = "osdk-shim"
-version = "0.0.17"
+version = "0.0.18"
 dependencies = [
  "dunce",
  "osdk-core",
