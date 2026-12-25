@@ -144,7 +144,8 @@ silently to 6 hours.
 
 Downloads performed by osdk itself use the shared streaming pipeline rather than
 failing after one request. Regular archives retain three attempts with 400 ms and
-800 ms backoff. Model files default to six attempts with visible warnings and
+800 ms backoff. A definite refusal, such as 404 or 410 but not 408, is not
+retried; the next source is tried at once. Model files default to six attempts with visible warnings and
 1/2/4/8/8-second exponential backoff; `sources.model_download_attempts` and
 `sources.model_download_retry_base_ms` are configurable through `osdk config set`.
 `sources.model_read_timeout_ms` (default 60000) bounds the no-progress interval, so a
