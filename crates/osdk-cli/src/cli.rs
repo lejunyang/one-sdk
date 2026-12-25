@@ -274,6 +274,15 @@ pub enum Command {
         bins: bool,
     },
 
+    /// Print the executable selected for a command in the current directory.
+    Which {
+        /// Command name, e.g. node or prettier.
+        command: String,
+        /// Emit machine-readable resolution and runtime information.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Regenerate shim launchers for all installed tools.
     Reshim,
 

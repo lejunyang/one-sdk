@@ -40,9 +40,12 @@ With no matching version declaration, existing shims with a known tool owner can
 For IDEs, sandboxes, or other integrations, query the launcher directly without running the command:
 
 ```bash
-osdk-shim --resolve-json python
-osdk-shim --resolve-json my-cli
+osdk which python
+osdk which python --json
+osdk which my-cli --json
 ```
+
+The default output is the selected executable path; `--json` adds the runtime plan. `osdk where` continues to report a tool installation root.
 
 The query uses the current directory and existing installs, including the same dynamic identity, global-package and version selection rules. It does not install, update, or run version probes. JSON reports `schema_version`, `selection`, `backend`, `version`, `executable` (invocation path), `real_executable`, `argv_prefix`, `bin_dirs`, `install_roots`, `runtime_env`, and `requires_verification`. Runtime PATH collisions are represented by `launcher_overrides` and `override_insert_at`, without creating a cache launcher. A missing command returns a nonzero exit status.
 

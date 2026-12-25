@@ -66,6 +66,16 @@ fn main_inner() {
 
     init_tracing(cli.global.verbose);
 
+    // Query the same synchronous dispatcher as the shim. Avoid initializing
+    // the application, installing dependencies or creating a Tokio runtime.
+    if let Command::Which { command, json } = &cli.command {
+        std::process::exit(osdk_core::shim::dispatch::which(
+            command,
+            *json,
+            cli.global.lang.is_some(),
+        ));
+    }
+
     let overrides = GlobalOverrides {
         jobs: cli.global.jobs,
         model_jobs: cli.global.model_jobs,
@@ -397,6 +407,7 @@ async fn dispatch(app: &mut App, command: Command) -> Result<Option<ExitStatus>>
             }
         }
         Command::Where { tool, global, bins } => commands::where_cmd(app, tool, global, bins),
+        Command::Which { .. } => unreachable!("handled before application initialization"),
         Command::Reshim => commands::reshim(app),
         Command::Activate { shell } => commands::activate(app, shell),
         Command::Deactivate { shell } => commands::deactivate(shell),

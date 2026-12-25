@@ -13,6 +13,8 @@
 //!   shim named `sh` or `bash` would then need itself as its own interpreter
 //!   and recurse until the machine dies (docs/bugs/005).
 
+pub mod dispatch;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 

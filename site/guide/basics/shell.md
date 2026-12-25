@@ -33,9 +33,12 @@ UTF-8 兜底。
 集成编辑器、沙箱或其他工具时，可直接查询 launcher，不运行目标命令：
 
 ```bash
-osdk-shim --resolve-json python
-osdk-shim --resolve-json my-cli
+osdk which python
+osdk which python --json
+osdk which my-cli --json
 ```
+
+默认输出选中的可执行文件路径，`--json` 输出完整运行计划；`osdk where` 仍返回工具的安装根目录。
 
 查询使用当前目录和现有安装，遵循相同的动态安装身份、全局包和版本选择；不安装、不自动更新、不执行版本探针。JSON 包含 `schema_version`、`selection`、`backend`、`version`、`executable`（保留 launcher 路径）、`real_executable`、`argv_prefix`、`bin_dirs`、`install_roots`、`runtime_env` 以及 `requires_verification`。运行时 PATH 碰撞由 `launcher_overrides` 和 `override_insert_at` 描述，不会为查询生成缓存入口。未找到命令时返回非零退出码。
 

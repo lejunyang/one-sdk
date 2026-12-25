@@ -1137,7 +1137,8 @@ osdk doctor
 osdk doctor --verify
 osdk current
 osdk where node
-osdk-shim --resolve-json node
+osdk which node
+osdk which node --json
 osdk config path
 osdk config list
 osdk config get jobs

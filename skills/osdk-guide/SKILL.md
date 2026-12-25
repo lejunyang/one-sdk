@@ -34,7 +34,7 @@ GitHub Actions 中安装 osdk、恢复缓存并初始化项目环境时，读取
 - 清理 pip 缓存前先等 pip 安装结束。uv 的清理与等待规则见 [`cache`](reference/cache/guide.md)。
 - 动态工具使用 `npm:`、`cargo:`、`go:`、`conda:`、`pypi:`、`github:`、`http:` 前缀。
 - 无版本声明时，归属明确的已有工具 shim 默认尝试原 PATH；用 `OSDK_SHIM_HOST_FALLBACK=0` 关闭。见[设置](reference/configuration/settings.md#shim-无版本声明时回退到原-path)。
-- 外部执行器要解析 shim 而不启动目标程序，使用 `osdk-shim --resolve-json <命令>`，不要自己枚举安装目录。见 [shim 查询](reference/reshim/guide.md)。
+- 外部执行器要解析 shim 而不启动目标程序，使用 `osdk which <命令> --json`，不要自己枚举安装目录。见 [which 查询](reference/which/guide.md)。
 - CLI → 环境变量 → 项目配置 → 用户配置 → 内置默认，优先级依次降低。
 - 需要执行代码或改变字节来源的项目配置先用 `osdk trust`；安全声明不会无故要求信任。
 - `skills/` 是给外部 AI Agent 读取的内容；它不是 osdk 从 data/config 的 `plugins`
@@ -56,6 +56,7 @@ GitHub Actions 中安装 osdk、恢复缓存并初始化项目环境时，读取
 | `list-remote` / `lsr` | [reference/list-remote/guide.md](reference/list-remote/guide.md) |
 | `current` | [reference/current/guide.md](reference/current/guide.md) |
 | `where` | [reference/where/guide.md](reference/where/guide.md) |
+| `which` | [reference/which/guide.md](reference/which/guide.md) |
 | `reshim` | [reference/reshim/guide.md](reference/reshim/guide.md) |
 | `lock` | [reference/lock/guide.md](reference/lock/guide.md) |
 | `outdated` | [reference/outdated/guide.md](reference/outdated/guide.md) |

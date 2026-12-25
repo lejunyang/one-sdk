@@ -38,5 +38,5 @@ osdk where conda:mysql --bins
 
 
 若要查询某个可执行命令实际由哪个工具、哪个运行时提供（尤其是动态包或全局 CLI），
-用 `osdk-shim --resolve-json <命令>`，而不是从工具名猜 `osdk where` 的参数。
-该接口不执行目标程序；详见 [shim 查询](../reshim/guide.md)。
+用 `osdk which <命令> --json`，而不是从工具名猜 `osdk where` 的参数。
+该接口不执行目标程序；详见 [which 查询](../which/guide.md)。

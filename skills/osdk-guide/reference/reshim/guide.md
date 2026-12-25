@@ -50,7 +50,7 @@ B 的版本、策略和 bin 未变化时，后续重建 B 不会重复同一提�
 
 
 编排器或沙箱需要知道一个 shim 真正选择的安装时，使用
-`osdk-shim --resolve-json <命令>`。它按现有 shim 路由解析，不安装、不执行目标程序或版本探针。
+`osdk which <命令> --json`（见 [which](../which/guide.md)）。它按现有 shim 路由解析，不安装、不执行目标程序或版本探针。
 读取 `executable`、`argv_prefix`、`bin_dirs`、`install_roots`、`runtime_env`，
 必要时在 `override_insert_at` 位置构建只包含 `launcher_overrides` 的入口目录。
 系统候选可能标记 `requires_verification`；不要猜测安装路径，也不要把输出当成沙箱权限授权。

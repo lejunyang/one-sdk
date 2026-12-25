@@ -105,6 +105,11 @@ fn localize_subcommands(cmd: Command) -> Command {
         c.about(h("help.where.about"))
             .mut_arg("global", |a| a.help(h("help.where.flag.global")))
     })
+    .mut_subcommand("which", |c| {
+        c.about(h("help.which.about"))
+            .mut_arg("command", |a| a.help(h("help.which.arg.command")))
+            .mut_arg("json", |a| a.help(h("help.which.flag.json")))
+    })
     .mut_subcommand("reshim", |c| c.about(h("help.reshim.about")))
     .mut_subcommand("activate", |c| {
         c.about(h("help.activate.about"))

@@ -3216,6 +3216,27 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "help.which.about",
+        (
+            "Print the executable selected for a command",
+            "打印当前选中的命令可执行文件",
+        ),
+    );
+    m.insert(
+        "help.which.arg.command",
+        (
+            "Command name, e.g. node or prettier",
+            "命令名，例如 node 或 prettier",
+        ),
+    );
+    m.insert(
+        "help.which.flag.json",
+        (
+            "Emit machine-readable resolution and runtime information",
+            "输出机器可读的解析与运行时信息",
+        ),
+    );
+    m.insert(
         "help.reshim.about",
         ("Regenerate shim launchers", "重新生成 shim 启动器"),
     );

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use osdk_core::backend::Ctx;
+use crate::backend::Ctx;
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -16,7 +16,7 @@ pub fn valid_name(name: &str) -> bool {
         && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-pub use osdk_core::shim::global_install_roots as global_roots;
+pub use crate::shim::global_install_roots as global_roots;
 
 fn add_roots(ctx: &Ctx, bins: &[PathBuf], roots: &mut Vec<PathBuf>) {
     for bin in bins {
@@ -38,6 +38,7 @@ fn add_roots(ctx: &Ctx, bins: &[PathBuf], roots: &mut Vec<PathBuf>) {
 
 #[allow(clippy::too_many_arguments)]
 pub fn emit(
+    json: bool,
     ctx: &Ctx,
     name: &str,
     backend: &str,
@@ -51,6 +52,10 @@ pub fn emit(
     env: &BTreeMap<String, String>,
     requires_verification: bool,
 ) -> i32 {
+    if !json {
+        println!("{}", executable.display());
+        return 0;
+    }
     if let Some(bin) = executable.parent() {
         if !bins.iter().any(|p| p == bin) {
             bins.push(bin.to_path_buf());
@@ -85,31 +90,31 @@ pub fn emit(
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()
     else {
-        eprintln!("osdk-shim: resolution has a non-Unicode argument");
+        eprintln!("osdk which: resolution has a non-Unicode argument");
         return 1;
     };
     let real = match dunce::canonicalize(executable) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("osdk-shim: cannot resolve executable: {error}");
+            eprintln!("osdk which: cannot resolve executable: {error}");
             return 1;
         }
     };
     let (insert_at, launchers) = overrides.unwrap_or_default();
     let Some(bin_dirs) = bins.iter().map(|p| p.to_str()).collect::<Option<Vec<_>>>() else {
-        eprintln!("osdk-shim: non-Unicode runtime path");
+        eprintln!("osdk which: non-Unicode runtime path");
         return 1;
     };
     let Some(install_roots) = roots.iter().map(|p| p.to_str()).collect::<Option<Vec<_>>>() else {
-        eprintln!("osdk-shim: non-Unicode installation path");
+        eprintln!("osdk which: non-Unicode installation path");
         return 1;
     };
     let Some(executable) = executable.to_str() else {
-        eprintln!("osdk-shim: non-Unicode executable");
+        eprintln!("osdk which: non-Unicode executable");
         return 1;
     };
     let Some(real) = real.to_str() else {
-        eprintln!("osdk-shim: non-Unicode executable");
+        eprintln!("osdk which: non-Unicode executable");
         return 1;
     };
     let Some(overrides) = launchers
@@ -121,7 +126,7 @@ pub fn emit(
         })
         .collect::<Option<Vec<_>>>()
     else {
-        eprintln!("osdk-shim: non-Unicode launcher");
+        eprintln!("osdk which: non-Unicode launcher");
         return 1;
     };
     let result = serde_json::json!({

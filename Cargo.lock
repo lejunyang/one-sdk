@@ -3011,7 +3011,6 @@ version = "0.0.17"
 dependencies = [
  "dunce",
  "osdk-core",
- "serde_json",
  "tempfile",
  "tokio",
  "windows-sys 0.59.0",
