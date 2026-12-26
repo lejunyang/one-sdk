@@ -537,7 +537,7 @@ mod tests {
         let installs = td.path().join("installs");
         for directory in [installs.join("private"), cas.root().join("cd/ef")] {
             create_dir_all(&directory).unwrap();
-            set_permissions(&directory, Permissions::from_mode(0)).unwrap();
+            set_permissions(&directory, Permissions::from_mode(0o000)).unwrap();
             // A privileged process may still be able to read mode 000.
             if read_dir(&directory).is_err() {
                 assert!(cas.gc(&installs).is_err());
