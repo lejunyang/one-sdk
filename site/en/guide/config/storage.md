@@ -59,10 +59,14 @@ materializing objects into a version directory.
 | `copy` | Regular byte copy |
 | `symlink` / `sym` | Explicit symbolic links; failure does not fall back, and `auto` never selects this |
 
-On Unix, a file in an SDK archive or skill may match a stored object byte for byte
-but require different permissions. osdk makes an independent copy for that file,
-even in `hardlink` or `symlink` mode. The same script can be executable in one
-version and plain data in another.
+On Unix, osdk uses the permissions of extracted SDK files and staged skill files
+as they enter the CAS. If the bytes match an existing object but the permissions
+differ, osdk makes an independent copy, even in `hardlink` or `symlink` mode.
+
+Skill staging reads only paths and contents. It creates new files whose permissions
+depend on the process `umask`. They do not inherit the source files’ executable bits.
+For example, with a `umask` of `022`, a skill script with mode `0755` typically
+enters the CAS as `0644`.
 
 If a stored file is damaged, repair stops when reusing its permissions would
 grant extra read or write access to the replacement, or change the owner or group.

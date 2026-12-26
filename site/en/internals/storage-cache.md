@@ -101,7 +101,9 @@ check creates no files or directories for uninstalled versions.
 
 The CAS key remains the BLAKE3 hash of the bytes. On Unix, `ingest_file` tries to move a complete extracted file into place without replacing an existing object. Cross-volume ingestion and `ingest_preserve` use a unique temporary file in the destination shard. If a concurrent publisher wins, the loser verifies the winning object's hash before reusing it. Windows retains its existing rename and copy behavior.
 
-When an SDK or skill entry needs a different Unix mode, osdk copies the object into a private file in the destination directory, sets permissions through its open handle and renames it into place. Matching modes follow the configured link policy. If an old destination cannot be unlinked, tree installation stops before a copy could write through that link. Neither case calls chmod on a shared inode or through a symlink.
+`Cas::ingest_tree` reads Unix modes from extracted SDK files or staged skill files. Skill packages record only paths and contents. Staging creates new files without copying source permissions.
+
+When the incoming file and the stored object have different modes, osdk copies the object into a private file in the destination directory, sets permissions through its open handle and renames it into place. Matching modes follow the configured link policy. If an old destination cannot be unlinked, tree installation stops before a copy could write through that link. Neither case calls chmod on a shared inode or through a symlink.
 
 When ingestion finds a damaged Unix object, it locks that inode, rechecks its identity and bytes, and verifies a private replacement. The replacement retains the old ordinary permission bits for existing symlinks. Repair stops if ownership would change or the old mode would grant more read or write access than the fresh source allows. Hardlinks to the damaged inode require reinstalling the affected versions.
 

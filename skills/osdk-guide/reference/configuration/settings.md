@@ -15,7 +15,8 @@
 | `prerelease` | `never\|if-explicit\|allow` | `if-explicit` | `prerelease` / `OSDK_PRERELEASE` |
 | `override_tools_env` | bool | false | `override_tools_env` / `OSDK_OVERRIDE_TOOLS_ENV` |
 
-Unix 上的 SDK 和技能文件与存储对象内容相同、权限不同时，会按文件原权限单独复制，即使选择了 `hardlink` 或 `symlink`。
+Unix 上以 SDK 解压文件和技能暂存文件进入 CAS 时的权限为准。与已有对象内容相同、权限不同时，即使选择了 `hardlink` 或 `symlink`，也会单独复制。
+技能暂存只读取路径和内容。暂存文件的权限受 `umask` 影响，不继承源文件的执行位。
 若已有存储对象损坏，保留原权限会额外授予读写权限或改变所有者、所属组时，修复会报错。
 
 ```toml
