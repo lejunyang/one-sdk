@@ -7000,6 +7000,125 @@ fn node_archive_name(version: &str) -> String {
 }
 
 #[test]
+fn failed_force_keeps_the_previous_archive_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = root.join("installs/node/99.2.3");
+    let archive = root.join("cache/downloads/node/99.2.3/fixture.zip");
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"99.2.3\"\n").unwrap();
+    let lock = root.join("osdk.lock");
+    std::fs::write(
+        &lock,
+        format!(
+            r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "99.2.3"
+version = "99.2.3"
+[platforms.{platform}.tools.node.artifact]
+url = "http://127.0.0.1:1/fixture.zip?token=private-source"
+file_name = "fixture.zip"
+"#,
+            platform = platform_key()
+        ),
+    )
+    .unwrap();
+    let bin = if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    };
+    let write_archive = |contents: &[u8], invalid_npmrc: bool| {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        zip.start_file(
+            format!("package/{bin}"),
+            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+        )
+        .unwrap();
+        zip.write_all(contents).unwrap();
+        if invalid_npmrc {
+            let prefix = if cfg!(windows) {
+                "package"
+            } else {
+                "package/lib"
+            };
+            zip.start_file(
+                format!("{prefix}/node_modules/npm/npmrc"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(&[0xff]).unwrap();
+        }
+        zip.finish().unwrap();
+    };
+    write_archive(b"old node", false);
+    let installed = run_isolated(root, &["--offline", "install"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let snapshot = || {
+        [
+            bin,
+            ".osdk-manifest.json",
+            ".osdk-artifact.json",
+            ".osdk-complete",
+        ]
+        .map(|file| std::fs::read(install.join(file)).unwrap())
+    };
+    let old = snapshot();
+    let pinned = std::fs::read(&lock).unwrap();
+    std::fs::remove_file(&archive).unwrap();
+    for cached in [false, true] {
+        if cached {
+            std::fs::write(&archive, b"broken archive").unwrap();
+        }
+        let output = run_isolated(root, &["--offline", "install", "--force"]);
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(if cached { "zip open" } else { "cache miss" }),
+            "{error}"
+        );
+        assert!(!error.contains("private-source"), "{error}");
+        assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+        assert!(
+            install.join(".osdk-complete").is_file(),
+            "a failed replacement invalidated the previous install"
+        );
+        assert_eq!(snapshot(), old);
+        let reuse = run_isolated(root, &["--offline", "install", "node@99.2.3"]);
+        assert!(
+            reuse.status.success()
+                && String::from_utf8_lossy(&reuse.stdout).contains("already installed"),
+            "{reuse:?}"
+        );
+        if cached {
+            assert_eq!(std::fs::read(&archive).unwrap(), b"broken archive");
+        }
+    }
+    // This failure happens after publication to the final path. Node
+    // removes its candidate when post-install configuration fails.
+    write_archive(b"broken npm defaults", true);
+    let output = run_isolated(root, &["--offline", "install", "--force"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("npmrc"),
+        "{output:?}"
+    );
+    assert_eq!(snapshot(), old);
+    assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+
+    write_archive(b"new node", false);
+    let output = run_isolated(root, &["--offline", "install", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(install.join(bin)).unwrap(), b"new node");
+    let verify = run_isolated(root, &["--offline", "doctor", "--verify", "--tool", "node"]);
+    assert!(
+        verify.status.success()
+            && String::from_utf8_lossy(&verify.stdout).contains("checked 1 install(s), 0 changed"),
+        "{verify:?}"
+    );
+}
+
+#[test]
 fn lock_preserves_artifact_while_a_fixed_install_is_publishing() {
     use osdk_core::lock::FileLock;
     use osdk_core::store::manifest::Manifest;

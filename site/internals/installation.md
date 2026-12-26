@@ -38,7 +38,7 @@ lock upsert 放进同一个项目元数据事务；lock 失败会恢复配置，
 [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs) 执行以下步骤：
 
 1. 固定 backend 获取 `<tool>/<version>.lock`；动态 backend 则持有带完整身份的 lock，直到后处理、`.osdk-install.json` 发布与完成标记全部结束。
-2. 若直接调用 pipeline 且安装目录已有 `.osdk-complete`，它会提前返回；该次调用带 attestation 时会重新验证并合并证据。普通 CLI 安装通常更早在 `install_one_without_shims` 短路，只执行 `ensure_post_install`。
+2. 除固定归档的强制重装外，若直接调用 pipeline 且安装目录已有 `.osdk-complete`，它会提前返回；该次调用带 attestation 时会重新验证并合并证据。普通 CLI 安装通常更早在 `install_one_without_shims` 短路，只执行 `ensure_post_install`。
 3. 删除没有完成标记的陈旧安装目录。
 4. 检查安装计划对应的缓存文件。离线时缺少文件就报出工具、版本、文件名和联网补取方法，保留下载残片供续传。
    从 URL 截取的文件名可能带签名参数。显示文件名时隐藏查询串和片段，转义控制字符。
@@ -57,6 +57,16 @@ lock upsert 放进同一个项目元数据事务；lock 失败会恢复配置，
 `.osdk-install.json` 留出位置。发生冲突时，离线安装保留原归档并报错，在线安装按顺序尝试其余来源。
 合并验证证据前先核对已有回执记录，随后只更新回执和对应摘要，
 不重新登记安装目录中的其他文件。
+
+### 替换已安装的固定归档
+
+`install --force` 按安装路径限定本次替换。准备候选归档期间保留旧目录和完成标记。
+新树先写入同级隐藏目录，清单供存储清理识别。交换目录和回滚时持有 CAS 发布锁。
+版本锁覆盖整个替换过程，启动脚本按正式路径生成，后处理成功后才发布新完成标记并移除备份。
+
+安装失败时尝试恢复原目录。目录交换由多次重命名完成，进程被强制终止时无法保证原位恢复。
+替换到一半的旧目录可能留在该工具下的 `.osdk-reinstall-*/previous`。
+其他版本、后端写到安装目录外的内容和外部命令副作用都不在这次回滚范围内。
 
 ## 下载恢复与缓存
 

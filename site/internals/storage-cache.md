@@ -38,7 +38,7 @@ sibling stage，其中包含私有 `home`、`cargo-home`、`target` 与 `tmp` �
 归档型 backend 进入 [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs#L129)，顺序是：
 
 1. 固定 backend 获取 `installs/<tool>/.locks/<version>.lock` 的阻塞式独占进程锁；动态 backend 获取身份限定 lock，并持有到 backend-specific 收尾结束。
-2. 在锁内检查 `.osdk-complete`；已完成安装直接复用，必要时仍重新验证 attestation 并合并 receipt evidence。
+2. 在锁内检查 `.osdk-complete`。通常复用完整安装，必要时重新验证 attestation 并合并证据。固定工具用 `--force` 重装时保留旧目录，准备新归档，在版本锁内完成[替换或回滚](./installation)。
 3. 删除同版本残留的不完整安装目录。
 4. 复用或下载 `<cache>/downloads/...` 归档，验证 checksum/attestation。
 5. 解压到 `<cache>/tmp/...-<pid>`。

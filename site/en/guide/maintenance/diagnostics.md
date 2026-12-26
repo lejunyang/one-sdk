@@ -156,6 +156,13 @@ Only the versions you name are affected. Dependencies that osdk installs on your
 behalf are not forced along with them: bringing a dependency into place is not a
 reason to rebuild it.
 
+For fixed archive tools such as Node, osdk prepares the replacement first.
+A failed download, missing cache entry, checksum mismatch or extraction
+error leaves the old installation in place. Commands can be briefly
+unavailable during replacement. If post-install processing fails, osdk
+tries to restore the old directory and reports the backup location if
+that fails. It does not run every command in an archive to check it.
+
 Because installs are hardlinked into the CAS, editing an installed file also
 edits the store object behind it. osdk therefore confirms an object still hashes
 to the name it is filed under before reusing it, and discards it if not, so a

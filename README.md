@@ -1319,8 +1319,10 @@ On Unix, installing another version with the same file contents but
 different permissions preserves each version’s permissions.
 For symlink installs, keep the original absolute store path so osdk can
 check the links and their contents. Plain `install` skips existing installs.
-Use `--force` to reinstall the affected version. Only `--verify` reads every
-listed file, so ordinary diagnostics and tool startup stay fast.
+Use `--force` to reinstall the affected version. For archive tools such as
+Node, the previous install stays in place if downloading, verifying or
+extracting the archive fails. Only `--verify` reads every listed file, so
+ordinary diagnostics and tool startup stay fast.
 
 Dynamic installs are checked at each identity-specific root. Newly installed PyPI tools record an integrity baseline; reinstall older PyPI installs with `--force` to create one. Python bytecode caches are excluded.
 

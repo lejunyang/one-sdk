@@ -15,7 +15,8 @@ osdk --offline model sync qwen
 - SDK 重装需要已缓存的归档；模型可从完整快照 manifest 和经验证的 CAS 重建所记录文件，缺少这种记录时仍需模型 metadata 和下载缓存；
 - 自动 source probe 被跳过；`source test` 及 SDK 安装类命令中的 `--refresh-sources`
   会失败，`model sync` 不会刷新，本就不支持该参数的命令仍忽略它；
-- 缺少缓存时明确报错，不会偷偷联网；
+- 缺少缓存时明确报错。用 `--force` 重装 Node 这类固定归档工具时，缓存缺失或解包失败会保留原安装。
+  若缓存文件名来自项目锁，请在项目中用 `osdk --offline install --force` 按锁重装。显式点名工具会绕过锁文件；
 - 对支持通用 artifact receipt 的 backend，lock 中的 artifact URL/checksum 可支持离线
   重装；pipeline 实际重装且有 checksum 时重新校验字节，已有完整 GitHub 安装仅在 receipt
   的锁定文件名/checksum 与动态选项身份都匹配时复用；

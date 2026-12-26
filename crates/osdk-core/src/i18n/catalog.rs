@@ -2031,6 +2031,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.reinstall_target",
+        (
+            "Cannot replace a linked or non-directory install root.",
+            "安装目录是链接或非目录文件，无法替换。",
+        ),
+    );
+    m.insert(
+        "err.reinstall_restore",
+        (
+            "Could not restore installation ({error}). Previous installation retained at {path}.",
+            "恢复安装失败（{error}）。原安装保留在 {path}。",
+        ),
+    );
+    m.insert(
         "err.install_in_progress",
         (
             "Cannot record {tool}@{version} while installation is in progress. Retry after installation finishes.",

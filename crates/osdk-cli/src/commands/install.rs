@@ -1892,11 +1892,10 @@ async fn install_one_with_resolution(
                 )
             );
         }
-        if force || !link_stubs.is_empty() {
-            // The marker is what every install path trusts instead of
-            // looking at the bytes, so clearing it is what turns this
-            // into a real reinstall rather than a no-op that prints
-            // success without repairing anything.
+        let replace_archive = force && !backend.id().contains(':') && backend.id() != "rust";
+        if !replace_archive && (force || !link_stubs.is_empty()) {
+            // Dynamic identities, delegate installs and automatic zip repairs
+            // retain their existing invalidation protocol.
             if let Some(identity) = backend.dynamic_install_identity(&app.ctx, &tv)? {
                 osdk_core::pipeline::clear_dynamic_complete_marker(&app.ctx.dirs, identity).await?;
             } else {
@@ -1909,10 +1908,17 @@ async fn install_one_with_resolution(
         }
         println!("{}", t!("msg.installing", tool = tv));
         let ictx = InstallCtx { ctx: &app.ctx };
-        backend
-            .install(&ictx, &tv)
+        let install = backend.install(&ictx, &tv);
+        if replace_archive {
+            osdk_core::pipeline::reinstall_fixed(
+                app.ctx.dirs.install_path(backend.id(), &tv.version),
+                install,
+            )
             .await
-            .with_context(|| format!("installing {}", tv))?;
+        } else {
+            install.await
+        }
+        .with_context(|| format!("installing {}", tv))?;
         // The tree just changed; a later read in this same command (an install
         // followed by shim generation, say) must not see the pre-install memo.
         app.invalidate_dynamic_scan();

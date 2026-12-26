@@ -42,7 +42,7 @@ caches are shared under `<cache>/pkg/go-mod` and `<cache>/pkg/go-build`.
 Archive backends enter [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs#L129) in this order:
 
 1. Fixed backends acquire a blocking exclusive process lock at `installs/<tool>/.locks/<version>.lock`. Dynamic backends acquire an identity-qualified lock and keep it through backend-specific finalization.
-2. Under the lock, check `.osdk-complete`. A complete install is reused, although requested attestation is still reverified and receipt evidence merged.
+2. Check `.osdk-complete` under the lock. Normally osdk reuses a complete install, reverifying requested attestations and merging evidence. With `--force`, fixed tools keep the previous directory during preparation and hold the version lock through [replacement or rollback](./installation).
 3. Remove a stale partial directory for that version.
 4. Reuse or download the `<cache>/downloads/...` archive and verify checksum/attestation.
 5. Extract under `<cache>/tmp/...-<pid>`.

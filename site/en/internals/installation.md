@@ -60,7 +60,7 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs) performs these steps:
 
 1. Acquire `<tool>/<version>.lock` for a fixed backend. A dynamic backend instead holds an identity-qualified lock through post-processing, `.osdk-install.json` publication, and the completion marker.
-2. If the pipeline is invoked directly and `.osdk-complete` exists, it returns early; when that invocation carries attestation, it reverifies and merges evidence. Normal CLI install usually short-circuits earlier in `install_one_without_shims` and runs only `ensure_post_install`.
+2. If `.osdk-complete` exists, the pipeline normally returns early after reverifying any requested attestation and merging evidence. Forced replacement of a fixed archive continues to the next step. Normal CLI install usually short-circuits earlier in `install_one_without_shims` and runs only `ensure_post_install`.
 3. Remove a stale install directory that has no completion marker.
 4. Check the exact artifact-cache path. An offline miss reports the tool, version,
    filename and how to fetch it online. Partial downloads stay available for resume.
@@ -85,6 +85,20 @@ conflict and keep the archive. Online installs try the remaining sources
 in order. Merging verification evidence
 checks the previous receipt against its recorded digest and updates only
 the receipt and that digest. Other file records stay unchanged.
+
+### Replacing a completed fixed archive
+
+`install --force` scopes replacement to the target install path. The old
+directory and its marker stay in place while osdk prepares the candidate.
+The new tree sits in a hidden sibling directory with a manifest visible to
+GC. The CAS publication lock guards directory moves and rollback.
+
+The version lock covers replacement. Launchers use the final paths. Only
+after post-install succeeds does osdk publish the new marker and remove the
+backup. On failure it attempts to restore the original directory. The swap
+uses multiple renames. A process killed mid-swap can leave the old tree
+under `.osdk-reinstall-*/previous` in the tool directory. Rollback excludes
+other versions, external files and command side effects.
 
 ## Resume and caching
 
