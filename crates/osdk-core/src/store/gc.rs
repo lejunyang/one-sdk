@@ -11,9 +11,10 @@ use super::{dirlink, manifest, Cas, Manifest};
 use crate::error::{Error, Result};
 use crate::model::{SnapshotManifest, MODEL_MANIFEST_FILE};
 
-struct Object {
-    hash: String,
-    bytes: u64,
+/// A snapshot of an unreferenced object's identity and logical length.
+pub struct GcCandidate {
+    pub hash: String,
+    pub bytes: u64,
 }
 
 impl Cas {
@@ -37,7 +38,9 @@ impl Cas {
         Ok((objects.len(), bytes))
     }
 
-    fn gc_candidates(&self, roots: &[&Path]) -> Result<Vec<Object>> {
+    /// Inspect the same objects as `gc_roots` without changing any files.
+    /// Execution always rescans rather than accepting a stale preview.
+    pub fn gc_candidates(&self, roots: &[&Path]) -> Result<Vec<GcCandidate>> {
         let store = real_root(&self.root)?;
         let mut live = HashSet::new();
         for root in roots {
@@ -78,7 +81,7 @@ impl Cas {
                 {
                     let meta = entry.metadata().map_err(scan_error)?;
                     if meta.is_file() && !dirlink::is_link(&meta) {
-                        objects.push(Object {
+                        objects.push(GcCandidate {
                             hash: name.to_string(),
                             bytes: meta.len(),
                         });

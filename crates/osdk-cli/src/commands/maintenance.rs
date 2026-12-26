@@ -1,6 +1,7 @@
 //! `maintenance` command handlers (split from commands.rs).
 
 use super::*;
+use osdk_core::store::Cas;
 
 /// `osdk self ...`: operations on the osdk installation itself.
 pub async fn self_command(app: &mut App, command: crate::cli::SelfCommand) -> Result<()> {
@@ -1701,18 +1702,38 @@ pub fn untrust(app: &App, path: Option<std::path::PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// All automatic cleanup paths must protect the same manifests as prune.
-pub(super) fn gc_store(app: &App) -> Result<(usize, u64)> {
+/// Preview, explicit prune and automatic cleanup must protect the same manifests.
+fn with_store_roots<T>(
+    app: &App,
+    operation: impl FnOnce(&Cas, &[&std::path::Path]) -> osdk_core::error::Result<T>,
+) -> Result<T> {
     let dirs = &app.ctx.dirs;
-    Ok(app
-        .ctx
-        .cas
-        .gc_roots(&[&dirs.installs, &dirs.models(), &dirs.skills()])?)
+    Ok(operation(
+        &app.ctx.cas,
+        &[&dirs.installs, &dirs.models(), &dirs.skills()],
+    )?)
+}
+
+pub(super) fn gc_store(app: &App) -> Result<(usize, u64)> {
+    with_store_roots(app, Cas::gc_roots)
 }
 
 pub fn prune(app: &App, dry_run: bool) -> Result<()> {
     if dry_run {
-        println!("{}", t!("msg.prune_dry_run"));
+        const LIMIT: usize = 20;
+        let mut candidates = with_store_roots(app, Cas::gc_candidates)?;
+        let bytes: u64 = candidates.iter().map(|object| object.bytes).sum();
+        candidates.sort_unstable_by(|a, b| a.hash.cmp(&b.hash));
+        println!(
+            "{}",
+            t!("msg.prune_dry_run", count = candidates.len(), bytes = bytes)
+        );
+        for object in candidates.iter().take(LIMIT) {
+            println!("  {}  {} B", object.hash, object.bytes);
+        }
+        if candidates.len() > LIMIT {
+            println!("{}", t!("msg.prune_more", count = candidates.len() - LIMIT));
+        }
         return Ok(());
     }
     if !app.prompt.confirm(&t!("prompt.prune"))? {

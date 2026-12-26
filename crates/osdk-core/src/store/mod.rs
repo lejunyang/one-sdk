@@ -19,6 +19,7 @@ mod gc;
 pub mod link;
 pub mod manifest;
 
+pub use gc::GcCandidate;
 use link::{materialize, LinkMode};
 use manifest::{FileEntry, Manifest};
 

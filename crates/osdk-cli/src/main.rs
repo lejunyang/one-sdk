@@ -210,6 +210,8 @@ fn run(cli: Cli, overrides: GlobalOverrides) -> Result<Option<ExitStatus>> {
         // command actually reaches.
         let mut app = if excludes_project_config(&cli.command) {
             App::init_without_project_config(overrides)?
+        } else if matches!(cli.command, Command::Prune { .. }) {
+            App::init_prune(overrides)?
         } else {
             let scopes = command_scopes(&cli.command);
             if scopes.is_empty() {

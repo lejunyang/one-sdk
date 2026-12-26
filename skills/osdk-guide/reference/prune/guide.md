@@ -6,7 +6,9 @@
 osdk prune [--dry-run]
 ```
 
-`--dry-run` 仅输出演练提示。该命令不等同于：
+先用 `--dry-run` 只读预览。按哈希顺序最多列出 20 个对象及其大小，总数和逻辑字节数包括所有候选。实际释放的空间可能更少。执行 `osdk prune` 需确认，确认后会重新扫描。
+
+其他清理命令各有用途。
 
 - `osdk cache clean` 清理下载归档与受管 uv、pip 缓存。
 - `osdk cache prune` 委托受管 uv 回收未使用的 uv 缓存。用法见 [cache](../cache/guide.md)。

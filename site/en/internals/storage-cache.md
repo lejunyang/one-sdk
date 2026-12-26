@@ -149,4 +149,6 @@ the record when it removes the directory.
 
 This leaves a real race window: another process can create a reference between GC's live-set scan and deletion, and an installer can create CAS objects before writing its manifest, allowing concurrent GC to regard those objects as unreachable. Per-version and per-snapshot locks do not close that global window. Production guidance should treat concurrent `prune`/removal and installation as uncoordinated operations.
 
+Both `prune --dry-run` and cleanup use `Cas::gc_candidates`. The preview sorts by hash and prints at most 20 hashes with file lengths. Totals include all candidates. Execution runs a fresh scan.
+
 GC leaves empty shard directories in place. A failed removal stops the command with an error. Earlier removals are not rolled back.

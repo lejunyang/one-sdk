@@ -5567,6 +5567,132 @@ fn cache_env_lists_both_pnpm_store_variable_generations() {
 }
 
 #[test]
+fn prune_preview_is_read_only_bounded_and_matches_confirmed_cleanup() {
+    use osdk_core::store::{link::LinkMode, Cas};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let preview = ["prune", "--dry-run"];
+    let empty = run_isolated(root, &preview);
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("0 object(s), 0 logical bytes"));
+    for dir in ["store", "installs", "data", "cache", "config"] {
+        assert!(!root.join(dir).exists(), "dry-run created {dir}");
+    }
+
+    let cas = Cas::new(root.join("store"));
+    let source = root.join("payload");
+    let mut hashes = Vec::new();
+    for index in 0..23 {
+        std::fs::write(&source, [index, 1]).unwrap();
+        hashes.push(cas.ingest(&source).unwrap().0);
+    }
+    hashes.sort();
+    let unrelated = cas.root().join("private.tmp");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let extracted = root.join("extracted");
+    std::fs::create_dir(&extracted).unwrap();
+    let mut live = Vec::new();
+    for (dir, content) in [("installs/demo/1", "tool"), ("data/models/demo", "model")] {
+        std::fs::write(extracted.join("file"), content).unwrap();
+        let report = cas
+            .ingest_tree(&extracted, &root.join(dir), "demo", "1", LinkMode::Copy)
+            .unwrap();
+        live.push(
+            report
+                .manifest
+                .referenced_hashes()
+                .next()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    let output = run_isolated(root, &preview);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("23 object(s), 46 logical bytes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("3 more"), "{stdout}");
+    assert!(!stdout.contains("private") && !stdout.contains(&root.display().to_string()));
+    for (index, hash) in hashes.iter().enumerate() {
+        assert_eq!(
+            stdout.contains(&format!("{hash}  2 B")),
+            index < 20,
+            "{stdout}"
+        );
+        assert!(cas.has_object(hash));
+    }
+    for hash in &live {
+        assert!(!stdout.contains(hash));
+    }
+    assert!(!run_isolated(root, &["prune"]).status.success());
+    assert!(hashes.iter().all(|hash| cas.has_object(hash)));
+
+    // The actual command rescans. An object can acquire a reference since preview.
+    std::fs::write(extracted.join("file"), [0, 1]).unwrap();
+    let report = cas
+        .ingest_tree(
+            &extracted,
+            &root.join("installs/new/1"),
+            "new",
+            "1",
+            LinkMode::Copy,
+        )
+        .unwrap();
+    live.push(
+        report
+            .manifest
+            .referenced_hashes()
+            .next()
+            .unwrap()
+            .to_string(),
+    );
+    let output = run_isolated(root, &["--yes", "prune"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pruned 22 object(s), 44 B"));
+    assert!(live.iter().all(|hash| cas.has_object(hash)));
+    for hash in &hashes {
+        assert_eq!(cas.has_object(hash), live.contains(hash));
+    }
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+}
+
+#[test]
+fn prune_preview_rejects_corrupt_manifests_without_printing_private_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bad = root.join("data/models/private");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(".osdk-manifest.json"), b"{broken").unwrap();
+    for args in [["prune", "--dry-run"], ["--yes", "prune"]] {
+        let output = run_isolated(root, &args);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("corrupt manifest"), "{stderr}");
+        assert!(!stderr.contains("private") && !stderr.contains(&root.display().to_string()));
+        let output = run_isolated_in_with_env(
+            root,
+            root,
+            &args,
+            &[(
+                "OSDK_INSTALL_DIR",
+                "data/models/private/.osdk-manifest.json",
+            )],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("cannot validate osdk directories"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("private"), "{stderr}");
+    }
+}
+
+#[test]
 fn prune_keeps_objects_used_by_staged_skills() {
     use osdk_core::skills::install::{read_skill_dir, stage};
     use osdk_core::store::{hash_file, link::LinkMode, Cas};

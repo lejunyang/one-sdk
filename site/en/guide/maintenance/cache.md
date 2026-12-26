@@ -20,13 +20,15 @@ osdk prune [--dry-run]
 | `cache dir` | Print cache root, downloads, CAS, and downstream-cache root |
 | `cache env` | Print all supported downstream native-cache environment mappings |
 | `cache clean` | Remove download copies and uv/pip native caches; preserve CAS and installs |
-| `prune --dry-run` | Currently print a dry-run notice without computing or listing candidate objects |
+| `prune --dry-run` | List the first 20 object hashes and sizes in hash order, with the count and logical bytes for all candidates. Read-only |
 | `model sync --prune` | Remove retired project snapshots when no other project or view still uses them, then reclaim unreferenced CAS objects. Preserve older snapshots and snapshots kept with `--keep-snapshot` |
 | `prune` | Remove only CAS objects unused by SDK installations, model snapshots and staged skills |
 
 `cache clean` preserves CAS, installations, models and remote/source metadata. Within `<cache>/pkg`, only uv/pip are cleaned.
 Cleanup checks its targets before deletion and rejects links, invalid directories and targets that overlap persistent data.
 If a later stage fails, `cache clean` reports which earlier stages completed.
+
+Logical bytes add up the file lengths. Other hardlinks can reduce the disk space recovered. After confirmation, `osdk prune` scans again so that references added since the preview are protected.
 
 `osdk prune` leaves temporary and unrelated files alone. A scan error, corrupt manifest or overlap between the store and a manifest root stops cleanup before deletion. Wait for installations and model publication to finish before pruning.
 

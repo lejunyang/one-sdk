@@ -348,7 +348,23 @@ impl App {
     fn init_with_project_access(overrides: GlobalOverrides, access: ProjectAccess) -> Result<App> {
         let dirs = Dirs::resolve().context("resolving osdk directories")?;
         dirs.ensure().context("creating osdk directories")?;
+        Self::init_with_dirs(overrides, access, dirs)
+    }
 
+    /// Preview and execution must see the same existing roots, including on
+    /// a fresh machine. Neither needs to create directories before scanning.
+    pub fn init_prune(overrides: GlobalOverrides) -> Result<App> {
+        let dirs = Dirs::resolve().context("resolving osdk directories")?;
+        dirs.validate_roots()
+            .map_err(|_| anyhow::anyhow!("refusing store GC: cannot validate osdk directories"))?;
+        Self::init_with_dirs(overrides, ProjectAccess::ReadOnly, dirs)
+    }
+
+    fn init_with_dirs(
+        overrides: GlobalOverrides,
+        access: ProjectAccess,
+        dirs: Dirs,
+    ) -> Result<App> {
         let cwd = std::env::current_dir().context("getting current dir")?;
         if let ProjectAccess::Gated(scopes) = access {
             if let Some(project_config) = osdk_core::trust::project_config(&cwd)? {
