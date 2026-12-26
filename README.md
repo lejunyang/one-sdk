@@ -1301,7 +1301,9 @@ osdk install --force node@20.11.1
 
 `doctor --verify` checks the tool and version in the install manifest, then
 re-hashes the files it lists. It reports mismatches caused by a self-update,
-a manual edit or an incomplete restore. Plain `install` skips existing installs.
+a manual edit or an incomplete restore. If a recorded download receipt has
+changed or disappeared, `osdk lock` stops before replacing the lockfile.
+Plain `install` skips existing installs.
 Use `--force` to reinstall the affected version. Only `--verify` reads every
 listed file, so ordinary diagnostics and tool startup stay fast.
 

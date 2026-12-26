@@ -82,98 +82,56 @@ pub(crate) fn installed_artifact_receipt(
     platform: Platform,
     version: &ToolVersion,
 ) -> Result<Option<osdk_core::pipeline::ArtifactReceipt>> {
-    if !version.backend.starts_with("github:") && !version.backend.starts_with("http:") {
-        return Ok(osdk_core::pipeline::artifact_receipt(
+    if !version.backend.contains(':') {
+        return osdk_core::pipeline::checked_artifact_receipt(
             dirs,
             &version.backend,
             &version.version,
-        ));
+        )
+        .map_err(anyhow::Error::new);
     }
-    if version.backend.starts_with("http:") {
-        if osdk_core::pipeline::locked_artifact(version)?.is_some() {
-            let locator = osdk_core::backend::http::HttpBackend::install_locator_for(
+    let checked = |root: &std::path::Path| {
+        osdk_core::pipeline::checked_artifact_receipt_at(root).map_err(anyhow::Error::new)
+    };
+    if !version.backend.starts_with("github:") && !version.backend.starts_with("http:") {
+        return checked(&dirs.install_path(&version.backend, &version.version));
+    }
+    let http = version.backend.starts_with("http:");
+    let kind = if http { "HTTP" } else { "GitHub" };
+    let validate = if http {
+        osdk_core::backend::http::HttpBackend::install_candidate_is_valid
+    } else {
+        osdk_core::backend::github::github_install_candidate_is_valid_for_dirs
+    };
+    if osdk_core::pipeline::locked_artifact(version)?.is_some() {
+        let locator = if http {
+            osdk_core::backend::http::HttpBackend::install_locator_for(
                 dirs,
                 platform,
                 &version.backend,
                 version,
-            )?;
-            let root = locator.install_root();
-            if !root.exists() {
-                return Ok(None);
-            }
-            if !osdk_core::backend::http::HttpBackend::install_candidate_is_valid(
+            )?
+        } else {
+            osdk_core::backend::github::github_install_locator_for(
                 dirs,
-                root,
-                locator.identity(),
-            )? {
-                anyhow::bail!(
-                    "cannot lock {}@{} because its exact HTTP install is incomplete or invalid",
-                    version.backend,
-                    version.version
-                );
-            }
-            return Ok(osdk_core::pipeline::artifact_receipt_at(root));
-        }
-        let expected_options =
-            osdk_core::backend::dynamic::identity_options(&version.backend, &version.options)?;
-        let report = osdk_core::inventory::scan_installs(
-            &dirs.installs,
-            &osdk_core::inventory::ScanOptions::default(),
-        )?;
-        let mut candidates = Vec::new();
-        for install in report.installs {
-            let identity = &install.manifest.identity;
-            if identity.tool != version.backend
-                || identity.version != version.version
-                || identity.platform != platform.to_string()
-                || identity.scope != osdk_core::tool::InstallScope::Isolated
-                || identity.material_options != expected_options
-            {
-                continue;
-            }
-            match osdk_core::backend::http::HttpBackend::install_candidate_is_valid(
-                dirs,
-                &install.install_root,
-                identity,
-            ) {
-                Ok(true) => candidates.push(install.install_root),
-                Ok(false) => {}
-                Err(error) => return Err(anyhow::Error::new(error)),
-            }
-        }
-        return match candidates.as_slice() {
-            [] => Ok(None),
-            [root] => Ok(osdk_core::pipeline::artifact_receipt_at(root)),
-            _ => anyhow::bail!(
-                "cannot lock {}@{} because multiple complete HTTP artifact identities match; remove the unwanted variant or provide exact locked artifact metadata",
-                version.backend,
-                version.version
-            ),
+                platform,
+                &version.backend,
+                version,
+            )?
         };
-    }
-    if osdk_core::pipeline::locked_artifact(version)?.is_some() {
-        let locator = osdk_core::backend::github::github_install_locator_for(
-            dirs,
-            platform,
-            &version.backend,
-            version,
-        )?;
         let root = locator.install_root();
         if !root.exists() {
             return Ok(None);
         }
-        if !osdk_core::backend::github::github_install_candidate_is_valid_for_dirs(
-            dirs,
-            root,
-            locator.identity(),
-        )? {
+        let receipt = checked(root)?;
+        if !validate(dirs, root, locator.identity())? {
             anyhow::bail!(
-                "cannot lock {}@{} because its exact GitHub install is incomplete or invalid",
+                "cannot lock {}@{} because its exact {kind} install is incomplete or invalid",
                 version.backend,
                 version.version
             );
         }
-        return Ok(osdk_core::pipeline::artifact_receipt_at(root));
+        return Ok(receipt);
     }
 
     let expected_options =
@@ -193,21 +151,22 @@ pub(crate) fn installed_artifact_receipt(
         {
             continue;
         }
-        match osdk_core::backend::github::github_install_candidate_is_valid_for_dirs(
-            dirs,
-            &install.install_root,
-            identity,
-        ) {
-            Ok(true) => candidates.push(install.install_root),
-            Ok(false) => {}
-            Err(error) => return Err(anyhow::Error::new(error)),
+        // Check the receipt before filtering candidates. A validator can
+        // otherwise treat a missing receipt as an absent install and cause a
+        // version-only lock to replace a previously pinned artifact.
+        if !install.install_root.join(".osdk-complete").is_file() {
+            continue;
+        }
+        let receipt = checked(&install.install_root)?;
+        if validate(dirs, &install.install_root, identity)? {
+            candidates.push(receipt);
         }
     }
-    match candidates.as_slice() {
-        [] => Ok(None),
-        [root] => Ok(osdk_core::pipeline::artifact_receipt_at(root)),
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop().flatten()),
         _ => anyhow::bail!(
-            "cannot lock {}@{} because multiple complete GitHub artifact identities match; remove the unwanted variant or provide exact locked artifact metadata",
+            "cannot lock {}@{} because multiple complete {kind} artifact identities match; remove the unwanted variant or provide exact locked artifact metadata",
             version.backend,
             version.version
         ),

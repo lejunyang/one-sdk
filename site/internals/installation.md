@@ -47,7 +47,12 @@ lock upsert 放进同一个项目元数据事务；lock 失败会恢复配置，
 6. 校验计划提供或缓存持久化的 checksum；有 attestation 时验证证明及其认证 digest。`require_checksums=true` 且两者都没有时失败。
 7. 解包到 cache 下的 scratch 目录，并验证可选 subdirectory 不绝对、不含 `..`、不含平台前缀且仍位于 scratch 内。
 8. 将文件 ingest 到 BLAKE3 CAS，再按配置用 reflink、hardlink 或 copy 物化安装树。
-9. 写 `.osdk-artifact.json` receipt，最后写 `.osdk-complete`。只有最后一步完成后版本才会被列为已安装。
+9. 写 `.osdk-artifact.json`。固定工具将回执的字节摘要写入安装清单，最后才写 `.osdk-complete`。
+
+物化前检查选中目录的根层，拒绝与回执、清单或完成标记同名的归档项。动态归档还要为
+`.osdk-install.json` 留出位置。发生冲突时，离线安装保留原归档并报错，在线安装按顺序尝试其余来源。
+合并验证证据前先核对已有回执记录，随后只更新回执和对应摘要，
+不重新登记安装目录中的其他文件。
 
 ## 下载恢复与缓存
 

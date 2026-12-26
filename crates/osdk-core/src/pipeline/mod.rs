@@ -16,7 +16,10 @@ use crate::version::ToolVersion;
 
 pub mod download;
 pub mod extract;
+mod receipt;
 pub mod verify;
+use receipt::merge_artifact_evidence;
+pub use receipt::{checked_artifact_receipt, checked_artifact_receipt_at, InstallRecord};
 
 pub use extract::ArchiveKind;
 pub use verify::HashAlgo;
@@ -55,7 +58,7 @@ pub struct ArtifactReceipt {
     pub evidence: Vec<VerificationEvidence>,
 }
 
-const ARTIFACT_RECEIPT_FILE: &str = ".osdk-artifact.json";
+pub const ARTIFACT_RECEIPT_FILE: &str = ".osdk-artifact.json";
 const ARTIFACT_RECEIPT_MAX_BYTES: u64 = 64 * 1024;
 pub const LOCKED_ARTIFACT_URL_OPTION: &str = "__osdk_artifact_url";
 pub const LOCKED_ARTIFACT_FILE_OPTION: &str = "__osdk_artifact_file";
@@ -314,6 +317,7 @@ async fn run_with_attestation_inner_at(
             &archive_path,
             &scratch,
             verified_checksum,
+            locator.is_some(),
         )
         .await
         {
@@ -346,6 +350,7 @@ async fn run_with_attestation_inner_at(
                     &archive_path,
                     &scratch,
                     verified_checksum,
+                    locator.is_some(),
                 )
                 .await
             }
@@ -357,7 +362,7 @@ async fn run_with_attestation_inner_at(
                 }
                 Err(error) => {
                     tracing::warn!(
-                        url = %url,
+                        file = %diagnostic_filename(&plan.file_name),
                         attempt = index + 1,
                         total = plan.urls.len(),
                         "{}",
@@ -406,23 +411,23 @@ async fn run_with_attestation_inner_at(
     let _ = std::fs::remove_dir_all(&scratch);
 
     // 3. Finalize.
-    write_artifact_receipt(
-        &install_dir,
-        &ArtifactReceipt {
-            url: selected_url,
-            file_name: plan.file_name.clone(),
-            checksum: verified_checksum.map(format_checksum).or_else(|| {
-                verification
-                    .authenticated_checksum
-                    .as_ref()
-                    .map(format_checksum)
-            }),
-            evidence: verification.evidence,
-        },
-    )?;
+    let receipt = ArtifactReceipt {
+        url: selected_url,
+        file_name: plan.file_name.clone(),
+        checksum: verified_checksum.map(format_checksum).or_else(|| {
+            verification
+                .authenticated_checksum
+                .as_ref()
+                .map(format_checksum)
+        }),
+        evidence: verification.evidence,
+    };
     if mark_complete {
+        receipt::publish(&install_dir, report.manifest, &receipt)?;
         std::fs::write(install_dir.join(COMPLETE_MARKER), b"")
             .map_err(|e| Error::io(install_dir.join(COMPLETE_MARKER), e))?;
+    } else {
+        write_artifact_receipt(&install_dir, &receipt)?;
     }
 
     tracing::debug!(
@@ -443,6 +448,7 @@ async fn prepare_archive_candidate(
     archive_path: &Path,
     scratch: &Path,
     expected_checksum: Option<&Checksum>,
+    dynamic: bool,
 ) -> Result<ArtifactVerification> {
     let name = format!(
         "{}@{} ({})",
@@ -478,9 +484,13 @@ async fn prepare_archive_candidate(
             && verification.authenticated_checksum.is_none();
         return Err(offline_extraction_error(error, &name, can_refresh));
     }
-    if let Some(subdir) = plan.subdir.as_deref() {
-        safe_subdir(scratch, subdir)?;
-    }
+    let root = match plan.subdir.as_deref() {
+        Some(subdir) => safe_subdir(scratch, subdir)?,
+        None => scratch.to_path_buf(),
+    };
+    // A conflicting archive cannot be materialized. Reject it before
+    // publishing cache metadata so a usable mirror can still be selected.
+    receipt::check_root(&root, dynamic)?;
     Ok(verification)
 }
 
@@ -972,27 +982,6 @@ fn write_artifact_receipt(install_dir: &std::path::Path, receipt: &ArtifactRecei
     std::fs::write(&path, bytes).map_err(|error| Error::io(path, error))
 }
 
-fn merge_artifact_evidence(
-    install_dir: &std::path::Path,
-    evidence: Option<VerificationEvidence>,
-) -> Result<()> {
-    let Some(evidence) = evidence else {
-        return Ok(());
-    };
-    let path = install_dir.join(ARTIFACT_RECEIPT_FILE);
-    let mut receipt = artifact_receipt_at(install_dir).ok_or_else(|| {
-        Error::other(format!(
-            "artifact receipt is missing or invalid at {}",
-            path.display()
-        ))
-    })?;
-    if !receipt.evidence.contains(&evidence) {
-        receipt.evidence.push(evidence);
-        write_artifact_receipt(install_dir, &receipt)?;
-    }
-    Ok(())
-}
-
 pub fn artifact_cache_path(
     dirs: &Dirs,
     tool: &str,
@@ -1136,15 +1125,17 @@ mod tests {
     use std::net::TcpListener;
 
     fn tar_gz_bytes(contents: &[u8]) -> Vec<u8> {
+        tar_gz_entry("package/bin/tool", contents)
+    }
+
+    fn tar_gz_entry(name: &str, contents: &[u8]) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);
         let mut header = tar::Header::new_gnu();
         header.set_size(contents.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
-        builder
-            .append_data(&mut header, "package/bin/tool", contents)
-            .unwrap();
+        builder.append_data(&mut header, name, contents).unwrap();
         let encoder = builder.into_inner().unwrap();
         encoder.finish().unwrap()
     }
@@ -1187,6 +1178,21 @@ mod tests {
             _ => None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn receipt_read_never_waits_on_its_own_install_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(&temp);
+        let path = install_lock_path(&dirs, "fixture", "1");
+        let read = || checked_artifact_receipt(&dirs, "fixture", "1");
+        let publisher = FileLock::acquire(&path).unwrap();
+        assert!(read().is_err());
+        drop(publisher);
+        assert_eq!(read().unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().is_err());
     }
 
     #[tokio::test]
@@ -1241,9 +1247,12 @@ mod tests {
 
     #[tokio::test]
     async fn archive_falls_back_when_a_source_serves_an_invalid_archive() {
-        let (urls, server) =
-            serve_candidate_bodies(vec![b"not an archive".to_vec(), tar_gz_bytes(b"extracted")]);
-        let successful_url = urls[1].clone();
+        let (urls, server) = serve_candidate_bodies(vec![
+            b"not an archive".to_vec(),
+            tar_gz_entry("package/.osdk-manifest.json", b"conflict"),
+            tar_gz_bytes(b"extracted"),
+        ]);
+        let successful_url = urls[2].clone();
         let temp = tempfile::tempdir().unwrap();
         let dirs = test_dirs(&temp);
         dirs.ensure().unwrap();
@@ -1268,6 +1277,19 @@ mod tests {
             offline: false,
             require_checksums: false,
         };
+
+        let cache = artifact_cache_path(&dirs, &plan.tool, &plan.version, &plan.file_name).unwrap();
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let conflict = tar_gz_entry("package/.osdk-artifact.json", b"conflict");
+        std::fs::write(&cache, &conflict).unwrap();
+        let offline = PipelineCtx {
+            offline: true,
+            ..ctx
+        };
+        let error = run(&plan, &offline).await.unwrap_err();
+        assert!(error.to_string().contains(ARTIFACT_RECEIPT_FILE));
+        assert_eq!(std::fs::read(&cache).unwrap(), conflict);
+        assert!(!is_installed(&dirs, &plan.tool, &plan.version));
 
         let install = run(&plan, &ctx).await.unwrap();
         server.join().unwrap();

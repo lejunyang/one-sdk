@@ -20,7 +20,8 @@ osdk doctor --verify --tool node
 按报告中的安装名和版本运行 `osdk install --force <tool>@<version>` 重建，别用清单里的错误值。
 目录被普通文件替换时，清单中的子文件会报缺失，已登记的目录会报类型变化。
 读取清单列出的文件时，权限不足等错误会中断校验。未登记的新增文件不计入变化。
-只运行 reshim 无法修复漂移。
+只运行 reshim 无法修复漂移。清单已登记的 `.osdk-artifact.json` 也会核对。
+旧安装若未登记回执，即使报告没有变化也无法确认回执内容。
 `symlink extracted as a plain file`
 是 osdk 0.0.9 及更早版本把 zip 符号链接解压成普通文件的遗留（需下载缓存中仍有原归档才能检出）；
 普通 `osdk install` 遇到这种安装也会自动重装。代理诊断会

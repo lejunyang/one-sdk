@@ -359,6 +359,13 @@ archive 子目录和 attestation evidence。无参数安装会恢复其 backend 
 身份；npm 工具改用上文的 metadata-only npm 子表，不使用通用 artifact receipt。
 对 Rust 浮动 channel，这个结果仍是 channel 名而非不可变版本。
 
+如果同一版本的归档工具正在安装，`osdk lock` 会保留原锁文件，提示安装结束后重试。
+尚未安装的工具仍可只锁定版本。
+
+写锁前，osdk 会按安装清单核对已登记的本地下载回执。回执缺失、不可读或有改动时，
+写入会停止，保留原锁文件。用 `osdk doctor --verify` 找到对应版本，运行
+`osdk install --force 工具名@版本` 后再锁定。旧安装没有登记回执时仍按原有方式写锁。
+
 当安装目录缺失或不完整、pipeline 实际执行重装时，lock 中存在的 checksum 会对下载或
 缓存字节重新计算并比较；启用 attestation 时，lock evidence 只是审计记录，仍需缓存或
 在线取得的证明 bundle。若 lock 没有 digest/evidence 且 `require_checksums=false`，安装仍

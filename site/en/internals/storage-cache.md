@@ -58,6 +58,19 @@ identity in `.osdk-install.json` validated against its path, since the root
 directory name is a fingerprint. File checks still use the installed tool's
 rules after a mismatch. Unlisted files do not count as drift.
 
+When writing a lockfile, osdk opens an existing fixed-tool version lock
+read-only and tries to hold a shared lock while reading the receipt.
+An active exclusive installer lock causes an immediate error. If a version
+lock first appears during the read, osdk discards that result too. This
+check creates no files or directories for uninstalled versions.
+
+For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
+digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
+has no CAS object. In-place manifests can track the same file in `files`.
+Verification and lock writes use the existing record, with no backfill
+from the current receipt. Comparing two local files cannot establish origin
+if both have been rewritten.
+
 ## CAS writes and materialization
 
 Each regular file is addressed by its BLAKE3 content hash under a two-level fan-out path. SDK `ingest_file` first tries to rename the extracted source to the final object. Across filesystems it copies to `.tmp` and then renames. Concurrent ingests rely on final-object existence and rename races rather than per-object locks. One implementation detail is that the SDK path shares the `<hash>.tmp` name: a failed final rename is ignored, and if no winner actually produced the object, the code proceeds until materialization reports a missing object or I/O failure rather than returning a dedicated ingest-race error.

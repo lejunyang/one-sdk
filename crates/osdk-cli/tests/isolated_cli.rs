@@ -6656,6 +6656,157 @@ fn node_archive_name(version: &str) -> String {
 }
 
 #[test]
+fn lock_preserves_artifact_while_a_fixed_install_is_publishing() {
+    use osdk_core::lock::FileLock;
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lock = root.join("osdk.lock");
+    let node = root.join("installs/node");
+    let install = node.join("99.2.3");
+    let version_lock = node.join(".locks/99.2.3.lock");
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"99.2.3\"\n").unwrap();
+    let run = || run_isolated(root, &["--offline", "lock"]);
+
+    // Resolving a version with no installation must not create install locks.
+    let absent = run();
+    assert!(absent.status.success(), "{absent:?}");
+    assert!(!node.join(".locks").exists());
+    assert!(!std::fs::read_to_string(&lock)
+        .unwrap()
+        .contains(".artifact]"));
+    let pinned = format!(
+        r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "99.2.3"
+version = "99.2.3"
+[platforms.{platform}.tools.node.artifact]
+url = "http://127.0.0.1:1/fixture.zip"
+file_name = "fixture.zip"
+"#,
+        platform = platform_key()
+    );
+    std::fs::write(&lock, &pinned).unwrap();
+    let publisher = FileLock::acquire(&version_lock).unwrap();
+    std::fs::create_dir_all(&install).unwrap();
+    Manifest::new("node", "99.2.3", "auto")
+        .save(&install)
+        .unwrap();
+    let busy = run();
+    assert!(!busy.status.success(), "{busy:?}");
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("installation is in progress"),
+        "{busy:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), pinned);
+
+    // A leftover lock file alone is normal, including for old installs
+    // with no recorded receipt.
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    drop(publisher);
+    assert!(version_lock.is_file());
+    let complete = run();
+    assert!(complete.status.success(), "{complete:?}");
+    assert!(!std::fs::read_to_string(&lock)
+        .unwrap()
+        .contains(".artifact]"));
+}
+
+#[test]
+fn offline_node_archive_receipt_is_checked_before_lock_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let version = "99.2.3";
+    let lock = root.join("osdk.lock");
+    let install = root.join("installs/node").join(version);
+    let cache = root.join("cache/downloads/node").join(version);
+    let receipt = install.join(".osdk-artifact.json");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(
+        root.join("osdk.toml"),
+        format!("[tools]\nnode = \"{version}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &lock,
+        format!(
+            r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "{version}"
+version = "{version}"
+[platforms.{platform}.tools.node.artifact]
+url = "http://127.0.0.1:1/fixture.zip"
+file_name = "fixture.zip"
+"#,
+            platform = platform_key()
+        ),
+    )
+    .unwrap();
+    {
+        let mut zip =
+            zip::ZipWriter::new(std::fs::File::create(cache.join("fixture.zip")).unwrap());
+        let (binary, npm) = if cfg!(windows) {
+            ("node.exe", "node_modules/npm/package.json")
+        } else {
+            ("bin/node", "lib/node_modules/npm/package.json")
+        };
+        for name in [binary, npm] {
+            zip.start_file(
+                format!("node/{name}"),
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .unwrap();
+            zip.write_all(b"{}").unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let installed = run_isolated(root, &["--offline", "install"]);
+    assert!(installed.status.success(), "{installed:?}");
+    std::fs::remove_dir_all(&cache).unwrap();
+    let verify = || {
+        let output = run_isolated(root, &["--offline", "doctor", "--verify", "--tool", "node"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(verify().contains("checked 1 install(s), 0 changed"));
+    let locked = run_isolated(root, &["--offline", "lock"]);
+    assert!(locked.status.success(), "{locked:?}");
+    let good = std::fs::read_to_string(&lock).unwrap();
+    assert!(good.contains("fixture.zip"), "{good}");
+
+    let original = std::fs::read(&receipt).unwrap();
+    let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    changed["url"] = "http://127.0.0.1:1/fixture.zip?token=private-receipt".into();
+    std::fs::write(&receipt, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+    for drift in ["contents changed", "missing"] {
+        let report = verify();
+        assert!(
+            report.contains(&format!(".osdk-artifact.json: {drift}")),
+            "{report}"
+        );
+        assert!(report.contains("osdk install --force node@99.2.3"));
+        assert!(!report.contains("private-receipt"));
+        let failed = run_isolated(root, &["--offline", "lock"]);
+        assert!(!failed.status.success(), "{failed:?}");
+        let message = String::from_utf8(failed.stderr).unwrap();
+        assert!(
+            message.contains(".osdk-artifact.json") && message.contains("osdk install --force"),
+            "{message}"
+        );
+        assert!(!message.contains("private-receipt"), "{message}");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), good);
+        let reuse = run_isolated(root, &["--offline", "install"]);
+        assert!(reuse.status.success(), "{reuse:?}");
+        if receipt.exists() {
+            std::fs::remove_file(&receipt).unwrap();
+        }
+    }
+    std::fs::write(receipt, original).unwrap();
+    assert!(verify().contains("checked 1 install(s), 0 changed"));
+}
+
+#[test]
 fn offline_node_extraction_failure_names_the_archive_and_keeps_the_cache() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
