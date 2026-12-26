@@ -204,13 +204,19 @@ fn is_unsupported(e: &std::io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
-        // reflink-copy's DeviceIoControl calls can surface HRESULT_FROM_WIN32
-        // instead of the raw Win32 error. Match the full facility and code.
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        // A volume without block cloning can reject a reflink-copy control
+        // request with either code, as a Win32 error or HRESULT_FROM_WIN32.
+        const HRESULT_INVALID_FUNCTION: u32 = 0x8007_0000 | ERROR_INVALID_FUNCTION;
         const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0000 | ERROR_NOT_SUPPORTED;
         matches!(
             e.raw_os_error().map(|code| code as u32),
-            Some(ERROR_NOT_SUPPORTED | HRESULT_NOT_SUPPORTED)
+            Some(
+                ERROR_INVALID_FUNCTION
+                    | HRESULT_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+                    | HRESULT_NOT_SUPPORTED
+            )
         )
     }
     #[cfg(not(windows))]
@@ -284,16 +290,18 @@ mod tests {
     fn windows_reflink_fallback_checks_the_entire_error_code() {
         let unsupported =
             |code: u32| is_unsupported(&std::io::Error::from_raw_os_error(code as i32));
-        for code in [50, 0x8007_0032] {
+        for code in [1, 0x8007_0001, 50, 0x8007_0032] {
             assert!(unsupported(code), "{code:#x}");
         }
         // Missing file, access denied, sharing violation, disk full, existing
         // file, unrelated Unix errnos and another facility with the same low bits.
-        for code in [2, 5, 32, 112, 183, 18, 38, 95] {
+        for code in [2, 5, 32, 80, 112, 183, 18, 38, 95] {
             assert!(!unsupported(code), "{code:#x}");
             assert!(!unsupported(0x8007_0000 | code), "{code:#x}");
         }
-        assert!(!unsupported(0x8004_0032));
+        for code in [0x8004_0001, 0x0007_0001, 0x8004_0032, 0x0007_0032] {
+            assert!(!unsupported(code), "{code:#x}");
+        }
     }
 
     #[test]
