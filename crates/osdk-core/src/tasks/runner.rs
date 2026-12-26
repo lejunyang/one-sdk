@@ -2580,6 +2580,22 @@ wait_for = ["ghost"]
         assert_eq!(names, vec!["a", "b"]);
     }
 
+    #[test]
+    fn wait_for_preserves_constraints_outside_a_cycle() {
+        let set = set_from(
+            r#"
+waiter = { run = "waiter", wait_for = ["second"] }
+first = { run = "first", wait_for = ["second"] }
+second = { run = "second", wait_for = ["first"] }
+all = { run = "all", depends = ["waiter", "first", "second"] }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["first", "second", "waiter", "all"]);
+    }
+
     /// Two hints that contradict each other must not hang or refuse to run.
     #[test]
     fn contradictory_wait_for_hints_still_produce_a_plan() {

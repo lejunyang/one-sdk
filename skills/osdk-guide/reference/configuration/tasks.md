@@ -42,7 +42,7 @@ write(join(root, "dist", "version.txt"), "1.0\n")
 | `alias` | 任务别名数组 |
 | `depends` | 前置任务，会加入执行图 |
 | `tools` | 依赖的 `[tools]` 键；运行前自动安装缺失项，包括 lazy 工具 |
-| `wait_for` | 只排序已在执行图里的任务，不主动加入。排序冲突时优先满足 `depends` |
+| `wait_for` | 只排序已在执行图里的任务，不主动加入。成环时只忽略环上的 `wait_for`，保留 `depends` |
 | `env` | 子进程与 Lua host API 的任务环境 |
 | `dir` | 工作目录，相对声明配置 |
 | `shell` | shell 覆盖，如 `pwsh -Command` |

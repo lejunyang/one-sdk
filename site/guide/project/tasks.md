@@ -644,7 +644,8 @@ wait_for = ["migrate"]
 
 `depends` 指定的前置任务始终先执行。例如，`build` 依赖 `generate`，
 `generate` 又等 `format`。同时调度 `build` 和 `format` 时，执行顺序是
-`format` → `generate` → `build`。如果加上 `wait_for` 后形成环，osdk 优先满足 `depends`。
+`format` → `generate` → `build`。如果加上 `wait_for` 后形成环，osdk 只忽略环上的
+`wait_for`，所有 `depends` 仍然生效。
 
 ## Windows 变体
 

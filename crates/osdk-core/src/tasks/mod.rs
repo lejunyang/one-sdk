@@ -876,8 +876,7 @@ impl TaskSet {
     /// graph would turn an ordering hint into a prerequisite -- exactly the
     /// distinction the field exists to draw.
     ///
-    /// The input is already in dependency order. Use that order to break ties
-    /// between ready tasks and to break cycles in the optional ordering hints.
+    /// Use dependency order to break ties. Ignore only hints on cycles.
     pub fn apply_wait_for(&self, order: &mut Vec<String>) {
         if !order.iter().any(|name| {
             self.tasks
@@ -895,45 +894,25 @@ impl TaskSet {
             .enumerate()
             .map(|(index, name)| (name.as_str(), index))
             .collect();
-        let mut dependents = vec![Vec::new(); order.len()];
-        let mut pending = vec![0; order.len()];
+        let position = |reference: &String| {
+            self.resolve(reference)
+                .and_then(|name| positions.get(name))
+                .copied()
+        };
+        let mut dependencies = Vec::new();
+        let mut hints = Vec::new();
         for (index, name) in order.iter().enumerate() {
             let Some(def) = self.tasks.get(name) else {
                 continue;
             };
-            for reference in def.depends.iter().chain(&def.wait_for) {
-                if let Some(&before) = self.resolve(reference).and_then(|name| positions.get(name))
-                {
-                    if before == index {
-                        continue;
-                    }
-                    dependents[before].push(index);
-                    pending[index] += 1;
-                }
+            for before in def.depends.iter().filter_map(position) {
+                dependencies.push((before, index));
+            }
+            for before in def.wait_for.iter().filter_map(position) {
+                hints.push((before, index));
             }
         }
-
-        let mut remaining: BTreeSet<_> = (0..order.len()).collect();
-        let mut ready: BTreeSet<_> = remaining
-            .iter()
-            .copied()
-            .filter(|&i| pending[i] == 0)
-            .collect();
-        let mut sorted = Vec::with_capacity(order.len());
-        while let Some(&first) = remaining.first() {
-            // If every task is blocked, only hints can be blocking the first
-            // remaining task: its hard dependencies all had smaller indices.
-            let next = ready.pop_first().unwrap_or(first);
-            remaining.remove(&next);
-            sorted.push(std::mem::take(&mut order[next]));
-            for &dependent in &dependents[next] {
-                pending[dependent] -= 1;
-                if pending[dependent] == 0 && remaining.contains(&dependent) {
-                    ready.insert(dependent);
-                }
-            }
-        }
-        *order = sorted;
+        sort_with_hints(order, &dependencies, &hints);
     }
 
     fn visit(
@@ -973,6 +952,71 @@ impl TaskSet {
         order.push(name.to_string());
         Ok(())
     }
+}
+
+/// Both edge lists contain (before, after) pairs in the original order.
+/// Mandatory cycles have already been rejected by the dependency walk.
+fn sort_with_hints(
+    order: &mut Vec<String>,
+    dependencies: &[(usize, usize)],
+    hints: &[(usize, usize)],
+) {
+    let mut graph = vec![Vec::new(); order.len()];
+    for &(before, after) in dependencies.iter().chain(hints) {
+        graph[before].push(after);
+    }
+    let indices = topological_order(&graph).unwrap_or_else(|| {
+        // Only pay for reachability checks on contradictory plans. A hint
+        // closes a cycle exactly when there is a path back to its source.
+        let mut valid = vec![Vec::new(); order.len()];
+        for &(before, after) in dependencies {
+            valid[before].push(after);
+        }
+        for &(before, after) in hints {
+            if !has_path(&graph, after, before) {
+                valid[before].push(after);
+            }
+        }
+        topological_order(&valid).expect("dependencies were validated before applying hints")
+    });
+    *order = indices
+        .into_iter()
+        .map(|i| std::mem::take(&mut order[i]))
+        .collect();
+}
+
+fn topological_order(graph: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let mut pending = vec![0usize; graph.len()];
+    for &index in graph.iter().flatten() {
+        pending[index] += 1;
+    }
+    let mut ready: BTreeSet<_> = (0..graph.len()).filter(|&i| pending[i] == 0).collect();
+    let mut sorted = Vec::with_capacity(graph.len());
+    while let Some(next) = ready.pop_first() {
+        sorted.push(next);
+        for &dependent in &graph[next] {
+            pending[dependent] -= 1;
+            if pending[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    (sorted.len() == graph.len()).then_some(sorted)
+}
+
+fn has_path(graph: &[Vec<usize>], start: usize, target: usize) -> bool {
+    let mut seen = vec![false; graph.len()];
+    let mut stack = vec![start];
+    while let Some(index) = stack.pop() {
+        if index == target {
+            return true;
+        }
+        if !seen[index] {
+            seen[index] = true;
+            stack.extend(&graph[index]);
+        }
+    }
+    false
 }
 
 /// Reject names that would be ambiguous on the command line.

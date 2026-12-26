@@ -730,8 +730,9 @@ prints the field for when the ordering does not come out as intended.
 
 A task always runs after its `depends` prerequisites. For example, if `build`
 depends on `generate` and `generate` waits for `format`, scheduling both
-`build` and `format` gives `format` → `generate` → `build`. If the ordering
-hints form a cycle, osdk gives `depends` priority.
+`build` and `format` gives `format` → `generate` → `build`. If ordering hints
+create a cycle, osdk ignores only the `wait_for` hints on that cycle. All
+`depends` prerequisites still apply.
 
 ## Windows variants
 
