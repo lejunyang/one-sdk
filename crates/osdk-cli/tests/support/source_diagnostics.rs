@@ -132,6 +132,33 @@ fn current_and_where_prefer_a_literal_rust_registration_over_asdf_fallbacks() {
 }
 
 #[test]
+fn current_and_where_look_up_an_abbreviated_rust_toolchain_only_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let Some(_) = write_fake_rustup(root, root, "stable") else {
+        return;
+    };
+    let marker = root.join("installs/rust/stable");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join(".tool-versions"), "rust stable-gnu other\n").unwrap();
+    let log = root.join("rustup-calls.log");
+    for command in ["current", "where"] {
+        let out = run_isolated(root, &[command, "rust"]);
+        assert_eq!(out.status.success(), command == "current", "{out:?}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{command}: {calls}");
+        assert!(
+            calls
+                .trim_end()
+                .ends_with("|which --toolchain stable-gnu rustc"),
+            "{calls}"
+        );
+        std::fs::remove_file(&log).unwrap();
+    }
+}
+
+#[test]
 fn source_diagnostics_separates_capabilities_files_and_evidence() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

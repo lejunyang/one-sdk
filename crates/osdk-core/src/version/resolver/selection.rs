@@ -776,7 +776,10 @@ system
         );
         // Nothing installed: the first entry is named as the missing one.
         assert_eq!(active(&["17.0.0"]).choose_installed(has), "20.11.1");
-        assert_eq!(active(&[]).choose_installed(has), "20.11.1");
+        assert_eq!(
+            active(&[]).choose_installed(|_| panic!("a single declaration needs no lookup")),
+            "20.11.1"
+        );
     }
     #[test]
     fn custom_order_records_all_fields_and_shadowed_ancestors() {

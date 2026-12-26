@@ -212,16 +212,28 @@ pub fn current(app: &App, tool: Option<String>) -> Result<()> {
     Ok(())
 }
 
-/// Match every candidate before deciding whether its absence can be reported.
-/// For example, `lts-local` can name a registered Rust toolchain verbatim.
-fn choose_installed_spec(ctx: &Ctx, active: &ActiveVersion, installed: &[String]) -> String {
-    active.choose_installed(|candidate| {
+/// Keep both the declared spelling for `current` and the concrete version for
+/// `where`. Matching a Rust registration can require a rustup lookup.
+fn choose_installed_spec(
+    ctx: &Ctx,
+    active: &ActiveVersion,
+    installed: &[String],
+) -> (String, Option<String>) {
+    for candidate in active.candidates() {
         let spec = active
             .expand_alias(&ctx.config, candidate)
             .unwrap_or_else(|_| candidate.to_string());
-        osdk_core::version::installed_match(ctx, &active.tool, &spec, active.is_range, installed)
-            .is_some()
-    })
+        if let Some(version) = osdk_core::version::installed_match(
+            ctx,
+            &active.tool,
+            &spec,
+            active.is_range,
+            installed,
+        ) {
+            return (candidate.to_owned(), Some(version));
+        }
+    }
+    (active.spec.clone(), None)
 }
 
 /// Keep the selected spelling, even when an alias or prefix matches a concrete install.
@@ -236,26 +248,20 @@ fn current_spec(ctx: &Ctx, backend: &dyn Backend, active: &ActiveVersion) -> (St
     let Ok(installed) = backend.list_installed(ctx) else {
         return (active.spec.clone(), false);
     };
-    let spec = choose_installed_spec(ctx, active, &installed);
-    let Ok(selector) = active.expand_alias(&ctx.config, &spec) else {
-        return (spec, false);
-    };
+    let (spec, version) = choose_installed_spec(ctx, active, &installed);
     // A config key can itself stand for a dynamic request. LTS membership
     // needs catalogue metadata, which this local listing does not fetch.
-    let missing = !dynamic
-        && !selector.contains(':')
-        && !matches!(
-            VersionSpec::parse(&selector),
-            VersionSpec::System | VersionSpec::Lts(_)
-        )
-        && osdk_core::version::installed_match(
-            ctx,
-            backend.id(),
-            &selector,
-            active.is_range,
-            &installed,
-        )
-        .is_none();
+    let missing = version.is_none()
+        && !dynamic
+        && active
+            .expand_alias(&ctx.config, &spec)
+            .is_ok_and(|selector| {
+                !selector.contains(':')
+                    && !matches!(
+                        VersionSpec::parse(&selector),
+                        VersionSpec::System | VersionSpec::Lts(_)
+                    )
+            });
     (spec, missing)
 }
 
@@ -435,29 +441,23 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
                 &app.ctx.config,
                 backend.idiomatic_files(),
             )?;
-            let resolved = if let Some(active) = active {
-                let spec = choose_installed_spec(&app.ctx, &active, &installed);
-                Some((
-                    active.expand_alias(&app.ctx.config, &spec)?,
-                    active.is_range,
-                ))
-            } else {
-                dynamic_request.map(|request| (request.spec.to_string(), false))
-            };
-            match resolved {
-                Some((spec, is_range)) => osdk_core::version::installed_match(
+            let selected = if let Some(active) = active {
+                let (spec, version) = choose_installed_spec(&app.ctx, &active, &installed);
+                // Preserve alias errors on the chosen declaration.
+                active.expand_alias(&app.ctx.config, &spec)?;
+                version
+            } else if let Some(request) = dynamic_request {
+                osdk_core::version::installed_match(
                     &app.ctx,
                     backend.id(),
-                    &spec,
-                    is_range,
+                    &request.spec.to_string(),
+                    false,
                     &installed,
                 )
-                .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
-                None => installed
-                    .into_iter()
-                    .last()
-                    .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
-            }
+            } else {
+                installed.into_iter().last()
+            };
+            selected.ok_or_else(|| anyhow!("{} is not installed", req.backend))?
         }
     };
     let dir = if let Some(npm) = npm_backend {
