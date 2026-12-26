@@ -66,6 +66,47 @@ fn current_marks_a_missing_lock_pin_without_changing_source_diagnostics() {
 }
 
 #[test]
+fn current_source_lock_evidence_redacts_both_sides_of_the_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let key = osdk_core::version::lock_pin::platform_key(osdk_core::platform::Platform::current());
+    for (request, version, expected_request, expected_version) in [
+        ("private-request", "3.12.1", "[opaque selector]", "3.12.1"),
+        (
+            "3.12",
+            "https://private-version.example.test",
+            "3.12",
+            "[opaque selector]",
+        ),
+        ("3.12", "3.12.1", "3.12", "3.12.1"),
+    ] {
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\npython='{request}'\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("osdk.lock"),
+            format!("schema = 4\n[platforms.{key}.tools.python]\nrequest='{request}'\nversion='{version}'\n"),
+        )
+        .unwrap();
+        let expected = format!("osdk.lock resolved `{expected_request}` to {expected_version}");
+        let (json, report) = diagnose(root, "python");
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["selected"]["value"], expected_version);
+        assert_eq!(report["evidence"][0]["status"], "winner");
+        let text = run_isolated(root, &["--lang", "zh", "current", "python", "--sources"]);
+        for out in [json, text] {
+            assert!(out.status.success(), "{out:?}");
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(!stdout.contains("private-"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("private-"));
+            assert!(stdout.contains(&expected), "{stdout}");
+        }
+    }
+}
+
+#[test]
 fn current_checks_aliases_and_fallbacks_without_requiring_a_launcher() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

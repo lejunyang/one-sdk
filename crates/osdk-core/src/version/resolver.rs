@@ -421,6 +421,20 @@ impl ToolSelection {
         serde_json::to_string(&self.evidence).expect("selection evidence serializes")
     }
 }
+/// Only show numeric selectors in diagnostics, including lock evidence.
+/// Opaque aliases, channels and URLs may contain credentials.
+pub(crate) fn safe_selector(value: &str) -> &str {
+    if value.len() <= 256
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".xX* +-<>=~^|".contains(c))
+    {
+        value
+    } else {
+        "[opaque selector]"
+    }
+}
+
 /// Select the active declaration and narrow it to the locked version.
 pub fn resolve_selection(
     tool: &str,
@@ -439,8 +453,10 @@ pub fn resolve_selection(
                 .find(|evidence| evidence.status == "winner")
             {
                 evidence.reason = format!(
-                    "{}; osdk.lock resolved `{declared}` to {}",
-                    evidence.reason, winner.spec
+                    "{}; osdk.lock resolved `{}` to {}",
+                    evidence.reason,
+                    safe_selector(&declared),
+                    safe_selector(&winner.spec)
                 );
             }
         }

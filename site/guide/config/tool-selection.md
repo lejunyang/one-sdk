@@ -209,6 +209,6 @@ osdk current node --sources --probe
 
 默认诊断不执行工具、不安装、不获取远程目录元数据、不改项目文件。发现 system 路径时版本仍未知。严格策略需要进一步检查 system 兼容性时，`resolution_status="verification-required"` 与 `candidate` 表示临时排序结果，不能视为严格验证成功。`--probe` 才运行有时限的原生探测和真实冲突检查；它可能执行 JS 管理器选定的 Node，所需托管 Node 必须已安装。探测模式经过配置 trust 检查，不安装缺失运行时，也不换安装器重试。原生可执行文件本身仍保留其通常的进程行为。
 
-`--json` 输出一个对象，包含 `schema_version=1`、`tool`、`project`、`configured_order`、`effective_order`、`tool_conflicts`、`inventory_complete`、`sources`、`evidence`、`selected`、`resolution_status`、`error`、`notes`。`selected` 标明 managed/system、安全的数字选择器或已探测版本，以及适用的外部执行路径。不透明选择器会脱敏；不转储其他工具的原始值或环境变量值。已知解析/探测错误输出报告并非零退出；无效 TOML/策略或未知 backend 可能在报告构造之前失败，仅向 stderr 输出错误，不输出 JSON 对象。只读临时报告退出码为零；自动化必须检查 `resolution_status`，不能仅凭退出码判断已验证。
+`--json` 输出一个对象，包含 `schema_version=1`、`tool`、`project`、`configured_order`、`effective_order`、`tool_conflicts`、`inventory_complete`、`sources`、`evidence`、`selected`、`resolution_status`、`error`、`notes`。`selected` 标明 managed/system、安全的数字选择器或已探测版本，以及适用的外部执行路径。`selected.value` 和 `evidence[].reason` 中的不透明选择器均显示为 `[opaque selector]`，包括 `osdk.lock` 解析前后的值。报告不转储其他工具的原始值或环境变量值。已知解析/探测错误输出报告并非零退出；无效 TOML/策略或未知 backend 可能在报告构造之前失败，仅向 stderr 输出错误，不输出 JSON 对象。只读临时报告退出码为零；自动化必须检查 `resolution_status`，不能仅凭退出码判断已验证。
 
 策略仍直接编辑 TOML：尚未实现 `osdk config get precedence.tool_order`。`sources` 查询 SDK 下载镜像，`registry` 查询项目包来源，`cache env` 描述缓存映射，都不能替代 `current TOOL --sources`。显式执行请求、已安装动态包 receipt 和锁回放具有单独权威，此项目声明诊断不模拟它们。

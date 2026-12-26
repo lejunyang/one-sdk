@@ -76,20 +76,6 @@ fn supported(backend: &dyn Backend, source: ToolSource) -> bool {
     }
 }
 
-fn safe_value(value: &str) -> String {
-    // Numeric selectors only. Opaque aliases/channels and URL-like values can
-    // carry credentials; their locations and statuses suffice for diagnosis.
-    if value.len() <= 256
-        && value
-            .chars()
-            .all(|c| c.is_ascii_digit() || ".xX* +-<>=~^|".contains(c))
-    {
-        value.into()
-    } else {
-        "[opaque selector]".into()
-    }
-}
-
 pub fn inspect(ctx: &Ctx, backend: &dyn Backend, cwd: &Path, probe: bool) -> Report {
     use ToolSource::*;
     let policy = &ctx.config.settings.precedence;
@@ -301,7 +287,7 @@ pub fn inspect(ctx: &Ctx, backend: &dyn Backend, cwd: &Path, probe: bool) -> Rep
             report.selected = selection.target.map(|target| match target {
                 ExecutionTarget::Managed(active) => Selected {
                     kind: "managed",
-                    value: Some(safe_value(&active.spec)),
+                    value: Some(resolver::safe_selector(&active.spec).into()),
                     executable: None,
                 },
                 ExecutionTarget::System(target) => Selected {
