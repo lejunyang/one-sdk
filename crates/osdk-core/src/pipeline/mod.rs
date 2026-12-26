@@ -317,6 +317,7 @@ async fn run_with_attestation_inner_at(
             &archive_path,
             &scratch,
             verified_checksum,
+            locator.is_some(),
         )
         .await
         {
@@ -349,6 +350,7 @@ async fn run_with_attestation_inner_at(
                     &archive_path,
                     &scratch,
                     verified_checksum,
+                    locator.is_some(),
                 )
                 .await
             }
@@ -360,7 +362,7 @@ async fn run_with_attestation_inner_at(
                 }
                 Err(error) => {
                     tracing::warn!(
-                        url = %url,
+                        file = %diagnostic_filename(&plan.file_name),
                         attempt = index + 1,
                         total = plan.urls.len(),
                         "{}",
@@ -398,7 +400,6 @@ async fn run_with_attestation_inner_at(
         None => scratch.clone(),
     };
 
-    receipt::check_root(&materialize_root, locator.is_some())?;
     // 2. Ingest into CAS + materialize into the install dir.
     let report = ctx.cas.ingest_tree(
         &materialize_root,
@@ -447,6 +448,7 @@ async fn prepare_archive_candidate(
     archive_path: &Path,
     scratch: &Path,
     expected_checksum: Option<&Checksum>,
+    dynamic: bool,
 ) -> Result<ArtifactVerification> {
     let name = format!(
         "{}@{} ({})",
@@ -482,9 +484,13 @@ async fn prepare_archive_candidate(
             && verification.authenticated_checksum.is_none();
         return Err(offline_extraction_error(error, &name, can_refresh));
     }
-    if let Some(subdir) = plan.subdir.as_deref() {
-        safe_subdir(scratch, subdir)?;
-    }
+    let root = match plan.subdir.as_deref() {
+        Some(subdir) => safe_subdir(scratch, subdir)?,
+        None => scratch.to_path_buf(),
+    };
+    // A conflicting archive cannot be materialized. Reject it before
+    // publishing cache metadata so a usable mirror can still be selected.
+    receipt::check_root(&root, dynamic)?;
     Ok(verification)
 }
 
@@ -1119,15 +1125,17 @@ mod tests {
     use std::net::TcpListener;
 
     fn tar_gz_bytes(contents: &[u8]) -> Vec<u8> {
+        tar_gz_entry("package/bin/tool", contents)
+    }
+
+    fn tar_gz_entry(name: &str, contents: &[u8]) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut builder = tar::Builder::new(encoder);
         let mut header = tar::Header::new_gnu();
         header.set_size(contents.len() as u64);
         header.set_mode(0o755);
         header.set_cksum();
-        builder
-            .append_data(&mut header, "package/bin/tool", contents)
-            .unwrap();
+        builder.append_data(&mut header, name, contents).unwrap();
         let encoder = builder.into_inner().unwrap();
         encoder.finish().unwrap()
     }
@@ -1224,9 +1232,12 @@ mod tests {
 
     #[tokio::test]
     async fn archive_falls_back_when_a_source_serves_an_invalid_archive() {
-        let (urls, server) =
-            serve_candidate_bodies(vec![b"not an archive".to_vec(), tar_gz_bytes(b"extracted")]);
-        let successful_url = urls[1].clone();
+        let (urls, server) = serve_candidate_bodies(vec![
+            b"not an archive".to_vec(),
+            tar_gz_entry("package/.osdk-manifest.json", b"conflict"),
+            tar_gz_bytes(b"extracted"),
+        ]);
+        let successful_url = urls[2].clone();
         let temp = tempfile::tempdir().unwrap();
         let dirs = test_dirs(&temp);
         dirs.ensure().unwrap();
@@ -1251,6 +1262,19 @@ mod tests {
             offline: false,
             require_checksums: false,
         };
+
+        let cache = artifact_cache_path(&dirs, &plan.tool, &plan.version, &plan.file_name).unwrap();
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let conflict = tar_gz_entry("package/.osdk-artifact.json", b"conflict");
+        std::fs::write(&cache, &conflict).unwrap();
+        let offline = PipelineCtx {
+            offline: true,
+            ..ctx
+        };
+        let error = run(&plan, &offline).await.unwrap_err();
+        assert!(error.to_string().contains(ARTIFACT_RECEIPT_FILE));
+        assert_eq!(std::fs::read(&cache).unwrap(), conflict);
+        assert!(!is_installed(&dirs, &plan.tool, &plan.version));
 
         let install = run(&plan, &ctx).await.unwrap();
         server.join().unwrap();

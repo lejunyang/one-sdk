@@ -75,7 +75,9 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 
 Before materialization, the pipeline rejects entries at the selected root
 that conflict with the receipt, manifest or completion marker. Dynamic
-archives also reserve `.osdk-install.json`. Merging verification evidence
+archives also reserve `.osdk-install.json`. Offline installs report a
+conflict and keep the archive. Online installs try the remaining sources
+in order. Merging verification evidence
 checks the previous receipt against its recorded digest and updates only
 the receipt and that digest. Other file records stay unchanged.
 
