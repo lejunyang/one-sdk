@@ -103,6 +103,35 @@ local = "20"
 }
 
 #[test]
+fn current_and_where_prefer_a_literal_rust_registration_over_asdf_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["lts-local", "nightly"] {
+        let marker = root.join("installs/rust").join(name);
+        let target = root.join("toolchains").join(name);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(marker.join(".osdk-linked"), target.display().to_string()).unwrap();
+    }
+    std::fs::write(root.join(".tool-versions"), "rust lts-local nightly\n").unwrap();
+    let path = run_isolated(root, &["where", "rust"]);
+    assert!(path.status.success(), "{path:?}");
+    assert!(String::from_utf8(path.stdout)
+        .unwrap()
+        .trim_end()
+        .ends_with("lts-local"));
+    let out = run_isolated(root, &["current", "rust"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with("rust lts-local (.tool-versions "),
+        "{text}"
+    );
+    assert!(!text.contains("[not installed]"), "{text}");
+}
+
+#[test]
 fn source_diagnostics_separates_capabilities_files_and_evidence() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

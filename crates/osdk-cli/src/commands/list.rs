@@ -1,6 +1,8 @@
 //! `list` command handlers (split from commands.rs).
 
 use super::*;
+use osdk_core::backend::Ctx;
+use osdk_core::version::resolver::ActiveVersion;
 
 pub fn completions(shell: crate::cli::CompletionShell) -> Result<()> {
     let shell = clap_complete::Shell::from(shell);
@@ -210,13 +212,21 @@ pub fn current(app: &App, tool: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Match every candidate before deciding whether its absence can be reported.
+/// For example, `lts-local` can name a registered Rust toolchain verbatim.
+fn choose_installed_spec(ctx: &Ctx, active: &ActiveVersion, installed: &[String]) -> String {
+    active.choose_installed(|candidate| {
+        let spec = active
+            .expand_alias(&ctx.config, candidate)
+            .unwrap_or_else(|_| candidate.to_string());
+        osdk_core::version::installed_match(ctx, &active.tool, &spec, active.is_range, installed)
+            .is_some()
+    })
+}
+
 /// Keep the selected spelling, even when an alias or prefix matches a concrete install.
 /// A completion marker counts for tools without launchers (e.g. Android platforms).
-fn current_spec(
-    ctx: &osdk_core::backend::Ctx,
-    backend: &dyn Backend,
-    active: &osdk_core::version::resolver::ActiveVersion,
-) -> (String, bool) {
+fn current_spec(ctx: &Ctx, backend: &dyn Backend, active: &ActiveVersion) -> (String, bool) {
     // A dynamic package can belong to the project and have no managed inventory.
     // Only list its versions if an asdf fallback already requires the lookup.
     let dynamic = backend.id().contains(':');
@@ -226,31 +236,26 @@ fn current_spec(
     let Ok(installed) = backend.list_installed(ctx) else {
         return (active.spec.clone(), false);
     };
-    let has_match = |candidate: &str| {
-        let spec = active.expand_alias(&ctx.config, candidate).ok()?;
-        // A config key can itself stand for a dynamic request. LTS membership
-        // needs catalogue metadata, which this local listing does not fetch.
-        if spec.contains(':')
-            || matches!(
-                VersionSpec::parse(&spec),
-                VersionSpec::System | VersionSpec::Lts(_)
-            )
-        {
-            return None;
-        }
-        Some(
-            osdk_core::version::installed_match(
-                ctx,
-                backend.id(),
-                &spec,
-                active.is_range,
-                &installed,
-            )
-            .is_some(),
-        )
+    let spec = choose_installed_spec(ctx, active, &installed);
+    let Ok(selector) = active.expand_alias(&ctx.config, &spec) else {
+        return (spec, false);
     };
-    let spec = active.choose_installed(|candidate| has_match(candidate) == Some(true));
-    let missing = !dynamic && has_match(&spec) == Some(false);
+    // A config key can itself stand for a dynamic request. LTS membership
+    // needs catalogue metadata, which this local listing does not fetch.
+    let missing = !dynamic
+        && !selector.contains(':')
+        && !matches!(
+            VersionSpec::parse(&selector),
+            VersionSpec::System | VersionSpec::Lts(_)
+        )
+        && osdk_core::version::installed_match(
+            ctx,
+            backend.id(),
+            &selector,
+            active.is_range,
+            &installed,
+        )
+        .is_none();
     (spec, missing)
 }
 
@@ -431,19 +436,11 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
                 backend.idiomatic_files(),
             )?;
             let resolved = if let Some(active) = active {
-                let expand = |spec: &str| active.expand_alias(&app.ctx.config, spec);
-                let spec = active.choose_installed(|candidate| {
-                    let candidate = expand(candidate).unwrap_or_else(|_| candidate.to_string());
-                    osdk_core::version::installed_match(
-                        &app.ctx,
-                        backend.id(),
-                        &candidate,
-                        active.is_range,
-                        &installed,
-                    )
-                    .is_some()
-                });
-                Some((expand(&spec)?, active.is_range))
+                let spec = choose_installed_spec(&app.ctx, &active, &installed);
+                Some((
+                    active.expand_alias(&app.ctx.config, &spec)?,
+                    active.is_range,
+                ))
             } else {
                 dynamic_request.map(|request| (request.spec.to_string(), false))
             };
