@@ -1309,7 +1309,7 @@ fn render_release_goproxy(shell: Shell, out: &mut String) {
     }
 }
 
-fn valid_env_name(key: &str) -> bool {
+pub(crate) fn valid_env_name(key: &str) -> bool {
     let mut chars = key.chars();
     matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
         && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())

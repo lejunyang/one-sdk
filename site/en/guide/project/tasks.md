@@ -414,12 +414,10 @@ The full Lua 5.4 standard library is loaded — `string`, `table`, `math`, `os`,
 linked, so **`require` can load plain Lua files but not C extension modules**
 (no `lfs`, no `socket`).
 
-`os.getenv` is redirected to the same source as `osdk.env`, so the two never
-disagree: the task's declared `env` first, then the process environment. This
-matters because a task's `env` applies to the children osdk spawns, not to osdk
-itself — stock `os.getenv` would return nil for precisely the variables the task
-declared, and a nil is indistinguishable from "unset", making the `env` table
-look broken.
+`os.getenv`, `osdk.env` and `env` see the same environment as task children.
+The task's own `env` takes precedence over project values. Variables released
+from an outer activation return to their original values or `nil` if originally
+unset. Other variables come from the parent process.
 
 (Injecting into the real process environment would also make them agree, but it
 would leak one task's `env` into every later task, the freshness state and the
@@ -784,6 +782,10 @@ Before starting a task, osdk **injects the project's environment itself** — th
 same one `osdk hook-env` gives a shell: tool bin directories prepended to
 `PATH`, variables like `JAVA_HOME` and `GOROOT` exported per project config,
 plus package-cache and model-provider variables.
+
+When you leave a Java project for one that doesn't select Java, even
+`cd ../B && osdk run test` restores the `JAVA_HOME` you had before activation.
+If it was unset, it stays unset in the task. The task's `env` can override it.
 
 So a task sees the tool versions the project declared **whatever directory or
 shell it was invoked from**, and without the user having run `osdk activate`.

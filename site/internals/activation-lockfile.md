@@ -37,7 +37,9 @@ PowerShell 的包装会保留你已有的 `prompt`：激活时捕获当前 `prom
 拼写。从 Git Bash 启动的 PowerShell 按同一规则识别继承的插入段记录，停用和刷新都会撤下它。
 只有 `OSDK_ADDED_PATH` 的旧会话采用第一个完整匹配。仍带
 `OSDK_ORIGINAL_PATH*` 的会话在 shell 中恢复一次快照后迁移，迁移前原生读端也使用该快照。
-其他受管变量通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 恢复。
+其他受管变量通过 `OSDK_ORIG_<KEY>*` 和 `OSDK_MANAGED_ENV` 恢复。任务在应用自己的
+`env` 前恢复外层激活中当前项目已不用的变量，并从子进程环境中清除这些变量的管理记录，
+避免嵌套调用再次恢复旧值。当前项目仍管理的变量保留原记录。
 
 ## 解析顺序与 shim 优先级
 

@@ -429,6 +429,31 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
     })
 }
 
+/// Restore only variables an outer hook owned and this directory no longer
+/// sets. Keep removals distinct from empty values and preserve native strings
+/// when passing a saved value to a child.
+#[derive(Clone, Default)]
+pub(super) struct RestoredEnv(BTreeMap<String, Option<std::ffi::OsString>>);
+
+impl RestoredEnv {
+    pub(super) fn apply(&self, child: &mut Command) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => child.env(key, value),
+                None => child.env_remove(key),
+            };
+        }
+    }
+
+    #[cfg(feature = "scripts")]
+    pub(super) fn read(&self, key: &str) -> Option<String> {
+        match super::env_value(&self.0, key) {
+            Some(value) => value.as_ref()?.to_str().map(str::to_owned),
+            None => std::env::var(key).ok(),
+        }
+    }
+}
+
 /// Environment handed to every task process.
 #[derive(Debug, Clone, Default)]
 pub struct TaskEnv {
@@ -439,6 +464,35 @@ pub struct TaskEnv {
 }
 
 impl TaskEnv {
+    // Reconstruct the hook's unset list against the final activation layers.
+    // Do this before task overrides so a nested osdk sees them as user values.
+    fn restored(&self) -> RestoredEnv {
+        let previous = std::env::var("OSDK_MANAGED_ENV").unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut edits = BTreeMap::new();
+        for key in previous
+            .split(',')
+            .filter(|k| crate::activate::valid_env_name(k))
+        {
+            if super::env_value(&self.set_vars, key).is_some() {
+                kept.push(key);
+                continue;
+            }
+            edits.insert(key.into(), crate::execution::original_env(key));
+            for suffix in ["", "_SET", "_PRESENT"] {
+                edits.insert(format!("OSDK_ORIG_{key}{suffix}"), None);
+            }
+            if super::same_env_key(key, "GOPROXY") {
+                edits.insert(crate::execution::APPLIED_GOPROXY.into(), None);
+            }
+        }
+        if !edits.is_empty() {
+            let managed = (!kept.is_empty()).then(|| kept.join(",").into());
+            edits.insert("OSDK_MANAGED_ENV".into(), managed);
+        }
+        RestoredEnv(edits)
+    }
+
     fn path(
         &self,
         ambient: &str,
@@ -463,6 +517,7 @@ impl TaskEnv {
         current_path: &str,
         root: &Path,
     ) {
+        self.restored().apply(command);
         for (key, value) in &self.set_vars {
             command.env(key, value);
         }
@@ -607,7 +662,7 @@ impl Spawner for ProcessSpawner {
         let mut env: BTreeMap<String, String> = self.env.set_vars.clone();
         if let Some(def) = self.defs.get(task) {
             for (key, value) in &def.env {
-                env.insert(key.clone(), value.clone());
+                super::set_script_env(&mut env, key.clone(), value.clone());
             }
         }
         let arguments = self.arguments_for(task).cloned().unwrap_or_default();
@@ -643,7 +698,7 @@ impl Spawner for ProcessSpawner {
             env,
             timeout: self.timeout,
         };
-        script::eval(source, &context)
+        script::eval_with_restored(source, &context, self.env.restored())
     }
 
     fn run_argv(&mut self, task: &str, argv: &[String], dir: &Path) -> Result<i32> {

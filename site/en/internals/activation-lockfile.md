@@ -55,7 +55,10 @@ refresh withdraws it. Legacy sessions with just
 `OSDK_ADDED_PATH` use the first full match. Sessions carrying
 `OSDK_ORIGINAL_PATH*` still restore that snapshot once in the shell; native
 readers use it until the shell migrates. Other managed variables are restored
-from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`.
+from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`. Before applying a task's
+`env`, the runner restores variables the current project no longer manages.
+It removes their records from the child environment so nested invocations
+cannot restore them again. Records for variables still managed remain intact.
 
 ## Resolution order and shim priority
 

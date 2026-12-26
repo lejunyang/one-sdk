@@ -65,7 +65,7 @@ Lua 指令、`run` / `sh` / `exec` 启动的子进程都受任务 `timeout` 约�
 | `args` | `osdk.args` | 已声明位置参数、option、flag 的名称到字符串值 |
 | `argv` | `osdk.argv` | 未消费参数，Lua 1-based 数组；参数边界原样保留 |
 | `platform` | `osdk.platform` | `{ os, windows, arch }` |
-| `env(name)` | `osdk.env(name)` | 先读任务环境，再读父进程环境；缺失返回 nil |
+| `env(name)` | `osdk.env(name)` | 与 `os.getenv` 同读任务环境。外层激活已撤下的变量取原值，未设置返回 nil |
 
 `args` 和 `argv` 接收命令行点名任务的实参。作为前置任务或任务组成员执行时，这两张表为空。
 

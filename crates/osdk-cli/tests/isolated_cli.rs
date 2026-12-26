@@ -1804,6 +1804,125 @@ fn print_variable_command(name: &str) -> (String, Vec<String>, Vec<(&'static str
     }
 }
 
+#[test]
+fn task_environment_restores_and_unsets_values_from_an_outer_activation() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let argv = |key| {
+        let (program, args, _) = print_variable_command(key);
+        std::iter::once(program)
+            .chain(args)
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let home = argv("JAVA_HOME");
+    let saved = argv("RESTORED");
+    let shell = if cfg!(windows) {
+        "echo shell=[%RESTORED%]"
+    } else {
+        "echo shell=[$RESTORED]"
+    };
+    let binary = osdk();
+    std::fs::write(
+        root.join("osdk.toml"),
+        format!(
+            r#"[tasks.show]
+run = [{{argv=[{home}]}}, {{argv=[{saved}]}}, "{shell}"]
+[tasks.override]
+env = {{ JAVA_HOME = 'task-home', RESTORED = 'task-value' }}
+run = [{{argv=[{home}]}}, {{argv=[{binary:?}, "--offline", "exec", "--no-deps", "--", {saved}]}}]
+"#,
+        ),
+    )
+    .unwrap();
+    let (_, _, host) = print_variable_command("JAVA_HOME");
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        ("OSDK_MANAGED_ENV", "JAVA_HOME,RESTORED"),
+        ("JAVA_HOME", "old-home"),
+        ("OSDK_ORIG_JAVA_HOME_PRESENT", "0"),
+        ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+        ("RESTORED", "old-value"),
+        ("OSDK_ORIG_RESTORED", "user-value"),
+        ("OSDK_ORIG_RESTORED_PRESENT", "1"),
+        ("OSDK_ORIG_RESTORED_SET", "1"),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    let run = |task| {
+        let out =
+            run_isolated_in_with_env(root, root, &["--offline", "run", "--no-deps", task], &vars);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let shown = run("show");
+    assert!(!shown.contains("old-home"), "{shown}");
+    assert!(shown.contains("shell=[user-value]"), "{shown}");
+    assert_eq!(shown.matches("[user-value]").count(), 2, "{shown}");
+    let overridden = run("override");
+    assert!(
+        overridden.contains("[task-home]") && overridden.contains("[task-value]"),
+        "{overridden}"
+    );
+}
+
+#[cfg(feature = "scripts")]
+#[test]
+fn task_environment_agrees_across_lua_readers_and_children() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    std::fs::write(root.join("osdk.toml"), r#"
+[tasks.check]
+env = { TASK_VALUE = 'from-task' }
+lua = '''
+local name = platform.windows and 'task_value' or 'TASK_VALUE'
+local home = platform.windows and 'Java_Home' or 'JAVA_HOME'
+for _, get in ipairs({env, osdk.env, os.getenv}) do
+  assert(get(home) == nil)
+  assert(get("RESTORED") == "user-value")
+  assert(get(name) == "from-task")
+  assert(get("GOPROXY") == "direct")
+  assert(get("OSDK_APPLIED_GOPROXY") == nil)
+  assert(get("OSDK_MANAGED_ENV") == "CARGO_HOME")
+  assert(get("OSDK_ORIG_JAVA_HOME_SET") == nil)
+  assert(get("OSDK_ORIG_CARGO_HOME") == "user-cargo")
+end
+local command = platform.windows and 'echo [%RESTORED%][%TASK_VALUE%]' or 'echo "[$RESTORED][$TASK_VALUE]"'
+assert(exec { command = command }.stdout:find("[user-value][from-task]", 1, true))
+local custom = { [name] = "custom" }
+assert(exec { command = command, env = custom }.stdout:find("[user-value][custom]", 1, true))
+'''
+"#).unwrap();
+    let (_, _, host) = print_variable_command("JAVA_HOME");
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        (
+            "OSDK_MANAGED_ENV",
+            "JAVA_HOME,RESTORED,TASK_VALUE,GOPROXY,CARGO_HOME",
+        ),
+        ("JAVA_HOME", "old-home"),
+        ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+        ("RESTORED", "old-value"),
+        ("OSDK_ORIG_RESTORED", "user-value"),
+        ("OSDK_ORIG_RESTORED_PRESENT", "1"),
+        ("TASK_VALUE", "old-task"),
+        ("GOPROXY", "direct"),
+        ("OSDK_APPLIED_GOPROXY", "off"),
+        ("CARGO_HOME", "old-cargo"),
+        ("OSDK_ORIG_CARGO_HOME", "user-cargo"),
+        ("OSDK_ORIG_CARGO_HOME_SET", "1"),
+        ("OSDK_ORIG_CARGO_HOME_PRESENT", "1"),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    let out = run_isolated_in_with_env(
+        root,
+        root,
+        &["--offline", "run", "--no-deps", "check"],
+        &vars,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
 /// A task gets the directory's activation on top of the PATH it was given --
 /// without the entries an outer activation added. Started from a shell whose
 /// hook had activated something else, those entries used to stay in the

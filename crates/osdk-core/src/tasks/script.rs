@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use mlua::{DeserializeOptions, HookTriggers, Lua, LuaSerdeExt, Value, VmState};
 
+use super::runner::RestoredEnv;
 use crate::error::{Error, Result};
 use crate::fs::normalize_lexically;
 
@@ -67,6 +68,14 @@ pub struct ScriptContext {
 /// and here is its status" is the normal case for a task runner, not an
 /// exceptional one.
 pub fn eval(source: &str, context: &ScriptContext) -> Result<i32> {
+    eval_with_restored(source, context, RestoredEnv::default())
+}
+
+pub(super) fn eval_with_restored(
+    source: &str,
+    context: &ScriptContext,
+    restored: RestoredEnv,
+) -> Result<i32> {
     let lua = Lua::new();
     if let Some(limit) = context.timeout {
         let started = Instant::now();
@@ -84,7 +93,7 @@ pub fn eval(source: &str, context: &ScriptContext) -> Result<i32> {
             },
         );
     }
-    install_host_api(&lua, context)?;
+    install_host_api(&lua, context, restored)?;
 
     let chunk = lua.load(source).set_name(format!("task {}", context.name));
     let value: Value = chunk
@@ -111,7 +120,8 @@ pub fn eval(source: &str, context: &ScriptContext) -> Result<i32> {
     })
 }
 
-fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
+fn install_host_api(lua: &Lua, context: &ScriptContext, restored: RestoredEnv) -> Result<()> {
+    let restored = std::sync::Arc::new(restored);
     let to_lua = |error: mlua::Error| Error::other(format!("lua host api: {error}"));
     let globals = lua.globals();
     let osdk = lua.create_table().map_err(to_lua)?;
@@ -161,13 +171,14 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     // `osdk.sh(cmd)` -- run through the platform shell, return the exit code.
     let dir = context.dir.clone();
     let env = context.env.clone();
+    let inherited = restored.clone();
     let task = context.name.clone();
     let timeout = context.timeout;
     let sh = lua
         .create_function(move |_, command: String| {
             let mut child = shell_command(&command);
             child.current_dir(&dir);
-            apply_task_env(&mut child, &env);
+            apply_task_env(&mut child, &env, &inherited);
             crate::tasks::runner::run_command_to_completion(&task, "shell", child, timeout)
                 .map_err(mlua::Error::external)
         })
@@ -181,6 +192,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     // be reinterpreted. Scripts that build commands from data should use this.
     let dir = context.dir.clone();
     let env = context.env.clone();
+    let inherited = restored.clone();
     let task = context.name.clone();
     let timeout = context.timeout;
     let run = lua
@@ -193,7 +205,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
             };
             let mut child = std::process::Command::new(program);
             child.args(rest).current_dir(&dir);
-            apply_task_env(&mut child, &env);
+            apply_task_env(&mut child, &env, &inherited);
             crate::tasks::runner::run_command_to_completion(&task, program, child, timeout)
                 .map_err(mlua::Error::external)
         })
@@ -205,6 +217,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     // `exec { "prog", "arg", cwd = "subdir" }`.
     let default_dir = context.dir.clone();
     let default_env = context.env.clone();
+    let inherited = restored.clone();
     let task = context.name.clone();
     let timeout = context.timeout;
     let exec = lua
@@ -223,7 +236,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
                 (program.clone(), command)
             };
             command.current_dir(&request.cwd);
-            apply_task_env(&mut command, &request.env);
+            apply_task_env(&mut command, &request.env, &inherited);
             let captured = crate::tasks::tree::run_captured(
                 &mut command,
                 timeout,
@@ -533,13 +546,20 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     let env_lookup = context.env.clone();
     let env_fn = lua
         .create_function(move |_, name: String| {
-            Ok(env_lookup
-                .get(&name)
-                .cloned()
-                .or_else(|| std::env::var(&name).ok()))
+            if let Some(value) = super::env_value(&env_lookup, &name) {
+                return Ok(Some(value.clone()));
+            }
+            if env_lookup.keys().any(|key| super::is_path_key(key))
+                && crate::execution::PATH_RECORD_VARS
+                    .iter()
+                    .any(|k| super::same_env_key(k, &name))
+            {
+                return Ok(None);
+            }
+            Ok(restored.read(&name))
         })
         .map_err(to_lua)?;
-    osdk.set("env", env_fn).map_err(to_lua)?;
+    osdk.set("env", env_fn.clone()).map_err(to_lua)?;
 
     // The table remains the explicit, collision-resistant API. Task scripts
     // also get a small prelude so the common case reads like a task DSL rather
@@ -604,20 +624,7 @@ fn install_host_api(lua: &Lua, context: &ScriptContext) -> Result<()> {
     // freshness state and the trust checks. Redirecting the read is the smaller
     // change and keeps the process environment honest.
     let table: mlua::Table = globals.get("os").map_err(to_lua)?;
-    let env_lookup = context.env.clone();
-    let getenv = lua
-        .create_function(move |_, name: String| {
-            Ok(env_lookup.get(&name).cloned().or_else(|| {
-                if env_lookup.contains_key("PATH")
-                    && crate::execution::PATH_RECORD_VARS.contains(&name.as_str())
-                {
-                    return None;
-                }
-                std::env::var(&name).ok()
-            }))
-        })
-        .map_err(to_lua)?;
-    table.set("getenv", getenv).map_err(to_lua)?;
+    table.set("getenv", env_fn).map_err(to_lua)?;
 
     Ok(())
 }
@@ -628,7 +635,12 @@ fn shell_command(command: &str) -> std::process::Command {
         .expect("the default shell names an interpreter")
 }
 
-fn apply_task_env(command: &mut std::process::Command, env: &BTreeMap<String, String>) {
+fn apply_task_env(
+    command: &mut std::process::Command,
+    env: &BTreeMap<String, String>,
+    restored: &RestoredEnv,
+) {
+    restored.apply(command);
     if env.keys().any(|key| super::is_path_key(key)) {
         crate::execution::clear_path_record(command);
     }
@@ -694,7 +706,7 @@ fn parse_exec_request(
                     env.retain(|key, _| !super::is_path_key(key));
                     crate::execution::clear_mapped_path_record(&mut env);
                 }
-                env.insert(key, value);
+                super::set_script_env(&mut env, key, value);
             }
         }
         let input = options
