@@ -199,11 +199,25 @@ fn try_reflink(src: &Path, dst: &Path) -> Result<bool> {
 
 fn is_unsupported(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
-    matches!(e.kind(), Unsupported | InvalidInput)
-        // cross-device / not-supported errnos surface as Other on some platforms
-        || e.raw_os_error()
-            .map(|n| n == 18 /* EXDEV */ || n == 95 /* EOPNOTSUPP */ || n == 38 /* ENOSYS */)
-            .unwrap_or(false)
+    if matches!(e.kind(), Unsupported | InvalidInput) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED;
+        // reflink-copy's DeviceIoControl calls can surface HRESULT_FROM_WIN32
+        // instead of the raw Win32 error. Match the full facility and code.
+        const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0000 | ERROR_NOT_SUPPORTED;
+        matches!(
+            e.raw_os_error().map(|code| code as u32),
+            Some(ERROR_NOT_SUPPORTED | HRESULT_NOT_SUPPORTED)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        // EXDEV, EOPNOTSUPP and ENOSYS can surface as Other.
+        matches!(e.raw_os_error(), Some(18 | 95 | 38))
+    }
 }
 
 fn copy(src: &Path, dst: &Path) -> Result<()> {
@@ -263,6 +277,74 @@ mod tests {
         let used = materialize(&src, &dst, LinkMode::Copy).unwrap();
         assert_eq!(used, LinkMode::Copy);
         assert_eq!(std::fs::read(&dst).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reflink_fallback_checks_the_entire_error_code() {
+        let unsupported =
+            |code: u32| is_unsupported(&std::io::Error::from_raw_os_error(code as i32));
+        for code in [50, 0x8007_0032] {
+            assert!(unsupported(code), "{code:#x}");
+        }
+        // Missing file, access denied, sharing violation, disk full, existing
+        // file, unrelated Unix errnos and another facility with the same low bits.
+        for code in [2, 5, 32, 112, 183, 18, 38, 95] {
+            assert!(!unsupported(code), "{code:#x}");
+            assert!(!unsupported(0x8007_0000 | code), "{code:#x}");
+        }
+        assert!(!unsupported(0x8004_0032));
+    }
+
+    #[test]
+    fn explicit_reflink_materializes_an_independent_file() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("source");
+        let dst = td.path().join("destination");
+        write(&src, b"original");
+        // The temporary volume may support cloning. Use a separate file on
+        // that volume to check which mode materialize should report.
+        let probe = td.path().join("probe");
+        let expected = match reflink_copy::reflink(&src, &probe) {
+            Ok(()) => {
+                std::fs::remove_file(&probe).unwrap();
+                LinkMode::Reflink
+            }
+            Err(e) if is_unsupported(&e) => LinkMode::Copy,
+            Err(e) => {
+                let Err(Error::Io { source, .. }) = materialize(&src, &dst, LinkMode::Reflink)
+                else {
+                    panic!("unexpected clone error must propagate: {e}");
+                };
+                assert_eq!(source.raw_os_error(), e.raw_os_error());
+                assert!(!dst.exists());
+                return;
+            }
+        };
+
+        assert_eq!(
+            materialize(&src, &dst, LinkMode::Reflink).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        write(&dst, b"edited");
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reflink_preserves_an_existing_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("source");
+        let dst = td.path().join("destination");
+        write(&src, b"original");
+        write(&dst, b"keep");
+        let Err(Error::Io { source, .. }) = try_reflink(&src, &dst) else {
+            panic!("an existing file must prevent the copy fallback");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
     }
 
     #[cfg(windows)]
