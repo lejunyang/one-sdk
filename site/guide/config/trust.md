@@ -56,8 +56,9 @@ osdk untrust [PATH]
 `settings.node`（只有 `corepack` 一个 bool）和 `settings` 的 npm 选择（
 `default_installer`，在 npm 与 pnpm 间二选一，且是最低优先级兜底）同样不需要信任。
 
-两处 fail-closed：**未知的顶层 section**（对会动手的命令）和**未登记的 `settings`
-键**都判为需要信任。本 build 无法解释的键，不会因为不认识而放行。
+`osdk config list` 会警告并忽略未知的顶层键和配置段。例如，看到 `[toolz]` 的
+警告时，请检查是否想写 `[tools]`。需要检查信任的命令仍会要求批准这些未知键和
+配置段。检查安装权限时，未登记的 `settings` 键也需要批准。
 
 被拒绝时 osdk 会逐条列出命中的键及各自原因，而不是只说"未受信任"。
 

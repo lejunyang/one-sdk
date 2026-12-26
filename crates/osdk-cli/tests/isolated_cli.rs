@@ -1253,6 +1253,35 @@ fn android_license_export_skips_managed_root_and_directory_aliases() {
 }
 
 #[test]
+fn config_warnings_distinguish_unknown_keys_from_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("osdk.toml"),
+        r#"
+magic = "private-value"
+"https://private-value@example.org/" = true
+[toolz]
+node = "20"
+"#,
+    )
+    .unwrap();
+
+    let output = run_isolated(temp.path(), &["config", "list"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`magic` is not an osdk config key"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`toolz` is not an osdk config section"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("did you mean `tools`?"), "{stderr}");
+    assert!(!stderr.contains("private-value"), "{stderr}");
+}
+
+#[test]
 fn config_list_uses_only_isolated_directories() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated(temp.path(), &["config", "list"]);

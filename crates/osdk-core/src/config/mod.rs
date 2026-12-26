@@ -849,6 +849,16 @@ where
     deserialize_named_map(deserializer, |_, value| T::deserialize(value))
 }
 
+/// Quote TOML names that need escaping. A URL pasted as a name can carry
+/// credentials or a token, so never reproduce it in a diagnostic.
+fn diagnostic_key(name: &str) -> toml_edit::Key {
+    toml_edit::Key::new(if name.contains("://") {
+        "<redacted>"
+    } else {
+        name
+    })
+}
+
 /// Serde buffers flattened entries without TOML's key-aware map access.
 /// Decode each entry once from its value and retain the name it came from.
 fn deserialize_named_map<'de, D, T>(
@@ -862,12 +872,7 @@ where
         .into_iter()
         .map(|(name, value)| {
             let entry = parse(&name, value).map_err(|error| {
-                // A URL pasted as a name can carry credentials or a token.
-                let key = toml_edit::Key::new(if name.contains("://") {
-                    "<redacted>"
-                } else {
-                    &name
-                });
+                let key = diagnostic_key(&name);
                 D::Error::custom(format_args!("{error}\nin `{key}`"))
             })?;
             Ok((name, entry))
@@ -2537,13 +2542,20 @@ fn warn_unknown_top_level_keys(path: &Path, value: &toml::Value) {
         if !fresh {
             continue;
         }
-        match closest_top_level_key(&key) {
+        let kind = if value.get(&key).is_some_and(toml::Value::is_table) {
+            "section"
+        } else {
+            "key"
+        };
+        let suggestion = closest_top_level_key(&key);
+        let key = diagnostic_key(&key);
+        match suggestion {
             Some(known) => tracing::warn!(
-                "{}: `{key}` is not an osdk config section and is ignored; did you mean `{known}`?",
+                "{}: `{key}` is not an osdk config {kind} and is ignored; did you mean `{known}`?",
                 path.display()
             ),
             None => tracing::warn!(
-                "{}: `{key}` is not an osdk config section and is ignored",
+                "{}: `{key}` is not an osdk config {kind} and is ignored",
                 path.display()
             ),
         }

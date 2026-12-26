@@ -64,9 +64,11 @@ asks for re-approval.
 `settings.node` (a single `corepack` bool) and the npm choice in `settings`
 (a lowest-priority fallback between npm and pnpm) do not require trust either.
 
-Two things fail closed: an **unknown top-level section** for acting commands and
-an **unregistered `settings` key** both require trust. A key this build cannot
-interpret is not cleared just because it is unrecognized.
+`osdk config list` warns about unknown top-level keys and sections and ignores
+them. For example, a warning about `[toolz]` suggests checking whether you meant
+`[tools]`. Commands that check trust still require approval for these keys and
+sections. The install scope also requires approval for unregistered `settings`
+keys.
 
 ## What the gate covers: command scopes decide
 
