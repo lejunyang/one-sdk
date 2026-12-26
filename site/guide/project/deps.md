@@ -408,6 +408,10 @@ osdk 按这条命令自己的程序名和参数判定，给 pnpm 注入选中的
 源变量时，以你写的为准，osdk 不覆盖；程序不是包管理器的 `run`（脚本、`make`
 等）不受影响。`osdk deps --dry-run --explain` 的 `sources:` 一行说明这次的结论。
 
+覆盖 `[deps.npm].run` 后，osdk 默认跟踪项目里的 `package.json`、
+`npm-shrinkwrap.json` 和 `package-lock.json`。自定义命令读取别处的锁时，
+用 `sources` 列出全部输入。这个列表会替换默认值。
+
 ## 完整配置
 
 ```toml

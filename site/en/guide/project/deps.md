@@ -482,6 +482,10 @@ you wrote wins and osdk does not override it. A `run` whose program is not a
 package manager (a script, `make`, ...) is unaffected. The `sources:` line of
 `osdk deps --dry-run --explain` states the decision.
 
+A custom `[deps.npm].run` tracks the project’s `package.json`,
+`npm-shrinkwrap.json` and `package-lock.json` by default. If the command uses a
+lock elsewhere, list all inputs in `sources`. This replaces the defaults.
+
 ## Full configuration
 
 ```toml

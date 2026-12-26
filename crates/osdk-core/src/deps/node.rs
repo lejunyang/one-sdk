@@ -33,7 +33,7 @@ pub static NPM: DepsProviderSchema = DepsProviderSchema {
     manifests: &["package.json"],
     // npm reads the shrinkwrap first, including when both files exist.
     native_locks: &["npm-shrinkwrap.json", "package-lock.json"],
-    default_sources: &["package.json", "package-lock.json"],
+    default_sources: &["package.json", "npm-shrinkwrap.json", "package-lock.json"],
     // npm ci can leave the directory in place after clearing its contents.
     default_outputs: &[
         NODE_MODULES,

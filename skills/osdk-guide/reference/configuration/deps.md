@@ -24,7 +24,9 @@ allow_build_from_source = false
 - 空 `[deps.<provider>]` 即启用内置 provider，`auto` 默认 true。
 - `disable` 可覆盖更低层配置，但不卸载已有依赖。
 - `roots` 显式列出 monorepo 子项目；不做无界递归发现。
-- `sources` 替换默认输入；`outputs = []` 显式关闭输出跟踪。
+- `sources` 替换默认输入。`outputs = []` 显式关闭输出跟踪。
+- 自定义 `[deps.npm].run` 默认跟踪项目里的 `package.json`、`npm-shrinkwrap.json`
+  和 `package-lock.json`。若命令读取别处的锁，在 `sources` 中列出全部输入。
 - `registries` 改变来源，需要 trust；`allow_build_from_source = true`
   允许运行构建或生命周期脚本，需要更强的 ExecutesCode trust。
 - provider 对象拒绝未知字段，拼写错误不会静默忽略。

@@ -538,8 +538,8 @@ manifest 仍是成员的。单选借锁成员时，`npm ci` 在成员目录显�
 workspace 根；非冻结时降级为 `npm install`，提示会创建或更新锁。
 
 这条归属接在 Cargo 已有的 `NativeLockOwner` 通道上，按 provider 分派。新鲜度输入是
-成员清单、根清单和根锁：provider 默认的 `package-lock.json` 从输入里去掉（成员通常
-没有这个文件），换成根锁路径。`node_modules` 必需产物和 `--verify` 读的
+成员清单、根清单和根锁。内置命令将默认输入里的两种 npm 锁换成实际使用的锁路径。
+自定义 `run` 不推断归属，默认跟踪项目目录里存在的两种 npm 锁。`node_modules` 必需产物和 `--verify` 读的
 `node_modules/.package-lock.json` 收据都定位到归属根，因为 npm 把安装提升到根。
 `osdk.lock` 的成员条目记成员 manifest 加根锁相对 `osdk.lock` 的路径（如
 `../../package-lock.json`）、kind 和 sha256，不写 workspace coverage；只有确实无法

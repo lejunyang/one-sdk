@@ -4183,6 +4183,13 @@ mod tests {
             reason: None,
         };
         let config = ProviderConfig::default();
+        // An override command has no built-in lock owner. Its default
+        // fingerprint must cover either local npm lock.
+        let defaults = tracked_sources(Some(&node::NPM), &config, None, None);
+        assert_eq!(
+            defaults,
+            ["npm-shrinkwrap.json", "package-lock.json", "package.json"]
+        );
         let sources = tracked_sources(
             osdk_core::deps::provider_schema("npm"),
             &config,
@@ -4194,7 +4201,9 @@ mod tests {
             "{sources:?}"
         );
         assert!(
-            !sources.iter().any(|source| source == "package-lock.json"),
+            !sources
+                .iter()
+                .any(|source| node::NPM.native_locks.contains(&source.as_str())),
             "the member's absent lock must not stay tracked: {sources:?}"
         );
         assert!(

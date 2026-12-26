@@ -700,8 +700,9 @@ the first install after an upgrade refreshes them.
 
 The result is carried on the same `NativeLockOwner` channel Cargo uses, dispatched
 by provider. Freshness inputs are the member manifest, the root manifest and the
-root lock: the provider's default `package-lock.json` is dropped (the member
-usually has none) and the root lock's path is added. The required `node_modules`
+root lock. The built-in plan replaces both default npm lock paths with the
+effective one. A custom `run` has no inferred owner and tracks both local npm
+lockfiles by default. The required `node_modules`
 output and the `node_modules/.package-lock.json` receipt read by `--verify` both
 resolve at the owner root, because npm hoists the installation there. The
 `osdk.lock` entry records the member manifest plus the root lock's path relative
