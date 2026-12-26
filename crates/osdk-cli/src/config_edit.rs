@@ -24,6 +24,7 @@ static NEXT_CONFIG_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 /// config file. Creating a local `osdk.toml` instead would shadow the binding
 /// and silently hide every other task, tool and lock it declares.
 pub fn set_project_task(
+    active_tasks: &TaskSet,
     name: &str,
     run: &[String],
     description: Option<&str>,
@@ -101,7 +102,11 @@ pub fn set_project_task(
     let value = entry.clone().into_value().expect("task value or table");
     let task = TaskEntry::deserialize(value.into_deserializer())
         .with_context(|| format!("{}: task `{name}`", path.display()))?;
-    TaskSet::default().apply([(name.to_owned(), task)].into())?;
+    // The name can collide with an alias in this project or an inherited
+    // layer. Use the same validation the next command will run when loading it.
+    active_tasks
+        .clone()
+        .apply([(name.to_owned(), task)].into())?;
     save_doc(&path, &doc)?;
     Ok(path)
 }

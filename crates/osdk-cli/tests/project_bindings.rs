@@ -763,6 +763,18 @@ run = "echo lint"
             .unwrap()
     };
 
+    // A new task named after an active alias would make the entire config
+    // unloadable. Reject it before writing, then allow the canonical update.
+    let conflict = run_cli(&["task", "add", "check", "--run", "echo replacement"]);
+    assert!(!conflict.status.success(), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("alias `check`") && error.contains("`ci`"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&bundle_config).unwrap(), original);
+    assert!(!project.join("osdk.toml").exists());
+
     // Updating ci.run must write the bundle config in place.
     let updated = run_cli(&["task", "add", "ci", "--run", "echo ci-v2"]);
     assert!(updated.status.success(), "{updated:?}");

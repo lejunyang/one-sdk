@@ -750,6 +750,7 @@ error: task `linuxonly` is not available on this platform (os=linux)
 新的步骤。要修改 Windows 专用命令，请在 TOML 中编辑 `run_windows`。
 传入 `-d/--desc` 会替换描述，重复传入的 `--depends` 会整体替换依赖清单。
 任务已在被编辑的 TOML 中声明时，省略的选项及 `alias`、`run_post` 等其他字段保留原值。
+更新任务请用原名。如果新任务名与生效的别名冲突（包括继承的别名），`add` 会报错并保留原文件。
 `alias` 在 TOML 中编辑。要修改继承任务的原始定义，请编辑声明该任务的 TOML。
 
 项目使用外置绑定（`osdk project add`）时，被编辑的就是绑定目录里的 `osdk.toml`：

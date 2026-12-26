@@ -995,6 +995,7 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             depends,
         } => {
             let path = crate::config_edit::set_project_task(
+                set,
                 &name,
                 &run,
                 description.as_deref(),

@@ -335,8 +335,9 @@ osdk run ci --dry-run
 
 If the current project TOML already declares `ci`, use
 `osdk task add ci --run "cargo test"` to replace its `run` field while keeping
-its prerequisites, aliases, and cleanup. To change Windows-specific commands,
-edit `run_windows` in TOML.
+its prerequisites, aliases, and cleanup. Use the task's original name for
+updates. `task add` rejects names that conflict with active aliases. To change
+Windows-specific commands, edit `run_windows` in TOML.
 
 Declare `sources` and `outputs` for incremental builds. Editing a task's `run`
 command or changing the arguments passed to it triggers a rebuild even when

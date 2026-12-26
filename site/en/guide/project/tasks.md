@@ -845,8 +845,10 @@ commands, edit `run_windows` in TOML. `-d/--desc` replaces the
 description when supplied, and the repeated `--depends` values replace the
 entire prerequisite list. If the task is already defined in the TOML being
 edited, omitted options and other fields, including `alias` and `run_post`,
-retain their values. Edit `alias` in TOML. To update the original definition of
-an inherited task, edit the TOML that declares it.
+retain their values. Use the task's original name for updates. If a new name
+conflicts with an active alias, including an inherited alias, `add` reports the
+conflict and leaves the file unchanged. Edit `alias` in TOML. To update an
+inherited task at its source, edit the TOML that declares it.
 
 When the project uses an external binding (`osdk project add`), the TOML being
 edited is the one inside the binding directory: `add` and `rm` rewrite the

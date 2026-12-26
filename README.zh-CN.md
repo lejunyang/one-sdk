@@ -299,7 +299,8 @@ osdk run ci --dry-run
 ```
 
 如果当前项目 TOML 已声明 `ci`，可以用 `osdk task add ci --run "cargo test"`
-替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。要修改 Windows 专用命令，
+替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。更新任务请用原名。
+如果任务名与生效的别名冲突，`task add` 会拒绝写入。要修改 Windows 专用命令，
 请在 TOML 中编辑 `run_windows`。
 
 构建任务可声明 `sources` 和 `outputs` 启用增量执行。即使源文件没变，修改 `run`
