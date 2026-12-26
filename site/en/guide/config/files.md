@@ -26,6 +26,13 @@ osdk config migrate [--dry-run] [-g]
 file. `config list` prints selected resolved settings, not every raw TOML field;
 for example it omits `yes`, `lang`, and full source details.
 
+If `config list` reports a configuration error, check the file name and field
+path. For example, `settings.jobs` points to `jobs` under `[settings]`, where
+you can write `jobs = 8`. The index in `sources.node.custom[1].kind` starts at
+zero, so check `kind` in the second `[[sources.node.custom]]` table. With
+`extends`, field paths refer to the merged configuration, so check inherited
+files too.
+
 `get`, `set` and `unset` act on the **project** config by default, with `-g` for
 the user config, the way `git config` and `npm config` behave. `get` reports the
 merged effective value, including defaults and environment overrides; `-g` reads

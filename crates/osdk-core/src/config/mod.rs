@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -91,7 +92,7 @@ pub enum ToolConfigOrigin {
     ToolVersions(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub precedence: PrecedenceSettings,
@@ -124,10 +125,9 @@ pub struct Settings {
     pub override_tools_env: bool,
     /// Per-tool settings, persisted flat as `[settings.<tool>]`. Each entry
     /// carries common fields every tool has (`override_env`) plus that tool's
-    /// own fields. Deserialized by hand so tool-specific fields keep type
-    /// safety and unknown-field rejection (`deny_unknown_fields` is otherwise
-    /// incompatible with `flatten`; see `DepsConfig`).
-    #[serde(flatten)]
+    /// own fields. Only these dynamic keys need manual dispatch. Letting
+    /// serde read the fixed fields directly preserves their TOML key paths.
+    #[serde(flatten, deserialize_with = "deserialize_tool_settings")]
     pub tools: BTreeMap<String, ToolSettings>,
 }
 
@@ -171,7 +171,11 @@ pub struct ShimSettings {
     /// made the global `include` dangerous. Keys are matched exactly (no globs)
     /// against the owning backend id; use the global lists for cross-tool
     /// patterns.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_named_entries"
+    )]
     pub tools: BTreeMap<String, ToolShimSettings>,
 }
 
@@ -802,7 +806,10 @@ struct RawToolSettings {
 
 /// Parse one `[settings.<tool>]` value, dispatching specific fields to the
 /// struct for that tool.
-fn parse_tool_settings(tool: &str, value: toml::Value) -> Result<ToolSettings> {
+fn parse_tool_settings(
+    tool: &str,
+    value: toml::Value,
+) -> std::result::Result<ToolSettings, toml::de::Error> {
     let RawToolSettings { override_env, rest } = RawToolSettings::deserialize(value)?;
     let specific = match tool {
         "node" => ToolSpecific::Node(NodeSettings::deserialize(toml::Value::Table(rest))?),
@@ -814,8 +821,8 @@ fn parse_tool_settings(tool: &str, value: toml::Value) -> Result<ToolSettings> {
                 ToolSpecific::None
             } else {
                 let keys = rest.keys().cloned().collect::<Vec<_>>().join("`, `");
-                return Err(Error::config(format!(
-                    "unknown field(s) `{keys}` for tool `{tool}`; tools without specific settings accept only `override_env`"
+                return Err(serde::de::Error::custom(format_args!(
+                    "unknown field(s) `{keys}`; tools without specific settings accept only `override_env`"
                 )));
             }
         }
@@ -826,77 +833,46 @@ fn parse_tool_settings(tool: &str, value: toml::Value) -> Result<ToolSettings> {
     })
 }
 
-/// Deserialize [`Settings`] by hand, mirroring `ToolConfigEntry`: capture the
-/// whole table first so field-level errors (a typo in a tool-specific key)
-/// surface with their real cause instead of an opaque "did not match".
-impl<'de> Deserialize<'de> for Settings {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::Error as _;
+fn deserialize_tool_settings<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, ToolSettings>, D::Error> {
+    deserialize_named_map(deserializer, parse_tool_settings)
+}
 
-        let mut table = toml::Table::deserialize(deserializer)?;
-        let defaults = Settings::default();
+fn deserialize_named_entries<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    deserialize_named_map(deserializer, |_, value| T::deserialize(value))
+}
 
-        fn take_or<T, E>(
-            table: &mut toml::Table,
-            key: &str,
-            default: T,
-        ) -> std::result::Result<T, E>
-        where
-            T: serde::de::DeserializeOwned,
-            E: serde::de::Error,
-        {
-            match table.remove(key) {
-                Some(value) => T::deserialize(value).map_err(E::custom),
-                None => Ok(default),
-            }
-        }
-
-        let precedence = take_or(&mut table, "precedence", defaults.precedence)?;
-        let link_mode = take_or(&mut table, "link_mode", defaults.link_mode)?;
-        let jobs = take_or(&mut table, "jobs", defaults.jobs)?;
-        let yes = take_or(&mut table, "yes", defaults.yes)?;
-        let verify_signatures =
-            take_or(&mut table, "verify_signatures", defaults.verify_signatures)?;
-        let require_checksums =
-            take_or(&mut table, "require_checksums", defaults.require_checksums)?;
-        let attestations = take_or(&mut table, "attestations", defaults.attestations)?;
-        let offline = take_or(&mut table, "offline", defaults.offline)?;
-        let download_cache = take_or(&mut table, "download_cache", defaults.download_cache)?;
-        let lang = take_or(&mut table, "lang", defaults.lang)?;
-        let prerelease = take_or(&mut table, "prerelease", defaults.prerelease)?;
-        let shims = take_or(&mut table, "shims", defaults.shims)?;
-        let override_tools_env = take_or(
-            &mut table,
-            "override_tools_env",
-            defaults.override_tools_env,
-        )?;
-
-        let mut tools = BTreeMap::new();
-        for (tool, value) in table {
-            let parsed = parse_tool_settings(&tool, value).map_err(D::Error::custom)?;
-            tools.insert(tool, parsed);
-        }
-
-        Ok(Settings {
-            precedence,
-            link_mode,
-            jobs,
-            yes,
-            verify_signatures,
-            require_checksums,
-            attestations,
-            offline,
-            download_cache,
-            lang,
-            prerelease,
-            shims,
-            override_tools_env,
-            tools,
+/// Serde buffers flattened entries without TOML's key-aware map access.
+/// Decode each entry once from its value and retain the name it came from.
+fn deserialize_named_map<'de, D, T>(
+    deserializer: D,
+    parse: impl Fn(&str, toml::Value) -> std::result::Result<T, toml::de::Error>,
+) -> std::result::Result<BTreeMap<String, T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    toml::Table::deserialize(deserializer)?
+        .into_iter()
+        .map(|(name, value)| {
+            let entry = parse(&name, value).map_err(|error| {
+                // A URL pasted as a name can carry credentials or a token.
+                let key = toml_edit::Key::new(if name.contains("://") {
+                    "<redacted>"
+                } else {
+                    &name
+                });
+                D::Error::custom(format_args!("{error}\nin `{key}`"))
+            })?;
+            Ok((name, entry))
         })
-    }
+        .collect()
 }
 
 /// Serialize [`ToolSettings`] as a flat map: common fields plus the specific
@@ -972,7 +948,7 @@ pub struct SourcesConfig {
     /// TTL for cached probe results, as a human string like "6h".
     pub cache_ttl: String,
     /// Per-tool source overrides.
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "deserialize_tool_sources")]
     pub per_tool: BTreeMap<String, ToolSources>,
     /// Package-registry configuration is persisted under the top-level
     /// `[registries]` table. It lives here internally so adding it does not
@@ -1320,6 +1296,42 @@ pub struct ToolSources {
     /// Override pre-existing provider environment variables.
     #[serde(default)]
     pub env_force: bool,
+}
+
+/// TOML tracks map keys but not array indices. Move the array out so we
+/// can decode each source once, retaining its index. Leave a non-array value
+/// to the ordinary ToolSources decoder for the usual type error.
+fn deserialize_tool_sources<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, ToolSources>, D::Error> {
+    deserialize_named_map(deserializer, |_, mut value| {
+        // Serde also accepts structs as positional arrays. In that form
+        // custom is ToolSources' third field and kind is Source's second.
+        let custom = match &mut value {
+            toml::Value::Array(fields) => fields.get_mut(2),
+            table => table.get_mut("custom"),
+        }
+        .and_then(toml::Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+        let mut sources = ToolSources::deserialize(value)?;
+        for (index, entry) in custom.into_iter().enumerate() {
+            // Unlike serde's flattened map, toml::Value accepts a unit
+            // variant as { mirror = {} }. Keep kind a string in this file.
+            let kind = entry.get("kind").or_else(|| entry.get(1));
+            if let Some(kind) = kind.filter(|kind| !kind.is_str()) {
+                return Err(toml::de::Error::custom(format_args!(
+                    "invalid type: {}, expected a string\nin `custom[{index}].kind`",
+                    kind.type_str()
+                )));
+            }
+            let source = Source::deserialize(entry).map_err(|error| {
+                toml::de::Error::custom(format_args!("{error}\nin `custom[{index}]`"))
+            })?;
+            sources.custom.push(source);
+        }
+        Ok(sources)
+    })
 }
 
 /// Persisted `[tools]` entry. Legacy strings remain supported, while structured
@@ -1823,16 +1835,16 @@ pub struct SkillsDefaults {
 /// The `[skills]` table as written in a file: optional top-level defaults plus a
 /// flattened map of named skill entries.
 ///
-/// Split from [`SkillsDefaults`] so the top-level keys stay `deny_unknown_fields`
-/// while the named entries flatten in beside them, exactly as `[deps]` combines
-/// `disable`/`roots` with `[deps.<provider>]`.
+/// Read the fixed keys directly so TOML can report a bad default by name
+/// before flattening the remaining keys into named entries.
 #[cfg(feature = "install")]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SkillsFile {
-    #[serde(flatten)]
-    defaults: SkillsDefaults,
-    #[serde(flatten)]
+    default_agents: Vec<String>,
+    scope: Option<String>,
+    link_mode: Option<String>,
+    #[serde(flatten, deserialize_with = "deserialize_named_entries")]
     entries: BTreeMap<String, SkillDeclaration>,
 }
 
@@ -2074,8 +2086,8 @@ impl Config {
             // Named skills extend/replace by name, like models. Top-level
             // `[skills]` defaults replace as a unit only when the layer states
             // them, so a project block does not silently blank a user default.
-            self.skills.extend(file.skills.entries);
-            let defaults = file.skills.defaults;
+            let defaults = file.skills;
+            self.skills.extend(defaults.entries);
             if !defaults.default_agents.is_empty() {
                 self.skills_defaults.default_agents = defaults.default_agents;
             }
@@ -2589,22 +2601,66 @@ fn with_config_path(path: &Path, error: Error) -> Error {
     } else {
         ""
     };
-    // `Display` appends the key path on its own paragraph; keep one line.
-    let detail = error.to_string().trim_end().replace(
-        "
-
-in ", " in ",
-    );
+    let detail = config_error_detail(&error);
     Error::config(format!("{}: {detail}{hint}", path.display()))
+}
+
+/// A TOML value error exposes its path only through Display. At each
+/// flattened map or array boundary another "in `key`" can be appended,
+/// innermost first. Keep the underlying type/choices and report one path.
+fn config_error_detail(error: &toml::de::Error) -> String {
+    let rendered = error.to_string();
+    let mut message = rendered.trim_end();
+    let mut path = String::new();
+    while let Some((cause, segment)) = message.rsplit_once("\nin `") {
+        let Some(segment) = segment.strip_suffix('`') else {
+            break;
+        };
+        // An invalid enum string can itself contain a newline and "in `".
+        // Backticks inside a quoted TOML key are legitimate, though.
+        let quoted = matches!(segment.as_bytes(), [b'"', .., b'"'] | [b'\'', .., b'\'']);
+        if segment.contains('\n') || (segment.contains('`') && !quoted) {
+            break;
+        }
+        if !path.is_empty() {
+            path.push('.');
+        }
+        path.push_str(segment);
+        message = cause.trim_end();
+    }
+
+    // A misplaced URL or header may contain credentials. Serde includes
+    // rejected strings and enum values verbatim before the expected type.
+    let mut detail = message.to_owned();
+    for prefix in [
+        "invalid type: string",
+        "invalid value: string",
+        "unknown variant",
+    ] {
+        if message.starts_with(prefix) {
+            detail = match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{prefix}, expected {expected}"),
+                None => prefix.to_owned(),
+            };
+            break;
+        }
+    }
+    if !path.is_empty() {
+        detail.push_str(&format!(" in `{path}`"));
+    }
+    detail
 }
 
 fn sanitize_config_parse_error(error: toml::de::Error) -> Error {
     let message = error.message();
-    if message.contains("invalid container runtime") {
+    // Only match the container decoder's own errors. A rejected value in an
+    // unrelated field may itself contain the same words.
+    let message = message.strip_prefix("config error: ").unwrap_or(message);
+    if message.starts_with("invalid container runtime") {
         Error::config("invalid container runtime (expected auto|docker|containerd)")
-    } else if message.contains("invalid Buildx builder selector") {
+    } else if message.starts_with("invalid Buildx builder selector") {
         Error::config("invalid container builder (expected auto or a safe ASCII name)")
-    } else if message.contains("invalid container platform") {
+    } else if message.starts_with("invalid container platform") {
         Error::config("invalid container platform (expected runtime or OS/ARCH[/VARIANT])")
     } else {
         Error::TomlDe(error)
@@ -4051,6 +4107,124 @@ X = \"1\"
         assert!(shape.contains("`tools.node`"), "{shape}");
         assert!(shape.contains("quoted strings"), "{shape}");
         assert!(!shape.contains('\n'), "{shape}");
+    }
+
+    fn assert_field_error(text: &str, field: &str, expected: &str) {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("osdk.toml");
+        std::fs::write(&path, text).unwrap();
+        let error = Config::load_user(&path).unwrap_err().to_string();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains(&format!("`{field}`")), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("private-value"), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+    }
+
+    #[test]
+    fn config_errors_locate_settings_and_preserve_type_and_choice_hints() {
+        for (key, value, expected) in [
+            ("jobs", "'private-value'", "expected usize"),
+            ("jobs", "[4]", "expected usize"),
+            ("jobs", "'invalid container runtime'", "expected usize"),
+            ("link_mode", r#""line\nin `private-value`""#, "`hardlink`"),
+            ("offline", "1", "expected a boolean"),
+            ("yes", "'private-value'", "expected a boolean"),
+            ("link_mode", "'private-value'", "`hardlink`"),
+            ("prerelease", "'private-value'", "`if-explicit`"),
+            ("attestations", "'private-value'", "`if-available`"),
+            ("precedence.tools", "'private-value'", "`native`"),
+            ("shims.include", "'private-value'", "expected a sequence"),
+        ] {
+            assert_field_error(
+                &format!("[settings]\n{key} = {value}"),
+                &format!("settings.{key}"),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn config_errors_locate_typed_and_common_tool_settings() {
+        assert_field_error(
+            "[settings.node]\ncorepack = true\nbogus_option = 1",
+            "settings.node",
+            "unknown field `bogus_option`",
+        );
+        assert_field_error(
+            "[settings.pnpm]\noverride_env = 'private-value'",
+            "settings.pnpm.override_env",
+            "expected a boolean",
+        );
+        assert_field_error(
+            "[settings.\"x`a\"]\noverride_env = 'private-value'",
+            "settings.\"x`a\".override_env",
+            "expected a boolean",
+        );
+        assert_field_error(
+            "[settings.shims.tools.\"a.b\"]\ninclude = 'private-value'",
+            "settings.shims.tools.\"a.b\".include",
+            "expected a sequence",
+        );
+        assert_field_error(
+            "[settings.npm]\ndefault_installer = 'private-value'",
+            "settings.npm.default_installer",
+            "`pnpm`",
+        );
+    }
+
+    #[test]
+    fn config_errors_distinguish_skill_defaults_from_named_entries() {
+        assert_field_error(
+            "[skills]\ndefault_agents = 'private-value'",
+            "skills.default_agents",
+            "expected a sequence",
+        );
+        assert_field_error(
+            "[skills.web]\nsource = 'github:a/b'\nagents = 'private-value'",
+            "skills.web.agents",
+            "expected a sequence",
+        );
+    }
+
+    #[test]
+    fn config_errors_locate_source_overrides_and_index_custom_sources() {
+        assert_field_error(
+            "[sources.\"https://private-value@example.org/demo\"]\ndisable = true",
+            "sources.\"<redacted>\".disable",
+            "expected a sequence",
+        );
+        assert_field_error(
+            "[sources.node]\ndisable = 'private-value'",
+            "sources.node.disable",
+            "expected a sequence",
+        );
+        assert_field_error(
+            "[[sources.node.custom]]\nid = 'a'\nkind = 'mirror'\ndownload_url = 'https://example.org'\n\
+             [[sources.node.custom]]\nid = 'b'\nkind = 'private-value'\ndownload_url = 'https://example.org'",
+            "sources.node.custom[1].kind",
+            "`official`",
+        );
+        assert_field_error(
+            "[[sources.node.custom]]\nid = 'a'\nkind = 'mirror'\ndownload_url = 'https://example.org'\nheaders = 'private-value'",
+            "sources.node.custom[0].headers",
+            "expected a sequence",
+        );
+    }
+
+    #[test]
+    fn config_errors_reject_table_spellings_of_source_kind() {
+        for text in [
+            "[[sources.node.custom]]\nid = 'a'\nkind = {official = {}}\ndownload_url = 'https://example.org'",
+            "sources.node = ['pin', [], [['a', {mirror = []}, 'index', 'https://example.org']]]",
+        ] {
+            assert_field_error(text, "sources.node.custom[0].kind", "expected a string");
+        }
+        let file: ConfigFile = toml::from_str(
+            "sources.node = ['pin', [], [['a', 'mirror', 'index', 'https://example.org']]]",
+        )
+        .unwrap();
+        assert_eq!(file.sources.unwrap().per_tool["node"].custom[0].id, "a");
     }
 
     #[test]
