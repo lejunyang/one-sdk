@@ -86,7 +86,7 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
         .canonicalize()
         .context("canonicalizing dependency cwd")?;
     let Some(config_path) = app.ctx.config.project_config_path.clone() else {
-        report_undeclared(&cwd)?;
+        report_undeclared(&cwd, &app.ctx.config.deps.disable)?;
         return Ok(());
     };
     let rel_base = app
@@ -120,7 +120,7 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
         deps_config
     };
     if deps_config.providers.is_empty() && deps_config.projects.is_empty() {
-        report_undeclared(&cwd)?;
+        report_undeclared(&cwd, &deps_config.disable)?;
         return Ok(());
     }
     // Local dependency units keep their own locks. External units must stay
@@ -2797,7 +2797,7 @@ fn command_line(plan: &RunPlan) -> String {
 }
 
 /// With no `[deps]` section, say what was found and how to opt in -- do not act.
-fn report_undeclared(cwd: &Path) -> anyhow::Result<()> {
+fn report_undeclared(cwd: &Path, disabled: &[String]) -> anyhow::Result<()> {
     let all: Vec<&'static DepsProviderSchema> = deps::PROVIDERS.to_vec();
     let detected = deps::discover(cwd, None, &all)?;
     if detected.is_empty() {
@@ -2839,6 +2839,13 @@ fn report_undeclared(cwd: &Path) -> anyhow::Result<()> {
             _ => None,
         };
         if let Some(provider) = suggestion {
+            if disabled.iter().any(|id| id == provider) {
+                println!(
+                    "    {}",
+                    osdk_core::t!("msg.deps_owner_disabled", provider = provider)
+                );
+                continue;
+            }
             println!(
                 "    {}",
                 osdk_core::t!("msg.deps_suggest_provider", provider = provider)

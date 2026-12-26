@@ -2417,6 +2417,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "msg.deps_owner_disabled",
+        (
+            "{provider} is disabled by deps.disable.",
+            "deps.disable 已禁用 {provider}。",
+        ),
+    );
+    m.insert(
         "msg.deps_suggest_provider",
         (
             "enable in osdk.toml: [deps.{provider}]",

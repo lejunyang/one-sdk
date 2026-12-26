@@ -5,7 +5,8 @@
 
 没有 `[deps]` 时只列清单和候选，能确认唯一提供者时才建议配置。Node 项目需有精确的
 `packageManager` 声明或唯一的原生锁文件。声明无效或锁有冲突时提示核对，仍成功退出。
-启用提供者后再用 `osdk deps --dry-run --explain` 验证计划。
+被 `deps.disable` 禁用的提供者仍列为候选，不建议启用。启用提供者后再用
+`osdk deps --dry-run --explain` 验证计划。
 
 ```bash
 osdk deps [PROVIDER_OR_ROOTED_ID...] [OPTIONS]

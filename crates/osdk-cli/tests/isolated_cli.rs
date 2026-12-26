@@ -14840,6 +14840,25 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
 }
 
 #[test]
+fn deps_lists_disabled_candidates_without_recommending_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("osdk.toml"), "[deps]\ndisable=['pnpm']\n").unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    std::fs::write(root.join("go.mod"), "module example.test/demo\n").unwrap();
+    for lang in ["en", "zh"] {
+        let out = run_isolated(root, &["--lang", lang, "deps", "--list", "--explain"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("bun, npm, pnpm, yarn"), "{text}");
+        assert!(text.contains("deps.disable"), "{text}");
+        assert!(!text.contains("[deps.pnpm]"), "{text}");
+        assert!(text.contains("[deps.go]"), "{text}");
+    }
+}
+
+#[test]
 fn deps_suggests_only_an_unambiguous_provider_without_a_declaration() {
     for (manifest, locks, expected) in [
         (r#"{"packageManager":"pnpm@10.1.2"}"#, &[][..], Some("pnpm")),
