@@ -1411,6 +1411,10 @@ fn npm_shrinkwrap_takes_precedence_in_the_owner_and_its_members() {
     // Same kind, different owner. The old relative record still resolves
     // to a matching digest, but npm would now use the new member lock.
     write(root, "package-lock.json", r#"{"lockfileVersion":2}"#);
+    write(root, "package.json", "{}");
+    let output = run(root, root, &["deps", "//apps/shared:npm", "--verify"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("L1 package-lock.json is missing"), "{text}");
     write(
         root,
         "apps/shared/package-lock.json",

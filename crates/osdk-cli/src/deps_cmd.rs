@@ -1435,19 +1435,23 @@ fn effective_native_lock_path(
         if let Some(lock) = &owner.lock {
             return (lock.clone(), crate::lockfile::relative_to_lock(base, lock));
         }
-        if deep::is_absolute_recorded_path(&native.path) {
-            // The effective lock is gone, which is a real failure: report the
-            // path this checkout expects rather than the stale absolute one.
-            let missing = owner.root.join("package-lock.json");
-            return (missing.clone(), display_path(&missing));
+        // A former member cannot use its old ancestor lock once the workspace
+        // no longer declares it. Keep non-native external bundle paths below.
+        let name = native.path.rsplit(['/', '\\']).next().unwrap_or_default();
+        if deps::node::NPM.native_locks.contains(&name)
+            || deep::is_absolute_recorded_path(&native.path)
+        {
+            let missing = owner.root.join(if native.kind == "npm-shrinkwrap" {
+                "npm-shrinkwrap.json"
+            } else {
+                "package-lock.json"
+            });
+            let display = crate::lockfile::relative_to_lock(base, &missing);
+            return (missing, display);
         }
     }
     let resolved = deep::resolve_native_lock_path(base, &native.path);
     (resolved, native.path.clone())
-}
-
-fn display_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 /// A tool `deps` resolved, and the bin directories it contributes.
