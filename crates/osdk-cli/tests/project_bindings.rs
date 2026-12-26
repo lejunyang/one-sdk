@@ -710,6 +710,49 @@ ci = { run = "echo ci", depends = ["build", "format"] }
 }
 
 #[test]
+fn task_rm_can_edit_an_inline_tasks_table_in_the_selected_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let nested = project.join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&nested)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", ".."]);
+    assert!(add.status.success(), "{add:?}");
+    let config = only_bundle_dir(root).join("osdk.toml");
+    let original = r#"tasks = { build = "echo build", lint = { run = "echo lint", alias = ["check"] } } # tasks
+
+[settings]
+lang = "en"
+"#;
+    std::fs::write(&config, original).unwrap();
+    let removed = cli(&["task", "rm", "build"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let remaining = original.replace(r#" build = "echo build","#, "");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), remaining);
+    let missing = cli(&["task", "rm", "build"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), remaining);
+    let alias = cli(&["run", "check"]);
+    assert!(alias.status.success(), "{alias:?}");
+    assert_eq!(String::from_utf8_lossy(&alias.stdout).trim_end(), "lint");
+    let removed = cli(&["task", "rm", "lint"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let final_doc: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert!(!final_doc.contains_key("tasks"));
+    assert_eq!(final_doc["settings"]["lang"].as_str(), Some("en"));
+    assert!(!project.join("osdk.toml").exists());
+    assert!(!nested.join("osdk.toml").exists());
+}
+
+#[test]
 fn task_add_and_rm_edit_the_bundle_not_a_shadow_local_config() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

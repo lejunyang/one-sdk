@@ -757,6 +757,7 @@ error: task `linuxonly` is not available on this platform (os=linux)
 `add` 与 `rm` 直接改写绑定文件，不会在项目目录新建遮蔽绑定的本地 `osdk.toml`，
 绑定里的其他任务、工具和锁继续生效。
 
+`add` 和 `rm` 都支持 `[tasks]` 和内联表 `tasks = { build = "cargo build" }`。
 新建任务时，只有一条命令且没有元数据的任务会写成简写字符串。更新时，原有任务表
 保持原有形式，简写任务展开成表。`add` 与 `rm` 保留周围的注释、缩进和条目顺序。
 `add` 会校验更新后的任务定义再保存。将 `file` 或 `lua` 任务改为 `run` 时，

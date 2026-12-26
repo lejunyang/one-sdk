@@ -855,6 +855,8 @@ edited is the one inside the binding directory: `add` and `rm` rewrite the
 binding file instead of creating a local `osdk.toml` in the project tree that
 would shadow it, so the binding's other tasks, tools and lock keep working.
 
+Both `add` and `rm` support `[tasks]` and inline tables such as
+`tasks = { build = "cargo build" }`.
 A new task with one command and no metadata is written as a shorthand string.
 Existing task tables keep their form. Updating a shorthand task expands it into
 a table. `add` and `rm` preserve the surrounding comments, indentation and

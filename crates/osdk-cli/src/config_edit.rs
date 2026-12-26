@@ -148,7 +148,10 @@ pub fn remove_project_task(name: &str) -> Result<(PathBuf, bool)> {
     };
     let mut doc = load_doc(&path)?;
 
-    let Some(tasks) = doc.get_mut("tasks").and_then(toml_edit::Item::as_table_mut) else {
+    let Some(tasks) = doc
+        .get_mut("tasks")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
         return Ok((path, false));
     };
     let removed = tasks.remove(name).is_some();
