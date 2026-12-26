@@ -429,9 +429,24 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
     })
 }
 
+const JAVA_SNAPSHOT: [&str; 3] = [
+    "OSDK_ORIG_JAVA_HOME",
+    "OSDK_ORIG_JAVA_HOME_PRESENT",
+    "OSDK_ORIG_JAVA_HOME_SET",
+];
+
+/// Ownership comes from the caller and the selected environment. Neither a
+/// task nor a Lua exec override may supply a replacement list or Java snapshot.
+pub(super) fn is_java_record(key: &str) -> bool {
+    super::same_env_key(key, "OSDK_MANAGED_ENV")
+        || JAVA_SNAPSHOT
+            .iter()
+            .any(|name| super::same_env_key(key, name))
+}
+
 /// Restore only variables an outer hook owned and this directory no longer
-/// sets. Keep removals distinct from empty values and preserve native strings
-/// when passing a saved value to a child.
+/// sets. Track a task-selected Java home so a nested invocation can undo it.
+/// Keep removals distinct from empty values and preserve native strings.
 #[derive(Clone, Default)]
 pub(super) struct RestoredEnv(BTreeMap<String, Option<std::ffi::OsString>>);
 
@@ -445,7 +460,24 @@ impl RestoredEnv {
         }
     }
 
-    #[cfg(feature = "scripts")]
+    /// An explicit task or command value belongs to the caller. Keep other
+    /// managed keys and their snapshots available to nested invocations.
+    pub(super) fn release_java(&mut self) {
+        let managed = self.read("OSDK_MANAGED_ENV").unwrap_or_default();
+        let retained = managed
+            .split(',')
+            .filter(|name| !super::same_env_key(name, "JAVA_HOME"))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.0.insert(
+            "OSDK_MANAGED_ENV".into(),
+            (!retained.is_empty()).then(|| retained.into()),
+        );
+        for key in JAVA_SNAPSHOT {
+            self.0.insert(key.into(), None);
+        }
+    }
+
     pub(super) fn read(&self, key: &str) -> Option<String> {
         match super::env_value(&self.0, key) {
             Some(value) => value.as_ref()?.to_str().map(str::to_owned),
@@ -466,7 +498,7 @@ pub struct TaskEnv {
 impl TaskEnv {
     // Reconstruct the hook's unset list against the final activation layers.
     // Do this before task overrides so a nested osdk sees them as user values.
-    fn restored(&self) -> RestoredEnv {
+    fn restored(&self, task: Option<&TaskDef>) -> RestoredEnv {
         let previous = std::env::var("OSDK_MANAGED_ENV").unwrap_or_default();
         let mut kept = Vec::new();
         let mut edits = BTreeMap::new();
@@ -475,7 +507,11 @@ impl TaskEnv {
             .filter(|k| crate::activate::valid_env_name(k))
         {
             if super::env_value(&self.set_vars, key).is_some() {
-                kept.push(key);
+                kept.push(if super::same_env_key(key, "JAVA_HOME") {
+                    "JAVA_HOME"
+                } else {
+                    key
+                });
                 continue;
             }
             edits.insert(key.into(), crate::execution::original_env(key));
@@ -486,11 +522,29 @@ impl TaskEnv {
                 edits.insert(crate::execution::APPLIED_GOPROXY.into(), None);
             }
         }
-        if !edits.is_empty() {
+        let explicit = task.is_some_and(|def| super::env_value(&def.env, "JAVA_HOME").is_some());
+        let selected = super::env_value(&self.set_vars, "JAVA_HOME").is_some();
+        if selected && !explicit && !kept.contains(&"JAVA_HOME") {
+            // With no shell hook, this task is the first owner. Never replace
+            // a snapshot inherited from a hook or a previous task.
+            let original = std::env::var_os("JAVA_HOME");
+            edits.insert(
+                "OSDK_ORIG_JAVA_HOME_PRESENT".into(),
+                Some(if original.is_some() { "1" } else { "0" }.into()),
+            );
+            edits.insert("OSDK_ORIG_JAVA_HOME".into(), original);
+            edits.insert("OSDK_ORIG_JAVA_HOME_SET".into(), Some("1".into()));
+            kept.push("JAVA_HOME");
+        }
+        if !edits.is_empty() || selected {
             let managed = (!kept.is_empty()).then(|| kept.join(",").into());
             edits.insert("OSDK_MANAGED_ENV".into(), managed);
         }
-        RestoredEnv(edits)
+        let mut restored = RestoredEnv(edits);
+        if explicit {
+            restored.release_java();
+        }
+        restored
     }
 
     /// Shell, argv and Lua must agree on both the value and the part osdk
@@ -529,11 +583,13 @@ impl TaskEnv {
         current_path: &str,
         root: &Path,
     ) {
-        self.restored().apply(command);
-        for (key, value) in &self.set_vars {
-            command.env(key, value);
-        }
-        command.envs(&task.env);
+        self.restored(Some(task)).apply(command);
+        command.envs(
+            self.set_vars
+                .iter()
+                .chain(&task.env)
+                .filter(|(key, _)| !is_java_record(key)),
+        );
         // Even with no prefix, the ambient path excludes any outer activation.
         if let Ok((path, prefix_len)) = self.path(current_path, Some(task)) {
             command.env("PATH", &path);
@@ -667,6 +723,7 @@ impl Spawner for ProcessSpawner {
                 super::set_script_env(&mut env, key.clone(), value.clone());
             }
         }
+        env.retain(|key, _| !is_java_record(key));
         let arguments = self.arguments_for(task).cloned().unwrap_or_default();
         env.extend(arguments.env_vars());
         if let Ok((path, prefix_len)) = self.env.path(&self.base_path, self.defs.get(task)) {
@@ -698,7 +755,7 @@ impl Spawner for ProcessSpawner {
             env,
             timeout: self.timeout,
         };
-        script::eval_with_restored(source, &context, self.env.restored())
+        script::eval_with_restored(source, &context, self.env.restored(self.defs.get(task)))
     }
 
     fn run_argv(&mut self, task: &str, argv: &[String], dir: &Path) -> Result<i32> {

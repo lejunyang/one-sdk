@@ -42,6 +42,11 @@ shell、argv 和 Lua 共用这一设置，子进程不再携带外层或当前�
 `env` 前恢复外层激活中当前项目已不用的变量，并从子进程环境中清除这些变量的管理记录，
 避免嵌套调用再次恢复旧值。当前项目仍管理的变量保留原记录。
 
+任务首次注入 `JAVA_HOME` 时，即使 shell 没有激活，也会为子进程保存原值和是否存在的标记。
+后续任务沿用已有记录。任务或 Lua 的 `exec` 显式设置 `JAVA_HOME` 时，osdk 只为相应子进程
+撤下 Java 的管理记录。任务和 Lua 的 `env` 表不能改写 `OSDK_MANAGED_ENV` 或
+`OSDK_ORIG_JAVA_HOME` 及其 `_PRESENT`、`_SET` 标记。
+
 ## 解析顺序与 shim 优先级
 
 活跃版本由共享 `resolve_active_config` / `resolve_selection` 路径选择。`settings.precedence.tool_order` 按来源类型排序，同类选最近声明；`tool_conflicts` 控制冲突检查。项目 `extends`、原生文件与全局配置的完整规则见[版本解析](./resolution#可配置的声明优先级)。显式版本与锁重放不参与重新排序。

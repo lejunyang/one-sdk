@@ -1804,6 +1804,111 @@ fn print_variable_command(name: &str) -> (String, Vec<String>, Vec<(&'static str
     }
 }
 
+#[cfg(feature = "scripts")]
+#[test]
+fn nested_java_tasks_preserve_the_callers_home_and_explicit_overrides() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let a = root.join("A");
+    let b = root.join("B");
+    let jdk = root.join("installs").join("java").join("21.0.1");
+    for dir in [&a, &b, &jdk.join("bin")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(jdk.join(".osdk-complete"), "").unwrap();
+    let binary = osdk();
+    let home = if cfg!(windows) {
+        "Java_Home"
+    } else {
+        "JAVA_HOME"
+    };
+    let marker = if cfg!(windows) {
+        "Osdk_Managed_Env"
+    } else {
+        "OSDK_MANAGED_ENV"
+    };
+    std::fs::write(a.join("osdk.toml"), format!(r#"
+[tools]
+java = "21.0.1"
+[tasks.outer]
+dir = "../B"
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.explicit]
+dir = "../B"
+env = {{ {home} = "from-task" }}
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.forged]
+dir = "../B"
+env = {{ {marker} = "JAVA_HOME", OSDK_ORIG_JAVA_HOME = "forged", OSDK_ORIG_JAVA_HOME_PRESENT = "1", OSDK_ORIG_JAVA_HOME_SET = "1" }}
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.script]
+lua = '''
+local original = env("OSDK_ORIG_JAVA_HOME")
+local result = exec {{ env("TEST_OSDK"), "--offline", "run", "probe", cwd = "../B",
+  env = {{ {home} = "from-lua", {marker} = "JAVA_HOME", OSDK_ORIG_JAVA_HOME = "forged", OSDK_ORIG_JAVA_HOME_PRESENT = "1" }} }}
+assert(result.success, result.stderr)
+assert(env("OSDK_ORIG_JAVA_HOME") == original)
+assert(env("JAVA_HOME") == env("TEST_JDK"))
+'''
+[tasks.inside]
+lua = '''
+assert(os.getenv("JAVA_HOME") == env("TEST_JDK"))
+assert(("," .. env("OSDK_MANAGED_ENV") .. ","):find(",JAVA_HOME,", 1, true))
+assert(env("OSDK_ORIG_JAVA_HOME_SET") == "1")
+assert(env("OSDK_ORIG_JAVA_HOME_PRESENT") == (env("EXPECTED") and "1" or "0"))
+assert(env("OSDK_ORIG_JAVA_HOME") == env("EXPECTED"))
+'''
+"#)).unwrap();
+    std::fs::write(
+        b.join("osdk.toml"),
+        r#"
+[tasks.probe]
+lua = '''
+assert(env("JAVA_HOME") == env("EXPECTED"), "unexpected B home: " .. tostring(env("JAVA_HOME")))
+assert(not env("OSDK_ORIG_JAVA_HOME_SET"))
+assert(not ("," .. (env("OSDK_MANAGED_ENV") or "") .. ","):find(",JAVA_HOME,", 1, true))
+local result = exec { env("TEST_OSDK"), "--offline", "run", "inside", cwd = "../A" }
+assert(result.success, result.stderr)
+'''
+"#,
+    )
+    .unwrap();
+    for (task, activated, original, expected) in [
+        ("outer", false, None, None),
+        ("outer", false, Some(""), Some("")),
+        ("outer", false, Some("user"), Some("user")),
+        ("outer", true, Some("user"), Some("user")),
+        ("explicit", true, Some("user"), Some("from-task")),
+        ("forged", false, Some("user"), Some("user")),
+        ("script", false, None, Some("from-lua")),
+        ("script", true, Some("user"), Some("from-lua")),
+    ] {
+        let mut vars = vec![
+            ("TEST_OSDK", binary.to_str().unwrap()),
+            ("TEST_JDK", jdk.to_str().unwrap()),
+        ];
+        if let Some(expected) = expected {
+            vars.push(("EXPECTED", expected));
+        }
+        if activated {
+            vars.extend([
+                ("JAVA_HOME", "another-project"),
+                ("OSDK_MANAGED_ENV", "JAVA_HOME"),
+                ("OSDK_ORIG_JAVA_HOME", original.unwrap()),
+                ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+                ("OSDK_ORIG_JAVA_HOME_PRESENT", "1"),
+            ]);
+        } else if let Some(original) = original {
+            vars.push(("JAVA_HOME", original));
+        }
+        let out = run_isolated_in_with_env(root, &a, &["--offline", "run", task], &vars);
+        assert!(
+            out.status.success(),
+            "{task} active={activated} original={original:?}: {out:?}"
+        );
+    }
+}
+
 #[test]
 fn task_environment_restores_and_unsets_values_from_an_outer_activation() {
     let t = tempfile::tempdir().unwrap();
@@ -13994,11 +14099,14 @@ fn native_container_help_is_localized() {
 
 /// A complete isolated install of @antfu/ni on node 1.0.0, as npm leaves it.
 #[cfg(unix)]
-fn write_isolated_ni(root: &Path, version: &str) -> PathBuf {
-    let options = std::collections::BTreeMap::from([
+fn write_isolated_ni(root: &Path, version: &str, installer: Option<&str>) -> PathBuf {
+    let mut options = std::collections::BTreeMap::from([
         ("__osdk_node_version".into(), "1.0.0".into()),
         ("__osdk_npm_scope".into(), "project".into()),
     ]);
+    if let Some(installer) = installer {
+        options.insert("installer".into(), installer.into());
+    }
     let identity = osdk_core::tool::InstallIdentity::new(
         "npm:@antfu/ni",
         version,
@@ -14133,7 +14241,7 @@ fn reshim_keeps_same_dynamic_backend_across_multiple_installed_versions() {
     std::os::unix::fs::symlink(shim_bin_dir.join("osdk-shim"), data_bin.join("osdk-shim")).unwrap();
 
     for version in ["1.0.0", "1.1.0"] {
-        write_isolated_ni(temporary.path(), version);
+        write_isolated_ni(temporary.path(), version, None);
     }
     write_fixture_node(temporary.path());
 
@@ -14173,7 +14281,7 @@ fn write_global_ni(root: &Path, version: &str) -> PathBuf {
         version,
         osdk_core::platform::Platform::current().to_string(),
         osdk_core::tool::InstallScope::Global,
-        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::from([("installer".into(), "npm".into())]),
         vec![osdk_core::tool::InstallDependency {
             kind: osdk_core::tool::InstallDependencyKind::Runtime,
             id: "node".into(),
@@ -14235,13 +14343,15 @@ fn write_global_ni(root: &Path, version: &str) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn plain_npm_uninstall_leaves_the_global_install_alone() {
-    const PIN: &str = "[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = { version = \"=1.0.0\", __osdk_node_version = \"1.0.0\" }\n";
-    for (isolated, declared, selector) in [
-        // The global version itself, another one, and the `=` spelling.
-        ("1.0.0", true, "npm:@antfu/ni@1.0.0"),
-        ("1.1.0", true, "npm:@antfu/ni@1.1.0"),
-        ("1.1.0", false, "npm:@antfu/ni@1.1.0"),
-        ("1.1.0", true, "npm:@antfu/ni@=1.1.0"),
+    const PIN: &str = "[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = { version = \"=1.0.0\", installer = \"npm\" }\n";
+    for (isolated, declared, installer, selector) in [
+        // A global pin written later must not hide an older default install.
+        ("1.1.0", false, None, "npm:@antfu/ni@1.1.0"),
+        ("1.0.0", false, None, "npm:@antfu/ni@=1.0.0"),
+        ("1.1.0", false, Some("npm"), "npm:@antfu/ni@1.1.0"),
+        ("1.0.0", true, None, "npm:@antfu/ni@1.0.0"),
+        ("1.1.0", true, None, "npm:@antfu/ni@1.1.0"),
+        ("1.1.0", true, None, "npm:@antfu/ni@=1.1.0"),
     ] {
         let case = format!("{selector}, declared: {declared}");
         let temporary = tempfile::tempdir().unwrap();
@@ -14250,6 +14360,23 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::write(root.join("config/config.toml"), PIN).unwrap();
+        let platform =
+            osdk_core::version::lock_pin::platform_key(osdk_core::platform::Platform::current());
+        let lock = format!(
+            r#"schema = 4
+[platforms.{platform}.tools."npm:@antfu/ni"]
+request = "1.0.0"
+version = "1.0.0"
+[platforms.{platform}.tools."npm:@antfu/ni".options]
+installer = "npm"
+[platforms.{platform}.tools."npm:@antfu/ni".npm]
+package = "@antfu/ni"
+scope = "global"
+installer = "npm"
+node_version = "1.0.0"
+"#
+        );
+        std::fs::write(root.join("config/osdk.lock"), &lock).unwrap();
         let tools = if declared {
             format!("[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = \"{isolated}\"\n")
         } else {
@@ -14262,7 +14389,7 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
         std::os::unix::fs::symlink(&shim, root.join("data/bin/osdk-shim")).unwrap();
         write_fixture_node(root);
         let global = write_global_ni(root, "1.0.0");
-        let local = write_isolated_ni(root, isolated);
+        let local = write_isolated_ni(root, isolated, installer);
         let run = |directory: &Path, arguments: &[&str]| {
             run_isolated_in_with_env(
                 root,
@@ -14295,15 +14422,222 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
             PIN,
             "{case}"
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/osdk.lock")).unwrap(),
+            lock
+        );
         assert!(command.exists(), "{case}: the global command is gone");
 
-        // Nothing isolated is left, and the global one needs to be asked for.
+        // Only the global install remains. A repeated request leaves it intact.
         let again = run(&project, &["--offline", "--yes", "uninstall", selector]);
         assert!(!again.status.success(), "{case}");
         let reason = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert!(
+            reason.contains("The global installation is unchanged."),
+            "{case}: {reason}"
+        );
         assert!(reason.contains("--global"), "{case}: {reason}");
         assert!(global.join("bin/ni").is_file(), "{case}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_reports_an_unverified_copy_without_suggesting_global_removal() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let isolated = write_isolated_ni(root, "1.0.0", None);
+    let lock = isolated.join("project/package-lock.json");
+    std::fs::write(&lock, "{}").unwrap();
+    let reason = |lang| {
+        let out = run_isolated(
+            root,
+            &[
+                "--lang",
+                lang,
+                "--offline",
+                "--yes",
+                "uninstall",
+                "npm:@antfu/ni@1.0.0",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(!reason("en").contains("--global"));
+    let global = write_global_ni(root, "1.0.0");
+    let en = reason("en");
+    assert!(
+        en.contains(
+            "No verified isolated installation of npm:@antfu/ni matches this request. \
+             The global installation is unchanged. --global targets the global installation."
+        ),
+        "{en}"
+    );
+    let zh = reason("zh");
+    assert!(
+        zh.contains(
+            "未找到符合本次请求且通过校验的 npm:@antfu/ni 隔离安装。\
+             全局安装未改动。--global 用于卸载全局安装。"
+        ),
+        "{zh}"
+    );
+    assert_eq!(std::fs::read_to_string(lock).unwrap(), "{}");
+    assert!(global.join("bin/ni").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_requires_an_unambiguous_isolated_identity() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let npm = write_isolated_ni(root, "1.0.0", Some("npm"));
+    let global = write_global_ni(root, "1.0.0");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[tools]\nnode='1.0.0'\n'npm:@antfu/ni'={version='1.0.0', installer='npm'}\n",
+    )
+    .unwrap();
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let ambiguous = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("multiple installed identities"),
+        "{ambiguous:?}"
+    );
+    assert!(default.is_dir() && npm.is_dir());
+
+    let other = uninstall("npm:@antfu/ni[installer=pnpm]@1.0.0");
+    assert!(!other.status.success(), "{other:?}");
+    assert!(
+        !String::from_utf8_lossy(&other.stderr).contains("--global"),
+        "{other:?}"
+    );
+    assert!(default.is_dir() && npm.is_dir());
+
+    let selected = uninstall("npm:@antfu/ni[installer=npm]@=1.0.0");
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(default.is_dir() && !npm.exists());
+    assert!(global.is_dir());
+    let selected = uninstall("npm:@antfu/ni[installer=auto]@1.0.0");
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(!default.exists() && global.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_keeps_project_and_alias_option_precedence() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let npm = write_isolated_ni(root, "1.0.0", Some("npm"));
+    let project = "[tools]\n'npm:@antfu/ni'='1.0.0'\nchosen={version='npm:@antfu/ni@1.0.0', installer='npm'}\n";
+    std::fs::write(root.join("osdk.toml"), project).unwrap();
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let chosen = uninstall("chosen@=1.0.0");
+    assert!(chosen.status.success(), "{chosen:?}");
+    assert!(default.is_dir() && !npm.exists());
+    let direct = uninstall("npm:@antfu/ni@1");
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(!default.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("osdk.toml")).unwrap(),
+        project
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_resolves_project_options_before_global_keys() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let other = write_isolated_ni(root, "1.1.0", None);
+    let global = write_global_ni(root, "1.0.0");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let config = root.join("config/config.toml");
+    let project = root.join("osdk.toml");
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let user = "[tools]\nnode='1.0.0'\n'npm:@antfu/ni'={version='1.0.0', installer='npm'}\n";
+    let alias = "[tools]\nchosen={version='npm:@antfu/ni@1.0.0', installer='pnpm'}\n";
+    std::fs::write(&config, user).unwrap();
+    for declaration in [
+        alias,
+        "[tools]\nchosen='npm:@antfu/ni[installer=pnpm]@1.0.0'\n",
+    ] {
+        std::fs::write(&project, declaration).unwrap();
+        for selector in ["npm:@antfu/ni@1.0.0", "chosen@=1.0.0"] {
+            let out = uninstall(selector);
+            assert!(!out.status.success(), "{out:?}");
+            assert!(default.is_dir() && other.is_dir() && global.is_dir());
+        }
+    }
+    for options in [
+        "[installer=private-marker]",
+        "[installer=pnpm",
+        "[installer=npm,installer=pnpm]",
+    ] {
+        std::fs::write(
+            &project,
+            format!("[tools]\nchosen='npm:@antfu/ni{options}@1.0.0'\n"),
+        )
+        .unwrap();
+        let invalid = uninstall("npm:@antfu/ni@1.0.0");
+        assert!(!invalid.status.success(), "{invalid:?}");
+        assert!(
+            !String::from_utf8_lossy(&invalid.stderr).contains("private-marker"),
+            "{invalid:?}"
+        );
+        assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    }
+    let mixed = "[tools]\n'npm:@antfu/NI'={version='1.0.0', installer='pnpm'}\n";
+    std::fs::write(&project, mixed).unwrap();
+    for selector in ["npm:@antfu/NI@1.0.0", "npm:@antfu/ni@1.0.0"] {
+        let out = uninstall(selector);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    }
+    std::fs::write(&project, format!("{mixed}'npm:@antfu/ni'='1.0.0'\n")).unwrap();
+    let conflict = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(!conflict.status.success(), "{conflict:?}");
+    assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    let global_alias =
+        "[tools]\nnode='1.0.0'\nfromuser={version='npm:@antfu/ni@1.0.0', installer='npm'}\n";
+    std::fs::write(&config, global_alias).unwrap();
+    for declaration in [
+        alias,
+        "[tools]\n'npm:@antfu/ni'={version='1.0.0', installer='pnpm'}\n",
+    ] {
+        std::fs::write(&project, declaration).unwrap();
+        for selector in ["fromuser@1", "fromuser@=1.1.0", "npm:@antfu/ni@1.0.0"] {
+            let out = uninstall(selector);
+            assert!(!out.status.success(), "{out:?}");
+            assert!(default.is_dir() && other.is_dir() && global.is_dir());
+        }
+    }
+
+    // Neither the global key nor alphabetical alias order can break a tie.
+    std::fs::write(
+        &project,
+        format!("{alias}another='npm:@antfu/ni@1.0.0'\nunrelated='npm:other[installer=bad'\n"),
+    )
+    .unwrap();
+    let conflict = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("conflicting project npm aliases"),
+        "{conflict:?}"
+    );
+    assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    let chosen = uninstall("npm:@antfu/ni[installer=auto]@1.0.0");
+    assert!(chosen.status.success(), "{chosen:?}");
+    assert!(!default.exists() && other.is_dir() && global.is_dir());
+    assert_eq!(std::fs::read_to_string(config).unwrap(), global_alias);
 }
 
 #[cfg(unix)]
@@ -14823,6 +15157,7 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
         .filter(|line| line.contains("candidates:"))
         .collect();
     assert_eq!(candidate_lines.len(), 1, "{stdout}");
+    assert!(!stdout.contains("[deps."), "{stdout}");
     assert!(
         candidate_lines[0]
             .trim()
@@ -14836,6 +15171,113 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
         !project.join("node_modules").exists(),
         "reporting must not install"
     );
+}
+
+#[test]
+fn deps_compares_same_root_manifests_before_suggesting_a_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+    std::fs::write(root.join("requirements.txt"), "").unwrap();
+    for locked in [false, true] {
+        if locked {
+            std::fs::write(root.join("uv.lock"), "").unwrap();
+        }
+        let out = run_isolated(root, &["deps", "--list"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("candidates: pip-requirements"), "{text}");
+        assert!(text.contains("candidates: uv"), "{text}");
+        assert!(!text.contains("[deps.pip-requirements]"), "{text}");
+        assert_eq!(
+            text.matches("[deps.uv]").count(),
+            usize::from(locked),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn deps_lists_disabled_candidates_without_recommending_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("osdk.toml"), "[deps]\ndisable=['pnpm']\n").unwrap();
+    std::fs::write(root.join("package.json"), "{}").unwrap();
+    std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    std::fs::write(root.join("go.mod"), "module example.test/demo\n").unwrap();
+    for lang in ["en", "zh"] {
+        let out = run_isolated(root, &["--lang", lang, "deps", "--list", "--explain"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("bun, npm, pnpm, yarn"), "{text}");
+        assert!(text.contains("deps.disable"), "{text}");
+        assert!(!text.contains("no `[deps]` section"), "{text}");
+        assert!(!text.contains("[deps.pnpm]"), "{text}");
+        assert!(text.contains("[deps.go]"), "{text}");
+    }
+}
+
+#[test]
+fn deps_suggests_only_an_unambiguous_provider_without_a_declaration() {
+    for (manifest, locks, expected) in [
+        (r#"{"packageManager":"pnpm@10.1.2"}"#, &[][..], Some("pnpm")),
+        ("{}", &["package-lock.json"], Some("npm")),
+        (
+            r#"{"packageManager":"yarn@4.1.0"}"#,
+            &["yarn.lock"],
+            Some("yarn"),
+        ),
+        (r#"{"packageManager":"pnpm@10.1.2"}"#, &["yarn.lock"], None),
+        ("{}", &["pnpm-lock.yaml", "yarn.lock"], None),
+        (r#"{"packageManager":"pnpm"}"#, &[], None),
+        (r#"{"packageManager":"pnpm@latest"}"#, &[], None),
+        (
+            r#"{"packageManager":"https://private-marker@example.test"}"#,
+            &[],
+            None,
+        ),
+        (
+            r#"{"packageManager":"pnpm@10.1.2+private-marker"}"#,
+            &[],
+            None,
+        ),
+        (r#"{"packageManager":"cargo@1.2.3"}"#, &[], None),
+        (r#"{"packageManager":false}"#, &["pnpm-lock.yaml"], None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("package.json"), manifest).unwrap();
+        for lock in locks {
+            std::fs::write(root.join(lock), "").unwrap();
+        }
+        for args in [
+            &["deps", "--list", "--explain"][..],
+            &["--lang", "zh", "deps", "--dry-run"],
+            &["deps", "--no-install-tools"],
+        ] {
+            let out = run_isolated(root, args);
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("bun, npm, pnpm, yarn"), "{text}");
+            assert!(!text.contains("private-marker"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
+            assert_eq!(
+                text.matches("[deps.").count(),
+                usize::from(expected.is_some()),
+                "{text}"
+            );
+            if let Some(owner) = expected {
+                assert!(text.contains(&format!("[deps.{owner}]")), "{text}");
+            } else if args.contains(&"zh") {
+                assert!(text.contains("核对清单"), "{text}");
+            } else {
+                assert!(text.contains("Check the manifest"), "{text}");
+            }
+        }
+        assert!(!root.join("node_modules").exists());
+        assert!(!root.join("osdk.toml").exists());
+        assert!(!root.join("osdk.lock").exists());
+    }
 }
 
 /// The frozen/non-frozen decision is osdk's, made by looking for the native
@@ -15004,6 +15446,48 @@ fn deps_dispatches_yarn_on_its_major_version() {
         "classic accepts it and ignores it, which is worse than refusing: {stdout}"
     );
     assert!(!stdout.contains("YARN_ENABLE_SCRIPTS"), "{stdout}");
+}
+
+#[test]
+fn deps_never_echoes_an_unknown_manager_in_ownership_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("osdk.toml"), "[deps.pnpm]\n").unwrap();
+    for (name, lang, message) in [
+        (
+            "https://user:private-marker@example.test",
+            "en",
+            "unsupported",
+        ),
+        ("private-marker\\n[deps.npm]@1.0.0", "zh", "不支持"),
+        ("cargo@1.0.0", "en", "unsupported"),
+    ] {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"packageManager":"{name}"}}"#),
+        )
+        .unwrap();
+        for flags in [
+            &["--list", "--explain"][..],
+            &["--dry-run"],
+            &["--no-install-tools"],
+        ] {
+            let out = run_isolated(root, &[&["--lang", lang, "deps"][..], flags].concat());
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("private-marker"));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("private-marker"));
+            assert!(!stderr.contains("[deps."));
+            assert!(
+                stderr.contains("package.json") && stderr.contains("packageManager"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(message), "{stderr}");
+        }
+        // The next iteration also exercises the lock conflict branch.
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    }
+    assert!(!root.join("node_modules").exists());
 }
 
 /// Discovery is fail-closed in both directions it can go wrong.

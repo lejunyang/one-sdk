@@ -292,10 +292,21 @@ osdk --yes uninstall --global npm:prettier@3.6.2
 osdk reshim
 ```
 
-普通 `where` 按显式/当前配置作用域解析，没有作用域信号时保留 isolated-first 兼容行为；
-在该作用域内，两条命令都会选择配置精确匹配的安装身份。普通 `uninstall` 只删除该隔离
-身份，不改用户级的选择和命令；只有全局安装时它会报错，提示加 `--global`。`--global` 则操作匹配的用户级身份；同一包版本的其他身份仍然保留。加入真实项目的
-包仍由项目及其包管理器所有。激活命令来自筛选 generation，其中的 launcher
+普通 `where` 按配置的作用域查找，没有指定作用域时优先找隔离安装。
+普通 `uninstall` 只删除隔离副本，全局安装器设置不参与选择。
+如果只有全局副本通过校验，osdk 会说明全局安装未改动。隔离副本的锁文件损坏时也可能看到这条提示。
+`--global` 会将卸载目标改为全局安装。
+
+卸载时，点名的项目别名优先，其次是项目中直接按包名写的声明，最后才看同包的其他项目别名。
+命令行选项会覆盖声明里的同名选项。全局别名可以用来指明包名，但不提供隔离副本的筛选条件。
+同一优先级的声明仍有冲突时，osdk 会报错并保留所有副本。
+
+没有项目声明和显式选项时，osdk 会检查指定版本的所有有效隔离副本。
+如果仍有多份匹配，命令会报错并全部保留。例如，用
+`osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'` 删除记录了 npm 安装器的副本，
+用 `[installer=auto]` 选择使用默认安装器设置的副本。
+
+`--global` 只操作匹配的全局副本。加入真实项目的包仍由项目及其包管理器所有。激活命令来自筛选 generation，其中的 launcher
 指向 `node_modules/<package>` 下已配置包通过校验的声明文件。
 `osdk list-remote npm:prettier [FILTER]` 可列出 Registry 中的稳定版本。
 
@@ -394,6 +405,10 @@ lock 身份。
 项目工作流应同时提交 `package.json`、原生项目 lock、`osdk.toml` 与 `osdk.lock`。旧 lock
 schema 2 graph sidecar 仍可兼容读取，但当前 lock schema 4 不再创建新 sidecar，也不嵌入
 它的 payload。
+
+对于用 schema 2 锁文件装好的隔离副本，`list`、`where` 和 `uninstall` 会核对安装目录中
+`package-lock.json` 的原始摘要。文件缺失或内容变化时，这些命令会排除该副本。
+
 这里的 lock schema 与 `.osdk-install.json` schema 1 相互独立：安装身份决定本地存储与
 lifecycle 操作，`osdk.lock` schema 4 保存与 schema 3 兼容的 npm 选项与重放 metadata；
 `.osdk-tool.json` 只用于

@@ -246,12 +246,7 @@ fn collect(
                     Ok(Some(_)) => "java".into(),
                     // Only other SDKMAN candidates (maven, gradle, ...) pinned.
                     Ok(None) => continue,
-                    Err(value) => {
-                        return Err(invalid(
-                            &path,
-                            &format!("java={value} (unsupported SDKMAN identifier)"),
-                        ))
-                    }
+                    Err(_) => return Err(invalid(&path, "java (unsupported SDKMAN identifier)")),
                 }
             } else {
                 let lines: Vec<_> = text
@@ -362,7 +357,7 @@ fn collect(
                     if manager == tool {
                         // Validate only this tool's declaration. Another manager's
                         // integrity/URL semantics belong to that manager.
-                        if semver::Version::parse(version).is_err() || version.contains('+') {
+                        if !super::exact_manager_version(version) {
                             return Err(invalid(
                                 &path,
                                 "packageManager (expected exact semver without hash)",

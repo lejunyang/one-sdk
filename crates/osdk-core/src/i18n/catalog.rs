@@ -2231,10 +2231,25 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.npm_invalid_project_options",
+        (
+            "invalid project declaration for `{tool}`. Check its version and options.",
+            "项目中的 `{tool}` 声明无效。请检查版本和选项。",
+        ),
+    );
+    m.insert(
+        "err.npm_conflicting_alias_options",
+        (
+            "conflicting project npm aliases for `{tool}`. Specify the intended alias.",
+            "项目中指向 `{tool}` 的别名设置不一致。请指定要卸载的别名。",
+        ),
+    );
+    m.insert(
         "err.npm_installed_globally",
         (
-            "{tool} has no isolated installation; pass --global to remove the global one",
-            "{tool} 没有隔离安装；要删除全局安装请加 --global",
+            "No verified isolated installation of {tool} matches this request. \
+             The global installation is unchanged. --global targets the global installation.",
+            "未找到符合本次请求且通过校验的 {tool} 隔离安装。全局安装未改动。--global 用于卸载全局安装。",
         ),
     );
     m.insert(
@@ -2414,6 +2429,34 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "{path} devEngines.packageManager is missing version",
             "{path} 中的 devEngines.packageManager 缺少 version",
+        ),
+    );
+    m.insert(
+        "msg.deps_owner_disabled",
+        (
+            "{provider} is disabled by deps.disable.",
+            "deps.disable 已禁用 {provider}。",
+        ),
+    );
+    m.insert(
+        "msg.deps_suggest_provider",
+        (
+            "enable in osdk.toml: [deps.{provider}]",
+            "在 osdk.toml 中启用 [deps.{provider}]",
+        ),
+    );
+    m.insert(
+        "msg.deps_check_owner",
+        (
+            "Check the manifest and native lockfiles before choosing a provider.",
+            "请核对清单和原生锁文件后再选择包管理器。",
+        ),
+    );
+    m.insert(
+        "err.deps_unknown_manager",
+        (
+            "{path}#packageManager names an unsupported package manager",
+            "{path}#packageManager 指定了不支持的包管理器",
         ),
     );
     m.insert(

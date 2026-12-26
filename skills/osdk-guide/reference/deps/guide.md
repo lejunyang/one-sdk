@@ -3,6 +3,13 @@
 从项目原生 manifest/lockfile 兑现完整应用依赖闭包；与安装包管理器本身的 `install`
 分开。
 
+没有 `[deps]` 时只列清单和候选，能确认唯一提供者时才建议配置。Node 项目需有精确的
+`packageManager` 声明或唯一的原生锁文件。声明无效或锁有冲突时提示核对，仍成功退出。
+同目录有 `pyproject.toml` 和 `requirements.txt` 时，有 `uv.lock` 只建议 uv，无锁时不作建议。
+建议适用于清单所在目录。上层配置需将子项目目录列入 `[deps].roots`。
+被 `deps.disable` 禁用的提供者仍列为候选，不建议启用。启用提供者后再用
+`osdk deps --dry-run --explain` 验证计划。
+
 ```bash
 osdk deps [PROVIDER_OR_ROOTED_ID...] [OPTIONS]
 ```
@@ -49,21 +56,28 @@ Rust 尚未安装时，本地锁可以用于暂定预览。实际调用若允许
 共享 rustup 代理使用 osdk 选中的链接工具链执行冻结拉取，无需设置 rustup 默认工具链。
 
 npm 工作区成员在锁的归属上同理，但安装范围不扩大：成员没有自己的
-`package-lock.json` 时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
-根锁（`package-lock.json` 或 `npm-shrinkwrap.json`）。`npm ci` 仍在成员目录执行，只装
-这个成员的范围，不会扩成整个工作区。判定在规划期静态解析祖先清单，不起进程，
+npm 锁时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
+根锁。成员和根都先找 `npm-shrinkwrap.json`，再找 `package-lock.json`。跳过零字节文件，
+成员只有空锁时冻结检查失败。无子工作区的独立项目用 `--workspaces=false` 就地安装。
+先装共享工作区，再单独安装自带锁成员。两者混选会报错。重装工作区前先移走含独立收据的
+成员 `node_modules`。嵌套根不能整根安装时，改选内层成员或解除外层工作区声明。
+工作区根安装前会离线执行 `npm prefix` 确认实际根目录。预览不执行这个检查。
+单选借锁成员时，在成员目录执行 `npm ci`，用 `--workspace=.` 指定范围，优先于环境变量
+或 `.npmrc` 的成员选择。选中整个工作区时，先取消 npm 环境变量和 `.npmrc` 中的
+`workspace`、`workspaces` 筛选。判定在规划期静态解析祖先清单，不起进程，
 `--dry-run` 与 `--no-install-tools` 结论一致；`workspaces` 支持数组和 `{ "packages": [...] }`，
 `!` 为排除，搜索上界是配置 `osdk.toml` 所在目录。成员自己带锁时用自己的锁；没被任何
 祖先 `workspaces` 声明的子目录不借用祖先锁；祖先清单解析失败时报错并指出文件。根锁被
 移走后冻结检查报错并写出成员目录与查过的根。`node_modules` 产物和 `--verify` 的收据按
-归属根查找，`osdk.lock` 记成员 manifest 加根锁的路径、kind 和 sha256，不写 workspace coverage。
+归属根查找，`osdk.lock` 记成员 manifest 加有效锁的路径、kind 和 sha256。锁从根切换到成员时，
+`--verify` 会拿当前成员锁与记录的摘要比较。退出工作区后没有本地锁时，校验会报缺锁。
 同一次选中同一根下的多个成员时合并成一条带 `--workspace=<成员>` 的 `npm ci`，只保留所选范围；
 成功状态按归属根记录这一轮实际安装的成员、各自的输入指纹和执行配置，三者都一致才算最新；
 根安装只记 `.`，不会复活成员的旧指纹，缺指纹或没有这轮证据的旧缓存按过期处理（根项目
 也一样，升级后第一次在根目录运行会重装一次）。执行配置包含 npm 实际生效的
 omit 策略（继承的 `NODE_ENV`、`npm_config_omit`/`production`/`include`/`only` 叠加 `[deps].env`
 和 `.npmrc`，按 npm 的覆盖顺序得出是否省略 `devDependencies`；用户级 `.npmrc` 的位置也按这份
-有效环境解析，`[deps].env` 的 `npm_config_userconfig`、`HOME` 或 `USERPROFILE` 会覆盖继承值。
+有效环境解析，`[deps].env` 的 `npm_config_userconfig`、`npm_config_globalconfig`、`HOME` 或 `USERPROFILE` 会覆盖继承值。
 Windows 上 `UserProfile` 与 `USERPROFILE` 同名，Unix 上区分大小写。相对路径按 npm
 子进程的工作目录解析并换成绝对路径；同一次选中的多个成员写了同一个相对值却落到不同文件时，
 合并安装报错并点名这两个文件，落到同一文件则可以合并），所以设置或取消

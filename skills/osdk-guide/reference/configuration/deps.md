@@ -24,13 +24,17 @@ allow_build_from_source = false
 - 空 `[deps.<provider>]` 即启用内置 provider，`auto` 默认 true。
 - `disable` 可覆盖更低层配置，但不卸载已有依赖。
 - `roots` 显式列出 monorepo 子项目；不做无界递归发现。
-- `sources` 替换默认输入；`outputs = []` 显式关闭输出跟踪。
+- `sources` 替换默认输入。`outputs = []` 显式关闭输出跟踪。
+- 自定义 `[deps.npm].run` 默认跟踪项目里的 `package.json`、`npm-shrinkwrap.json`
+  和 `package-lock.json`。若命令读取别处的锁，在 `sources` 中列出全部输入。
 - `registries` 改变来源，需要 trust；`allow_build_from_source = true`
   允许运行构建或生命周期脚本，需要更强的 ExecutesCode trust。
 - provider 对象拒绝未知字段，拼写错误不会静默忽略。
 
 支持的 provider 包括 `npm`、`pnpm`、`yarn`、`bun`、`deno`、`go`、`cargo`、`uv`、
-`pip-requirements`。普通 requirements 文件不是完整 lock，不能与 `--frozen` 组合。
+`pip-requirements`。如果 Node 项目的 `packageManager` 指定了不支持的管理器，归属错误只标出文件和字段，不回显原值，也不生成配置建议。
+
+普通 requirements 文件不是完整 lock，不能与 `--frozen` 组合。
 Python `requirements.txt` 中由 `-r`、`-c` 引用的本地文件自动计入 freshness，不必在
 `sources` 中重复声明；`file:` URI、远程 URL、`${VAR}` 路径或标准输入（`-`）无法离线跟踪，判定为 stale，
 `--explain` 在 `tracked inputs incomplete` 说明原因。

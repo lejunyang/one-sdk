@@ -240,6 +240,10 @@ fn validate_package_manager_name(manager: &str, source: &Path) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) fn exact_manager_version(version: &str) -> bool {
+    !version.contains('+') && semver::Version::parse(version).is_ok()
+}
+
 fn parse_package_manager_declaration_parts(
     manager: &str,
     version: &str,
@@ -248,7 +252,7 @@ fn parse_package_manager_declaration_parts(
     let manager = manager.trim();
     let version = version.trim();
     validate_package_manager_name(manager, &source)?;
-    if version.contains(['#', '+', '/', '\\']) || semver::Version::parse(version).is_err() {
+    if !exact_manager_version(version) {
         return Err(crate::t!(
             "err.package_manager_version_not_exact",
             path = source.display(),
@@ -421,6 +425,20 @@ impl ToolSelection {
         serde_json::to_string(&self.evidence).expect("selection evidence serializes")
     }
 }
+/// Only show numeric selectors in diagnostics, including lock evidence.
+/// Opaque aliases, channels and URLs may contain credentials.
+pub(crate) fn safe_selector(value: &str) -> &str {
+    if value.len() <= 256
+        && value
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".xX* +-<>=~^|".contains(c))
+    {
+        value
+    } else {
+        "[opaque selector]"
+    }
+}
+
 /// Select the active declaration and narrow it to the locked version.
 pub fn resolve_selection(
     tool: &str,
@@ -439,8 +457,10 @@ pub fn resolve_selection(
                 .find(|evidence| evidence.status == "winner")
             {
                 evidence.reason = format!(
-                    "{}; osdk.lock resolved `{declared}` to {}",
-                    evidence.reason, winner.spec
+                    "{}; osdk.lock resolved `{}` to {}",
+                    evidence.reason,
+                    safe_selector(&declared),
+                    safe_selector(&winner.spec)
                 );
             }
         }

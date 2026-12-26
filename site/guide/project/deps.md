@@ -55,16 +55,23 @@ osdk run build --dry-run    # --dry-run 本就不该有副作用
 auto = false                # 只影响自动触发；显式 `osdk deps` 照旧兑现它
 ```
 
-没有 `[deps]` 段时，`osdk deps` 只告诉你它找到了什么：
+没有 `[deps]` 段时，`osdk deps` 只列清单和候选项，不安装依赖。
+例如 `package.json` 声明了 `"packageManager": "pnpm@10.1.2"`，且没有冲突的锁文件，输出如下。
 
 ```
 no `[deps]` section; found manifests osdk could manage:
   /path/to/project/package.json
     candidates: bun, npm, pnpm, yarn
-
-enable one in osdk.toml, for example:
-  [deps.bun]
+    enable in osdk.toml: [deps.pnpm]
 ```
+
+只在能确定唯一提供者时才给配置建议。Node 项目可凭精确版本声明或唯一的原生锁文件确认归属。
+声明无效、归属不明或锁文件冲突时，命令提示核对清单和锁文件，仍成功退出。
+被 `deps.disable` 禁用的提供者仍在候选列表中，报告不会建议启用它。
+同一目录有 `pyproject.toml` 和 `requirements.txt` 时，两份清单都会列出。
+有 `uv.lock` 时只建议 `[deps.uv]`，无锁时请自行选择。
+建议适用于所列清单的目录。若在上层配置启用子项目，请把子目录列入 `[deps].roots`。
+启用提供者后，用 `osdk deps --dry-run --explain` 检查实际计划。
 
 ## 支持的 provider
 
@@ -154,18 +161,20 @@ osdk 还会传 `UV_PYTHON_DOWNLOADS=never`，确保用的是 osdk 选定的解�
 3. 本项目有效配置中唯一匹配的 provider。
 
 provider 直接由 `[deps.<provider>]` 选择，归属由清单和锁文件校验。
+如果 `packageManager` 指定了不支持的管理器，归属错误只标出文件和字段，不回显原值，也不据此生成配置建议。
 
 两处矛盾会被拒绝而不是猜测：声明了 `pnpm` 却只有 `yarn.lock`，或同一目录里
-同时存在两个生态相同的 lockfile。二者都会报出具体是哪两个，让你自己决定留哪个。
+存在同一生态下两个不同安装器的 lockfile。二者都会报出具体是哪两个，让你自己决定留哪个。
 唯一的例外是 pnpm/uv 原生 workspace 的成员：成员归 workspace 根的共享安装所有，
 成员里另一个安装器的 lockfile（例如为单独 npm 部署保留的 `package-lock.json`）
 会被搁置并以 note 列出，而不是让整个 workspace 报错。
 同理，什么都没声明的成员在启用了多个 provider 时也归 workspace 的安装器，不算歧义。
 
 npm 原生 workspace 的成员是另一回事：它不并入共享安装，仍在成员目录、按成员范围执行，
-只是用最近的、在 `workspaces` 里声明了它的祖先的根 `package-lock.json`（或
-`npm-shrinkwrap.json`）判断冻结。成员自己带锁时用自己的锁。祖先搜索不越过有效
-`osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。
+只是用最近的、在 `workspaces` 里声明了它的祖先的根锁判断冻结。成员自己带锁时用自己的锁。
+同一目录里先找 `npm-shrinkwrap.json`，再找 `package-lock.json`，跳过零字节文件。
+成员只有空锁时，冻结安装报错。改用成员自己的锁后，`--verify` 会用新锁核对安装时记录的摘要。
+成员不再属于工作区且没有本地锁时，旧根锁不能通过校验。祖先搜索不越过有效 `osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。
 
 清单本身无法解析时同样报错而不跳过——静默走过一个坏 `package.json`，
 结果会是装了错的项目或什么都没装，却报告成功。
@@ -178,9 +187,20 @@ osdk 自己检查原生 lockfile 在不在，而不是传一个 flag 就当作�
   yarn berry `--immutable`、yarn classic 与 bun `--frozen-lockfile`）。
 - 没有 lockfile → 退回普通安装，并打印一条 `warning:` 说明将会创建 lockfile。
 
-npm 工作区成员沿用最近的、在祖先 `workspaces` 里声明了它的根锁，即使成员目录里
-没有自己的 `package-lock.json`。`npm ci` 仍在成员目录执行，安装范围仍是这个成员，
-不会扩成整个工作区。根锁被移走后，冻结检查报错并同时写出成员目录和查过的根；
+没有子工作区的独立项目和自带锁的叶子成员使用 `--workspaces=false`，安装产物和收据
+都留在本地。请先装共享工作区，再单独安装自带锁的成员。npm 会清理其他成员的
+`node_modules`，所以两者不能混选。重装共享工作区前，若独立成员已有本地收据，
+先把它的 `node_modules` 移到别处。若独立成员本身也是工作区根，请直接选它的子成员，
+或将它从外层工作区声明中移除后再装整个内层工作区。
+
+从工作区根目录安装前，osdk 用已选的 npm 离线运行 `npm prefix`。如果 npm 指向另一个
+工作区，安装会停止，保留原有产物。`--dry-run` 只展示计划，不启动 npm。
+
+没有本地锁的 npm 成员沿用最近的、在 `workspaces` 里声明了它的祖先的根锁。
+单选这样的成员时，osdk 在成员目录用 `--workspace=.` 指定安装范围。即使环境变量
+或 `.npmrc` 里选了别的成员，仍按命令里指定的成员安装。
+若要安装整个工作区，先取消环境变量和 `.npmrc` 里的 `workspace`、`workspaces`
+筛选，否则 osdk 会在执行前报错。根锁被移走后，冻结检查报错并同时写出成员目录和查过的根；
 没被任何祖先 `workspaces` 声明的子目录不借用祖先锁。搜索只在有效配置目录及其内部
 进行；要沿用该目录上方的根锁，就在工作区根目录的配置里声明成员。同一次选中同一根下的
 多个成员时，合并成一条带 `--workspace=<成员>` 的 `npm ci`，只保留所选成员；成员共用
@@ -189,7 +209,7 @@ npm 工作区成员沿用最近的、在祖先 `workspaces` 里声明了它的�
 源、工具版本（含 `.nvmrc` 等原生文件解析出的 Node 版本）与超时；设置冲突时报错并要求
 统一配置，不会把某个成员的构建脚本权限或运行时套用到其他成员。
 
-osdk 从各成员目录解析相对的 `npm_config_userconfig`、`HOME` 和 `USERPROFILE`，
+osdk 从各成员目录解析相对的 `npm_config_userconfig`、`npm_config_globalconfig`、`HOME` 和 `USERPROFILE`，
 包括从终端继承的值。两个成员的 `../policy.npmrc` 若指向不同文件，osdk 会在执行前置任务前
 报错。指向同一文件时，路径里的 `./` 和 npm 配置键的大小写差异不影响合并。
 
@@ -387,6 +407,10 @@ osdk 按这条命令自己的程序名和参数判定，给 pnpm 注入选中的
 `--registry`，或在 `[deps.pnpm].env` 里显式给了 `npm_config_registry` 之类的
 源变量时，以你写的为准，osdk 不覆盖；程序不是包管理器的 `run`（脚本、`make`
 等）不受影响。`osdk deps --dry-run --explain` 的 `sources:` 一行说明这次的结论。
+
+覆盖 `[deps.npm].run` 后，osdk 默认跟踪项目里的 `package.json`、
+`npm-shrinkwrap.json` 和 `package-lock.json`。自定义命令读取别处的锁时，
+用 `sources` 列出全部输入。这个列表会替换默认值。
 
 ## 完整配置
 

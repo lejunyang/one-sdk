@@ -644,7 +644,7 @@ in that case, so Cargo can validate the lock.
 
 ## npm workspace lock ownership
 
-When an npm member has no `package-lock.json` of its own, native npm uses the root
+When an npm member has no npm lock of its own, native npm uses the root
 lock of the nearest ancestor that lists it under `workspaces`. osdk resolves that
 chain statically at planning time: it walks up from the member directory, stops at
 the directory holding the configured `osdk.toml`, and stops at the first ancestor
@@ -662,28 +662,56 @@ helpers instead of a second directory scan. The decision starts no process, so
 ancestor manifest that exists but will not parse is an error naming the file
 rather than a silent skip, which would attach the member to an outer lock. A
 subdirectory that no ancestor declares does not borrow an ancestor lock, and a
-member with its own lock keeps it.
+member with its own lock keeps it. Both project detection and ancestor lookup
+prefer `npm-shrinkwrap.json` over `package-lock.json`, so fingerprinting, recording
+and verification use the same lock npm reads. npm skips zero-byte files before
+parsing. An empty local lock still establishes ownership, so the member cannot
+borrow an ancestor lock to pass the frozen check.
 
 Ownership decides only *which lock is effective*, not *what gets installed*: the
-command, cwd, install scope and recorded manifest stay the member's. `npm ci` runs
-in the member directory and installs the member's scope; it does not expand to the
-whole workspace the way pnpm/uv shared installations do. Removing the root lock
+command, cwd, install scope and recorded manifest stay the member's. For a single
+member using an ancestor lock, osdk passes `--workspace=.`, `--workspaces=true`
+and `--include-workspace-root=false` from the member directory. npm lets the
+environment and `.npmrc` override an implicit workspace selection. A group replaces
+`.` with the selected paths. A group that includes the root uses its command
+after checking for conflicting `workspace` or `workspaces` settings.
+These scope switches are excluded from the group policy comparison and shared
+execution fingerprint. Removing the root lock
 fails the frozen check and names both the member directory and the searched
 workspace root; a non-frozen run downgrades to `npm install` and says a lockfile
 will be created or updated.
 
+A local project with no workspaces of its own passes `--workspaces=false` to
+prevent npm from switching to an ancestor. A nested root cannot install in full
+if npm would switch to its parent. Coordinated members then run from one member
+with relative filters. Even a filtered npm install can clear other members’
+`node_modules`. osdk rejects conflicting selections before scheduling, locks
+the root and independently locked members in path order, then checks for local
+receipts. The default outputs track `node_modules/.package-lock.json` once seen
+so an empty directory after a cleanup cannot count as fresh.
+
+An install started in a workspace root could still climb above the config
+ceiling. After authorization, osdk runs `npm prefix` offline with scripts off,
+using the same executable and environment. It must return only the expected
+absolute path within 15 seconds or the configured timeout, whichever is shorter.
+Failure leaves previous evidence untouched. Listing, previews, verification and
+cache hits skip this check. Earlier records cannot prove their actual scope, so
+the first install after an upgrade refreshes them.
+
 The result is carried on the same `NativeLockOwner` channel Cargo uses, dispatched
 by provider. Freshness inputs are the member manifest, the root manifest and the
-root lock: the provider's default `package-lock.json` is dropped (the member
-usually has none) and the root lock's path is added. The required `node_modules`
+root lock. The built-in plan replaces both default npm lock paths with the
+effective one. A custom `run` has no inferred owner and tracks both local npm
+lockfiles by default. The required `node_modules`
 output and the `node_modules/.package-lock.json` receipt read by `--verify` both
 resolve at the owner root, because npm hoists the installation there. The
 `osdk.lock` entry records the member manifest plus the root lock's path relative
 to `osdk.lock` (for example `../../package-lock.json`), kind and sha256, and no
 workspace coverage; it falls back to an absolute path only when no relative
-spelling exists. An old absolute record is re-anchored to the current ownership
-root during verify, so a moved project checks the new checkout rather than the old
-directory. Discovery criteria (`detect_in`, double-lock conflicts, the pnpm member
+spelling exists. Verification compares the recorded digest with the effective lock in
+the current checkout. A member that gains its own lock uses that new file even
+if the recorded relative path still points to a valid ancestor lock. A former member
+without a local lock reports a missing lock. Discovery criteria (`detect_in`, double-lock conflicts, the pnpm member
 other-installer exemption) are unchanged: an ancestor lock enters only at planning
 time and never makes a member look like it has its own lock.
 
@@ -718,7 +746,7 @@ under the new policy instead of treating a tree that omitted dev dependencies as
 up to date. An empty environment value is skipped the way npm skips it (falling
 back to `.npmrc` or the default); only an explicit `.npmrc omit=` overrides the
 `NODE_ENV` default. The user `.npmrc` location comes from that same effective
-environment: a `npm_config_userconfig`, `HOME` or `USERPROFILE` declared in
+environment: a `npm_config_userconfig`, `npm_config_globalconfig`, `HOME` or `USERPROFILE` declared in
 `[deps].env` replaces the inherited one, so execution, the ownership-root
 fingerprint and `--verify` read one config file. Windows treats `UserProfile`
 and `USERPROFILE` as the same variable. Unix distinguishes them. A relative path is resolved

@@ -86,7 +86,7 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
         .canonicalize()
         .context("canonicalizing dependency cwd")?;
     let Some(config_path) = app.ctx.config.project_config_path.clone() else {
-        report_undeclared(&cwd)?;
+        report_undeclared(&cwd, &app.ctx.config.deps.disable)?;
         return Ok(());
     };
     let rel_base = app
@@ -120,7 +120,7 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
         deps_config
     };
     if deps_config.providers.is_empty() && deps_config.projects.is_empty() {
-        report_undeclared(&cwd)?;
+        report_undeclared(&cwd, &deps_config.disable)?;
         return Ok(());
     }
     // Local dependency units keep their own locks. External units must stay
@@ -441,7 +441,41 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
     let mut npm_groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (index, item) in resolved.iter().enumerate() {
         if let Some(root) = npm_shared_root(item) {
+            if root == item.project.root
+                && !item.plan.args.iter().any(|arg| arg == "--workspaces=false")
+            {
+                if deps::workspace::declaring_npm_workspace_root(
+                    &root,
+                    item.config.project_config.as_deref().and_then(Path::parent),
+                )?
+                .is_some()
+                {
+                    anyhow::bail!("npm would leave the nested workspace at {}. Select its members explicitly or remove it from the outer workspace", root.display());
+                }
+                if npm_install_policy(&item.plan, &root).has_workspace_filter() {
+                    anyhow::bail!(
+                        "cannot guarantee the full npm install at {} with a workspace filter. Remove workspace/workspaces from the npm environment or .npmrc, or select individual members",
+                        root.display()
+                    );
+                }
+            }
             npm_groups.entry(root).or_default().push(index);
+        }
+    }
+    // Even a filtered npm ci cleans every declared member's node_modules.
+    // Reject collisions before any prerequisite runs or writes state.
+    for (root, indices) in &npm_groups {
+        let independent = independent_npm_members(root)?;
+        for member in &independent {
+            if npm_groups.contains_key(member) {
+                anyhow::bail!(
+                    "npm at {} can clear node_modules in the independent npm project {}. Install the shared workspace first, then the independent project separately",
+                    root.display(), member.display()
+                );
+            }
+        }
+        if options.force || indices.iter().any(|&i| !resolved[i].decision.is_fresh()) {
+            check_independent_npm_outputs(root, &independent)?;
         }
     }
     let multi_groups: BTreeMap<PathBuf, Vec<usize>> = npm_groups
@@ -622,15 +656,25 @@ async fn run_unit(
 
     let item = &resolved[first];
     let lock_root = install_lock_root(&item.project, item.native_lock.as_ref()).to_path_buf();
-    let state_path = state::state_path(&app.ctx.dirs.cache, &lock_root);
-    let lock_path = app
-        .ctx
-        .dirs
-        .cache
-        .join("deps-install-locks")
-        .join(state_path.file_name().unwrap())
-        .with_extension("lock");
-    let _installation_lock = osdk_core::lock::FileLock::acquire(&lock_path)?;
+    let independent = if shared_npm {
+        independent_npm_members(&lock_root)?
+    } else {
+        Vec::new()
+    };
+    // Take parent and child locks in path order. A competing independent
+    // install must finish before we recheck its receipt, or start after us.
+    let mut installation_locks = Vec::new();
+    for root in std::iter::once(&lock_root).chain(&independent) {
+        let state_path = state::state_path(&app.ctx.dirs.cache, root);
+        let lock_path = app
+            .ctx
+            .dirs
+            .cache
+            .join("deps-install-locks")
+            .join(state_path.file_name().unwrap())
+            .with_extension("lock");
+        installation_locks.push(osdk_core::lock::FileLock::acquire(&lock_path)?);
+    }
     if !options.force && !system_policy {
         let mut all_fresh = true;
         for &index in &indices {
@@ -661,6 +705,7 @@ async fn run_unit(
         }
     }
 
+    check_independent_npm_outputs(&lock_root, &independent)?;
     let item = &mut resolved[first];
     let tools = ensure_tools(app, item, options.no_install_tools).await?;
     let command = ProviderCommand::resolve(app, item, &tools)?;
@@ -706,18 +751,13 @@ async fn run_unit(
     if options.explain {
         println!("    sources: {evidence}");
     }
-    if shared_npm {
-        // Failure leaves this invalid for both a member and an entire group.
-        clear_npm_scope(app, &lock_root)?;
-    }
     run_plan_parts(
         app,
         &plan,
-        resolved[first].config.timeout,
+        &resolved[first],
         &tools,
         &command,
         options.no_install_tools,
-        &unit_display(&resolved[first], &plan),
     )?;
     plan.env = planned_env;
 
@@ -752,6 +792,30 @@ fn npm_shared_root(item: &Resolved) -> Option<PathBuf> {
         return None;
     }
     item.native_lock.as_ref().map(|owner| owner.root.clone())
+}
+
+fn independent_npm_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut members = deps::workspace::npm_members(root)?;
+    members.retain(|member| {
+        deps::node::NPM
+            .native_locks
+            .iter()
+            .any(|name| member.join(name).is_file())
+    });
+    Ok(members)
+}
+
+fn check_independent_npm_outputs(root: &Path, members: &[PathBuf]) -> anyhow::Result<()> {
+    for member in members {
+        let modules = member.join("node_modules");
+        if modules.join(".package-lock.json").try_exists()? {
+            anyhow::bail!(
+                "npm at {} can clear the independent npm install in {}. Move that installation aside before reinstalling the shared workspace",
+                root.display(), modules.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The root whose shared install lock serializes this provider's installs.
@@ -842,6 +906,7 @@ fn relative_config_note(
 ) -> Option<String> {
     first.iter().find_map(|(key, value)| {
         let is_location = key.eq_ignore_ascii_case("npm_config_userconfig")
+            || key.eq_ignore_ascii_case("npm_config_globalconfig")
             || key.eq_ignore_ascii_case("HOME")
             || key.eq_ignore_ascii_case("USERPROFILE");
         (is_location && member.get(key).is_some_and(|other| other != value)).then(|| {
@@ -857,14 +922,26 @@ fn relative_config_note(
 
 /// The parts of a plan that a coordinated install executes once for all members.
 ///
-/// `cwd` is excluded because the group deliberately runs in the ownership root.
+/// The coordinated command supplies its own cwd and npm workspace selectors.
 fn same_execution(left: &RunPlan, right: &RunPlan) -> bool {
     left.tool == right.tool
         && left.program == right.program
         && left.program_candidates == right.program_candidates
-        && left.args == right.args
+        && npm_policy_args(left).eq(npm_policy_args(right))
         && left.frozen == right.frozen
         && left.prelude == right.prelude
+}
+
+/// A member keeps its own input fingerprint. The shared execution fingerprint
+/// and the policy comparison omit only the scope switches osdk supplies.
+fn npm_policy_args(plan: &RunPlan) -> impl Iterator<Item = &str> {
+    plan.args.iter().map(String::as_str).filter(|arg| {
+        !arg.starts_with("--workspace=")
+            && !matches!(
+                *arg,
+                "--workspaces=true" | "--workspaces=false" | "--include-workspace-root=false"
+            )
+    })
 }
 
 /// Only command construction differs for a coordinated npm selection.
@@ -878,24 +955,42 @@ fn unit_plan(resolved: &[Resolved], unit: &ExecutionUnit) -> anyhow::Result<RunP
         .as_ref()
         .expect("grouped npm items carry an ownership root")
         .root;
-    let mut plan = resolved[indices[0]].plan.clone();
-    plan.cwd = owner_root.clone();
-    if !indices
+    if let Some(&index) = indices
         .iter()
-        .any(|&index| resolved[index].project.root == *owner_root)
+        .find(|&&i| resolved[i].project.root == *owner_root)
     {
-        for &index in indices {
-            let member = &resolved[index].project.root;
-            let relative = member.strip_prefix(owner_root).map_err(|_| {
-                anyhow!(
-                    "npm workspace member {} is outside its ownership root {}",
-                    member.display(),
-                    owner_root.display()
-                )
-            })?;
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            plan.args.push(format!("--workspace={relative}"));
-        }
+        return Ok(resolved[index].plan.clone());
+    }
+    let first = &resolved[indices[0]];
+    let mut plan = first.plan.clone();
+    let ceiling = first
+        .config
+        .project_config
+        .as_deref()
+        .and_then(Path::parent);
+    // A nested root would redirect npm to its parent. Configured workspace
+    // filters also make npm prefix unavailable at the root. In either case
+    // start in a borrowing member and resolve the explicit filters there.
+    let prefix = if deps::workspace::declaring_npm_workspace_root(owner_root, ceiling)?.is_some()
+        || npm_install_policy(&plan, owner_root).has_workspace_filter()
+    {
+        "../".repeat(plan.cwd.strip_prefix(owner_root)?.components().count())
+    } else {
+        plan.cwd = owner_root.clone();
+        String::new()
+    };
+    plan.args.retain(|arg| arg != "--workspace=.");
+    for &index in indices {
+        let member = &resolved[index].project.root;
+        let relative = member.strip_prefix(owner_root).map_err(|_| {
+            anyhow!(
+                "npm workspace member {} is outside its ownership root {}",
+                member.display(),
+                owner_root.display()
+            )
+        })?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        plan.args.push(format!("--workspace={prefix}{relative}"));
     }
     Ok(plan)
 }
@@ -979,6 +1074,27 @@ fn plan_project(
     )?;
     if project.provider == "npm" && config.run.is_none() {
         anchor_npm_config_paths(&plan.cwd, &mut plan.env, inherited_environment());
+        if native_lock
+            .as_ref()
+            .is_some_and(|owner| owner.root != project.root)
+        {
+            // npm treats a cwd-inferred member as a default, so an inherited
+            // workspace filter or .npmrc can silently select a different one.
+            plan.args.extend(
+                [
+                    "--workspace=.",
+                    "--workspaces=true",
+                    "--include-workspace-root=false",
+                ]
+                .map(String::from),
+            );
+        } else if deps::workspace::npm_members(&project.root)?.is_empty() {
+            // npm otherwise climbs even above the config ceiling and ignores
+            // a local lock. --prefix=. would also relocate the global config.
+            plan.args.push("--workspaces=false".into());
+        } else if options.explain && !options.verify {
+            println!("    npm prefix: workspace root checked before installation");
+        }
     }
     if let Some(owner) = &native_lock {
         if project.provider == "cargo" {
@@ -1300,11 +1416,9 @@ fn verify(app: &App, resolved: &[Resolved]) -> anyhow::Result<()> {
 
 /// The lock file to read for L1, and the spelling to report.
 ///
-/// A relative record already follows the project, so it is resolved against the
-/// member's `osdk.lock`. An npm member that recorded the ancestor root lock as
-/// an absolute path is the one exception: that path names the checkout the
-/// install happened in, not necessarily the current one. Re-anchor it to the
-/// lock the current tree resolves, which is what L2 also reads.
+/// npm's current lock can differ from a still-valid relative record when a
+/// member gains its own lock or a shrinkwrap supersedes a package-lock.
+/// Anchor both verification layers to the same file we would record today.
 fn effective_native_lock_path(
     item: &Resolved,
     native: &crate::lockfile::LockedDepsNativeLock,
@@ -1312,28 +1426,32 @@ fn effective_native_lock_path(
 ) -> (PathBuf, String) {
     use osdk_core::deps::verify as deep;
 
-    let legacy_absolute =
-        &*item.project.provider == "npm" && deep::is_absolute_recorded_path(&native.path);
-    if legacy_absolute {
-        if let Some(owner) = &item.native_lock {
-            if let Some(lock) = &owner.lock {
-                return (lock.clone(), display_path(lock));
-            }
-            // The effective lock is gone, which is a real failure: report the
-            // path this checkout expects rather than the stale absolute one.
-            let missing = owner.root.join("package-lock.json");
-            return (missing.clone(), display_path(&missing));
+    let base = lock_path.parent().unwrap_or(&item.project.root);
+    if let Some(owner) = item
+        .native_lock
+        .as_ref()
+        .filter(|_| item.project.provider == "npm")
+    {
+        if let Some(lock) = &owner.lock {
+            return (lock.clone(), crate::lockfile::relative_to_lock(base, lock));
+        }
+        // A former member cannot use its old ancestor lock once the workspace
+        // no longer declares it. Keep non-native external bundle paths below.
+        let name = native.path.rsplit(['/', '\\']).next().unwrap_or_default();
+        if deps::node::NPM.native_locks.contains(&name)
+            || deep::is_absolute_recorded_path(&native.path)
+        {
+            let missing = owner.root.join(if native.kind == "npm-shrinkwrap" {
+                "npm-shrinkwrap.json"
+            } else {
+                "package-lock.json"
+            });
+            let display = crate::lockfile::relative_to_lock(base, &missing);
+            return (missing, display);
         }
     }
-    let resolved = deep::resolve_native_lock_path(
-        lock_path.parent().unwrap_or(&item.project.root),
-        &native.path,
-    );
+    let resolved = deep::resolve_native_lock_path(base, &native.path);
     (resolved, native.path.clone())
-}
-
-fn display_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 /// A tool `deps` resolved, and the bin directories it contributes.
@@ -1806,11 +1924,10 @@ impl ProviderCommand {
 fn run_plan_parts(
     app: &App,
     plan: &RunPlan,
-    timeout: Option<std::time::Duration>,
+    item: &Resolved,
     tools: &[ReadyTool],
     prepared: &ProviderCommand,
     no_install_tools: bool,
-    display: &str,
 ) -> anyhow::Result<()> {
     for tool in tools {
         if let Some(target) = &tool.system {
@@ -1821,7 +1938,6 @@ fn run_plan_parts(
     // root. Joining again would be a no-op for an absolute path but would quietly
     // change meaning if a provider ever returned a relative one.
     let cwd = &plan.cwd;
-    let mut command = std::process::Command::new(&prepared.program);
     let mut external_env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
     for tool in tools {
         if let Some(target) = &tool.system {
@@ -1837,33 +1953,85 @@ fn run_plan_parts(
         external_env.remove(key);
     }
     let system = tools.iter().any(|t| t.system.is_some());
-    apply_inherited_environment(&mut command, &external_env, &shadowed, system);
     let child_env = child_env(&plan.env, tools);
-    command
-        .args(&plan.args)
-        .current_dir(cwd)
-        .env("PATH", &prepared.path)
-        .envs(&child_env);
-    prepared.configure_cargo_proxy(&mut command, no_install_tools);
-
-    println!("{display}");
+    let command = |args: &[String]| {
+        let mut command = std::process::Command::new(&prepared.program);
+        apply_inherited_environment(&mut command, &external_env, &shadowed, system);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", &prepared.path)
+            .envs(&child_env);
+        prepared.configure_cargo_proxy(&mut command, no_install_tools);
+        command
+    };
+    let timeout = item.config.timeout;
+    if let Some(owner) = npm_shared_root(item) {
+        if *cwd == owner && !plan.args.iter().any(|arg| arg == "--workspaces=false") {
+            check_npm_prefix(command(&[]), &owner, timeout)?;
+        }
+        // An install failure leaves this invalid for both a member and a group.
+        clear_npm_scope(app, &owner)?;
+    }
+    println!("{}", unit_display(item, plan));
 
     // Prelude steps run first, with the same program, cwd and environment. A
     // failure here stops the run: continuing would hand the main command an
     // environment the tool already said it could not build.
     for step in &plan.prelude {
-        let mut prelude = std::process::Command::new(&prepared.program);
-        apply_inherited_environment(&mut prelude, &external_env, &shadowed, system);
-        prelude
-            .args(step)
-            .current_dir(cwd)
-            .env("PATH", &prepared.path)
-            .envs(&child_env);
-        prepared.configure_cargo_proxy(&mut prelude, no_install_tools);
-        run_bounded(prelude, timeout)?;
+        run_bounded(command(step), timeout)?;
     }
-    run_bounded(command, timeout)?;
+    run_bounded(command(&plan.args), timeout)?;
     Ok(())
+}
+
+/// npm may find an outer workspace above the configured search ceiling.
+/// Ask the selected executable only on an authorized install, before npm can
+/// clean the wrong tree. Never print its output or use it to access a path.
+fn check_npm_prefix(
+    mut command: std::process::Command,
+    owner: &Path,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<()> {
+    let limit = std::time::Duration::from_secs(15);
+    command.args([
+        "prefix",
+        "--offline",
+        "--ignore-scripts",
+        "--no-update-notifier",
+        "--logs-max=0",
+        "--no-color",
+        "--no-json",
+        "--silent",
+    ]);
+    let output = osdk_core::tasks::tree::run_captured(
+        &mut command,
+        Some(timeout.unwrap_or(limit).min(limit)),
+        None,
+        128 * 1024,
+    )?
+    .ok_or_else(|| anyhow!("npm prefix timed out before installation"))?;
+    if output.code != 0 || output.stdout_truncated || !npm_prefix_matches(&output.stdout, owner) {
+        anyhow::bail!(
+            "npm prefix did not confirm the workspace root at {}. Check the selected npm, select a member explicitly, or remove the nested root from the outer workspace",
+            owner.display()
+        );
+    }
+    Ok(())
+}
+
+fn npm_prefix_matches(stdout: &[u8], owner: &Path) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    let prefix = Path::new(line);
+    lines.next().is_none()
+        && prefix.is_absolute()
+        && dunce::simplified(prefix) == dunce::simplified(owner)
 }
 
 /// Give a child the inherited environment, minus the spellings the plan
@@ -2426,12 +2594,7 @@ fn npm_execution_fingerprint(
     owner_root: &Path,
 ) -> anyhow::Result<String> {
     let versions = resolved_tool_versions(app, config);
-    let args: Vec<&str> = plan
-        .args
-        .iter()
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with("--workspace="))
-        .collect();
+    let args: Vec<&str> = npm_policy_args(plan).collect();
     let env: Vec<String> = plan
         .env
         .iter()
@@ -2443,8 +2606,10 @@ fn npm_execution_fingerprint(
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     let prelude: Vec<String> = plan.prelude.iter().map(|step| step.join(" ")).collect();
+    // Earlier rounds could have installed an ancestor or a different member.
+    // A matching root command alone cannot establish their actual scope.
     let command = format!(
-        "tool={}\nprogram={}\ncandidates={}\nargs={}\nenv={}\npolicy={}\nprelude={}\nfrozen={}\noffline={}\nscripts={}\nversions={}",
+        "npm_scope=explicit\ntool={}\nprogram={}\ncandidates={}\nargs={}\nenv={}\npolicy={}\nprelude={}\nfrozen={}\noffline={}\nscripts={}\nversions={}",
         plan.tool,
         plan.program,
         plan.program_candidates.join(" "),
@@ -2532,7 +2697,12 @@ fn anchor_npm_config_paths(
     inherited: impl Iterator<Item = (String, String)>,
 ) {
     let effective = effective_npm_environment(inherited, env);
-    for key in ["npm_config_userconfig", "HOME", "USERPROFILE"] {
+    for key in [
+        "npm_config_userconfig",
+        "npm_config_globalconfig",
+        "HOME",
+        "USERPROFILE",
+    ] {
         let Some(value) = effective.get(key) else {
             continue;
         };
@@ -2550,7 +2720,7 @@ fn anchor_npm_config_paths(
 }
 
 /// The `.npmrc` files npm reads for this ownership root, lowest precedence
-/// first: the user config, then the project/workspace-root config.
+/// first: explicit global config, user config, then the project config.
 ///
 /// `env` must already be the effective child environment: a declared
 /// `npm_config_userconfig`, `HOME` or `USERPROFILE` in `[deps].env` overrides
@@ -2570,6 +2740,9 @@ fn npm_config_files(owner_root: &Path, cwd: &Path, env: &BTreeMap<String, String
             .filter(|value| !value.is_empty())
     };
     let mut files = Vec::new();
+    if let Some(global) = lookup("npm_config_globalconfig") {
+        files.push(cwd.join(global));
+    }
     let user = lookup("npm_config_userconfig")
         .map(|value| cwd.join(value))
         .or_else(|| {
@@ -2797,7 +2970,7 @@ fn command_line(plan: &RunPlan) -> String {
 }
 
 /// With no `[deps]` section, say what was found and how to opt in -- do not act.
-fn report_undeclared(cwd: &Path) -> anyhow::Result<()> {
+fn report_undeclared(cwd: &Path, disabled: &[String]) -> anyhow::Result<()> {
     let all: Vec<&'static DepsProviderSchema> = deps::PROVIDERS.to_vec();
     let detected = deps::discover(cwd, None, &all)?;
     if detected.is_empty() {
@@ -2808,33 +2981,71 @@ fn report_undeclared(cwd: &Path) -> anyhow::Result<()> {
     // `package.json`, so listing one line each would claim four findings where
     // there is one project and make the reader think a choice had been made for
     // them. The choice is theirs, so the candidates are shown as candidates.
-    let mut by_manifest: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    let mut by_manifest: Vec<(&Path, Vec<&DetectedProject>)> = Vec::new();
     for project in &detected {
         match by_manifest
             .iter_mut()
-            .find(|(path, _)| path == &project.manifest)
+            .find(|(path, _)| *path == project.manifest)
         {
             Some((_, providers)) => {
-                if !providers.iter().any(|name| *name == &*project.provider) {
-                    providers.push(&*project.provider);
+                if !providers
+                    .iter()
+                    .any(|other| other.provider == project.provider)
+                {
+                    providers.push(project);
                 }
             }
-            None => by_manifest.push((project.manifest.clone(), vec![&*project.provider])),
+            None => by_manifest.push((&project.manifest, vec![project])),
         }
     }
 
-    println!("no `[deps]` section; found manifests osdk could manage:");
-    for (manifest, providers) in &by_manifest {
+    if disabled.is_empty() {
+        println!("no `[deps]` section; found manifests osdk could manage:");
+    } else {
+        println!("no deps providers enabled; found manifests osdk could manage:");
+    }
+    for (manifest, projects) in by_manifest {
+        let providers: Vec<_> = projects.iter().map(|project| &*project.provider).collect();
         println!("  {}", manifest.display());
         println!("    candidates: {}", providers.join(", "));
+        // Ownership spans all manifests of the ecosystem at this root. A
+        // requirements.txt next to pyproject.toml is not an independent root.
+        let peers: Vec<_> = detected
+            .iter()
+            .filter(|p| p.root == projects[0].root && p.ecosystem == projects[0].ecosystem)
+            .collect();
+        let suggestion = match peers.as_slice() {
+            [first, ..] if first.ecosystem == deps::Ecosystem::Node => {
+                deps::node::suggested_provider(&peers)
+            }
+            [only] => Some(&*only.provider),
+            _ => {
+                let mut locked = peers.iter().filter(|p| p.native_lock.is_some());
+                match (locked.next(), locked.next()) {
+                    (Some(owner), None) => Some(&*owner.provider),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(provider) = suggestion {
+            if !providers.contains(&provider) {
+                continue;
+            }
+            if disabled.iter().any(|id| id == provider) {
+                println!(
+                    "    {}",
+                    osdk_core::t!("msg.deps_owner_disabled", provider = provider)
+                );
+                continue;
+            }
+            println!(
+                "    {}",
+                osdk_core::t!("msg.deps_suggest_provider", provider = provider)
+            );
+        } else {
+            println!("    {}", osdk_core::t!("msg.deps_check_owner"));
+        }
     }
-    println!();
-    println!("enable one in osdk.toml, for example:");
-    let suggestion = by_manifest
-        .first()
-        .and_then(|(_, providers)| providers.first().copied())
-        .unwrap_or("pnpm");
-    println!("  [deps.{suggestion}]");
     Ok(())
 }
 
@@ -3295,6 +3506,54 @@ mod tests {
             super::run_bounded(command, Some(std::time::Duration::from_millis(100))).unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn npm_prefix_accepts_only_the_planned_directory() {
+        let temp = tempfile::Builder::new()
+            .prefix("npm workspace 空格 ")
+            .tempdir()
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let local = dunce::simplified(&root).display().to_string();
+        for ending in ["", "\n", "\r\n"] {
+            assert!(super::npm_prefix_matches(
+                format!("{local}{ending}").as_bytes(),
+                &root
+            ));
+        }
+        for invalid in [
+            "",
+            ".",
+            "relative",
+            "\n",
+            &format!("{local}\nother"),
+            &format!("{local}/child"),
+        ] {
+            assert!(!super::npm_prefix_matches(invalid.as_bytes(), &root));
+        }
+        assert!(!super::npm_prefix_matches(b"\xff", &root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_prefix_refuses_failed_or_slow_wrappers_without_printing_their_output() {
+        let root = std::env::current_dir().unwrap();
+        for script in ["echo secret; exit 1", "echo secret", "sleep 10"] {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", script]);
+            let error = super::check_npm_prefix(
+                command,
+                &root,
+                Some(std::time::Duration::from_millis(120)),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+            assert_eq!(
+                error.to_string().contains("timed out"),
+                script.starts_with("sleep")
+            );
+        }
     }
 
     #[test]
@@ -3928,6 +4187,13 @@ mod tests {
             reason: None,
         };
         let config = ProviderConfig::default();
+        // An override command has no built-in lock owner. Its default
+        // fingerprint must cover either local npm lock.
+        let defaults = tracked_sources(Some(&node::NPM), &config, None, None);
+        assert_eq!(
+            defaults,
+            ["npm-shrinkwrap.json", "package-lock.json", "package.json"]
+        );
         let sources = tracked_sources(
             osdk_core::deps::provider_schema("npm"),
             &config,
@@ -3939,7 +4205,9 @@ mod tests {
             "{sources:?}"
         );
         assert!(
-            !sources.iter().any(|source| source == "package-lock.json"),
+            !sources
+                .iter()
+                .any(|source| node::NPM.native_locks.contains(&source.as_str())),
             "the member's absent lock must not stay tracked: {sources:?}"
         );
         assert!(

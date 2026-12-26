@@ -21,8 +21,14 @@ fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) 
     // fixture install or verify decides.
     for name in [
         "NODE_ENV",
+        "npm_config_workspace",
+        "NPM_CONFIG_WORKSPACE",
+        "npm_config_workspaces",
+        "NPM_CONFIG_WORKSPACES",
         "npm_config_userconfig",
         "NPM_CONFIG_USERCONFIG",
+        "npm_config_globalconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
         "npm_config_omit",
         "NPM_CONFIG_OMIT",
         "npm_config_production",
@@ -1320,6 +1326,218 @@ roots = [\"tools/deploy\"]
     );
 }
 #[test]
+fn npm_shrinkwrap_takes_precedence_in_the_owner_and_its_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "osdk.toml", "[deps]\nroots=['apps/*']\n[deps.npm]\n");
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "apps/local/package.json", r#"{"name":"local"}"#);
+    write(root, "apps/shared/package.json", r#"{"name":"shared"}"#);
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "package-lock.json", r#"{"lockfileVersion":2}"#);
+        write(&dir, "npm-shrinkwrap.json", r#"{"lockfileVersion":3}"#);
+    }
+    for (project, expected) in [
+        ("//:npm", "/npm-shrinkwrap.json"),
+        ("//apps/shared:npm", "/npm-shrinkwrap.json"),
+        ("//apps/local:npm", "/apps/local/npm-shrinkwrap.json"),
+    ] {
+        let output = run(
+            root,
+            root,
+            &["deps", project, "--frozen", "--dry-run", "--explain"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+        let root = dunce::canonicalize(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            text.lines().any(|line| line.contains("native lock:")
+                && line.ends_with(&format!("{root}{expected}"))),
+            "{text}"
+        );
+    }
+
+    // A relative record must not let the old package-lock hide a new shrinkwrap.
+    write(
+        root,
+        "apps/shared/osdk.lock",
+        &format!(
+            "schema = 4\n[deps.npm]\ninstaller='npm'\nmanifest='package.json'\n\
+             manifest_sha256='{}'\nrun='npm ci'\n[deps.npm.native_lock]\n\
+             kind='package-lock'\npath='../../package-lock.json'\nsha256='{}'\n",
+            sha256_file(&root.join("apps/shared/package.json")),
+            sha256_file(&root.join("package-lock.json")),
+        ),
+    );
+    write(
+        root,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    );
+    let output = run(root, root, &["deps", "//apps/shared:npm", "--verify"]);
+    assert!(!output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("L1") && line.contains("npm-shrinkwrap.json")),
+        "{text}"
+    );
+
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "npm-shrinkwrap.json", "");
+    }
+    for project in ["//:npm", "//apps/shared:npm", "//apps/local:npm"] {
+        let args = ["deps", project, "--frozen", "--dry-run", "--explain"];
+        let output = run(root, root, &args);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("native lock:") && line.ends_with("package-lock.json")),
+            "{text}"
+        );
+    }
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "package-lock.json", "");
+    }
+    for project in ["//:npm", "//apps/shared:npm", "//apps/local:npm"] {
+        let output = run(root, root, &["deps", project, "--frozen", "--dry-run"]);
+        assert!(!output.status.success(), "{output:?}");
+    }
+
+    // Same kind, different owner. The old relative record still resolves
+    // to a matching digest, but npm would now use the new member lock.
+    write(root, "package-lock.json", r#"{"lockfileVersion":2}"#);
+    write(root, "package.json", "{}");
+    let output = run(root, root, &["deps", "//apps/shared:npm", "--verify"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("L1 package-lock.json is missing"), "{text}");
+    write(
+        root,
+        "apps/shared/package-lock.json",
+        r#"{"lockfileVersion":3}"#,
+    );
+    let output = run(root, root, &["deps", "//apps/shared:npm", "--verify"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("L1 package-lock.json has changed"), "{text}");
+}
+
+#[test]
+fn npm_independent_members_are_isolated_from_shared_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "osdk.toml", "[deps]\nroots=['apps/*']\n[deps.npm]\n");
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "apps/a/package.json", r#"{"name":"a"}"#);
+    write(root, "apps/a/package-lock.json", "{}");
+    write(root, "apps/b/package.json", r#"{"name":"b"}"#);
+    write(root, "apps/c/package.json", r#"{"name":"c"}"#);
+    write(root, "apps/c/npm-shrinkwrap.json", "{}");
+    let preview = |targets: &[&str]| {
+        let mut args = vec!["deps", "--frozen", "--dry-run", "--no-install-tools"];
+        args.extend(targets);
+        run(root, root, &args)
+    };
+    let a = "//apps/a:npm";
+    let b = "//apps/b:npm";
+    let both = preview(&[a, "//apps/c:npm"]);
+    assert!(both.status.success(), "{both:?}");
+    let text = String::from_utf8_lossy(&both.stdout);
+    assert_eq!(text.matches("--workspaces=false").count(), 2, "{text}");
+    assert!(!text.contains("--workspace="), "{text}");
+    write(root, "package-lock.json", "{}");
+    for overlapping in ["//:npm", b] {
+        for targets in [[a, overlapping], [overlapping, a]] {
+            let output = preview(&targets);
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("independent npm"),
+                "{output:?}"
+            );
+        }
+        let single = preview(&[overlapping]);
+        assert!(single.status.success(), "{single:?}");
+    }
+    write(root, "apps/a/node_modules/.package-lock.json", "{}");
+    for target in ["//:npm", b] {
+        let output = preview(&[target]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("node_modules"),
+            "{output:?}"
+        );
+    }
+    assert!(run(root, root, &["deps", "--list", "--all"])
+        .status
+        .success());
+    assert!(preview(&[a]).status.success());
+    assert!(!root.join("apps/a/osdk.lock").exists());
+    assert!(!root.join("state/cache/deps-install-locks").exists());
+    // The local config is also the ceiling, so parent detection cannot
+    // be used to decide whether npm needs an explicit local scope.
+    write(root, "apps/a/osdk.toml", "[deps.npm]\n");
+    let local = run(
+        root,
+        &root.join("apps/a"),
+        &["deps", "--dry-run", "--frozen"],
+    );
+    assert!(local.status.success(), "{local:?}");
+    assert!(
+        String::from_utf8_lossy(&local.stdout).contains("--workspaces=false"),
+        "{local:?}"
+    );
+}
+
+#[test]
+fn npm_nested_groups_keep_the_inner_installation_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots=['apps/*','apps/x/libs/*']\n[deps.npm]\n",
+    );
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "package-lock.json", "{}");
+    write(
+        root,
+        "apps/x/package.json",
+        r#"{"name":"x","workspaces":["libs/*"]}"#,
+    );
+    write(root, "apps/x/package-lock.json", "{}");
+    write(root, "apps/x/libs/u/package.json", r#"{"name":"u"}"#);
+    write(root, "apps/x/libs/v/package.json", r#"{"name":"v"}"#);
+    for (extra, include_root) in [("//apps/x:npm", true), ("//apps/x/libs/v:npm", false)] {
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                "//apps/x/libs/u:npm",
+                extra,
+                "--frozen",
+                "--dry-run",
+            ],
+        );
+        if include_root {
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("nested workspace"),
+                "{output:?}"
+            );
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+            assert!(text.contains("--workspace=../../libs/u"), "{text}");
+            assert!(text.contains("--workspace=../../libs/v"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1344,7 +1562,8 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
         "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
     );
     let member = root.join("workspaces/config");
-    let output = run(
+    write(root, ".npmrc", "workspace=another\n");
+    let output = run_with_env(
         root,
         &member,
         &[
@@ -1355,6 +1574,10 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
             "--dry-run",
             "--explain",
         ],
+        &[
+            ("NPM_CONFIG_WORKSPACE", "another"),
+            ("npm_config_workspaces", "false"),
+        ],
     );
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1362,6 +1585,79 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
         text.contains("npm ci --ignore-scripts"),
         "the root lock must select a frozen npm ci: {text}"
     );
+    let command = text
+        .lines()
+        .find(|line| line.starts_with("would run in"))
+        .unwrap();
+    assert!(command.contains("--workspace=."), "{command}");
+    assert!(command.contains("--workspaces=true"), "{command}");
+    assert!(
+        command.contains("--include-workspace-root=false"),
+        "{command}"
+    );
+    assert!(!command.contains("another"), "{command}");
+    for filter in [
+        "workspace=another",
+        "workspace[]=another",
+        "workspaces=false",
+        "workspaces=true",
+    ] {
+        write(root, ".npmrc", filter);
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                "//:npm",
+                "//workspaces/config:npm",
+                "--frozen",
+                "--dry-run",
+            ],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("workspace filter"),
+            "{output:?}"
+        );
+    }
+    write(root, ".npmrc", "");
+    write(root, "global.npmrc", "workspace=another\n");
+    let global = run_with_env(
+        root,
+        root,
+        &["deps", "//:npm", "--dry-run"],
+        &[("NPM_CONFIG_GLOBALCONFIG", "global.npmrc")],
+    );
+    assert!(!global.status.success(), "{global:?}");
+    assert!(
+        String::from_utf8_lossy(&global.stderr).contains("workspace filter"),
+        "{global:?}"
+    );
+    let output = run_with_env(
+        root,
+        root,
+        &["deps", "//:npm", "--dry-run"],
+        &[("NPM_CONFIG_WORKSPACE", "another")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("workspace filter"),
+        "{output:?}"
+    );
+    for projects in [
+        ["//:npm", "//workspaces/config:npm"],
+        ["//workspaces/config:npm", "//:npm"],
+    ] {
+        let output = run(
+            root,
+            root,
+            &["deps", projects[0], projects[1], "--frozen", "--dry-run"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.matches("npm ci").count(), 1, "{text}");
+        assert!(!text.contains("--workspace="), "{text}");
+    }
     // The member keeps its own cwd and scope even though the root lock governs.
     // Compare separators independent of the host: the plan prints a native path.
     assert!(
@@ -1459,6 +1755,7 @@ env = {NPM_CONFIG_USERCONFIG = "../../apps/./policy.npmrc"}
         assert_eq!(stdout.matches("would run in").count(), 1, "{stdout}");
         assert!(stdout.contains("--workspace=apps/one"), "{stdout}");
         assert!(stdout.contains("--workspace=packages/two"), "{stdout}");
+        assert!(!stdout.contains("--workspace=."), "{stdout}");
     }
     // A mixed-case declaration names the real home variable only on Windows.
     // Resolve it before grouping, even when both members use the same spelling.

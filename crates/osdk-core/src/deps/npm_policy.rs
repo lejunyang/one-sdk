@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NpmInstallPolicy {
     node_env: Option<String>,
+    workspace_filter: bool,
     /// The final `omit` list after `include`/`production`/`only` rewrites.
     omit: Vec<String>,
     include: Vec<String>,
@@ -109,6 +110,9 @@ impl NpmInstallPolicy {
 
         Self {
             node_env,
+            workspace_filter: ["workspace", "workspaces"]
+                .into_iter()
+                .any(|key| env_value(key).is_some() || npmrc_values(key).is_some()),
             omit,
             include,
             production,
@@ -122,6 +126,11 @@ impl NpmInstallPolicy {
     /// Whether this policy leaves `devDependencies` out of the installed tree.
     pub fn omits_dev(&self) -> bool {
         self.omit.iter().any(|kind| kind == "dev")
+    }
+
+    /// A root install has no CLI member list to override a configured filter.
+    pub fn has_workspace_filter(&self) -> bool {
+        self.workspace_filter
     }
 
     /// A stable string for the install fingerprint.

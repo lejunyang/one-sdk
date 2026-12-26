@@ -28,7 +28,13 @@ osdk uninstall node@20.11.1
 osdk uninstall -g npm:prettier@3
 ```
 
-`npm:` 工具不带 `-g` 时只删除隔离安装，用户级的选择和命令不变；只有全局安装时会报错。
+`npm:` 工具不带 `-g` 时只删除隔离安装，用户配置、全局锁和全局命令不变。
+仅全局副本通过校验时会报错并保留全局安装。隔离副本可能已损坏，不能凭这条提示改用 `--global`。
+依次检查点名的项目别名、项目中直接写包名的声明、同包其他项目别名。全局选项不参与筛选。
+显式选项覆盖项目选项，同一优先级仍有冲突时会中止卸载。
+同版本有多份匹配时会拒绝删除。可写 `osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'`
+指定安装器和精确版本，默认安装器设置用 `[installer=auto]`。
+从旧版 schema 2 锁安装的隔离副本，仍需安装目录里的 `package-lock.json` 与原始摘要一致。
 
 删除前确认请求解析到了预期身份。脚本核对 Rust 卸载目标时，应在 `where` 和
 `uninstall` 中都使用实际工具链名，不要用 `rust@latest` 代替。仍被项目 lock/config

@@ -262,6 +262,10 @@ native lock 的 format/SHA-256 是否满足 owner 的格式约束。主 lock 不
 graph 内容会作为兼容输入注入 backend。只有在后续成功写入主 lock 时，条目才迁移成
 lock schema 4 metadata-only 形式；原有 sidecar 文件不会被自动删除。
 
+安装清单只保存冻结依赖图的摘要。查询本地安装时，osdk 会读取安装目录里的 `package-lock.json`，
+将 SHA-256 同时与安装回执和安装身份中的摘要比对。修改锁文件后即使同步改了回执，也无法通过校验。
+重放原项目锁时，仍须完整校验上述 sidecar。
+
 ## 隔离/全局安装身份、shim 与冲突拒绝
 
 隔离安装会扫描合成项目完整的 `node_modules/.bin`，因此记录的 bin 可能来自根包或传递
@@ -275,8 +279,16 @@ canonical target 必须仍在根内；缺失 bin、重复名称、路径穿越�
 不跟随符号链接，并对深度、数量和文件大小设限。
 
 动态安装根位于 backend 与精确版本之下，并带身份指纹；隔离与全局 npm 仍属于不同
-namespace。因此，同一 scope 中相同 backend/version 的多个身份可以共存。复用及 lifecycle
-命令会先派生精确身份，绝不会把另一个 fingerprint 当作版本兼容回退。
+namespace。因此，同一作用域内相同的包和版本可以有多个安装身份。
+
+普通 npm 卸载只从项目层读取选项，按点名的项目别名、项目包名直键、同包其他项目别名的顺序选择。
+包名统一按小写比较。先合并命令行显式选项，再比较同一优先级的安装选项。
+选中的别名有无效选项，或声明仍有冲突时，卸载会中止。
+
+没有项目声明和显式选项时，按每份清单里的完整身份校验，包括 Node 依赖和 registry。
+选定版本仍有多个身份时拒绝删除，全局选项不参与筛选。
+只有全局安装通过校验、隔离安装均未通过或不存在时，才会提示全局安装未改动。
+此时磁盘上仍可能有损坏的隔离副本。
 
 `.osdk-tool.json` 只作为遗留状态识别 metadata。其旧 schema 1 与 schema 2 都不能授权复用、
 activation、shim 执行、`where`、uninstall 或 `reshim`；这些动态 inventory schema 之间没有

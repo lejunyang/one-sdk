@@ -59,16 +59,25 @@ To turn it off for a provider permanently:
 auto = false                # only affects automatic runs; `osdk deps` still does it
 ```
 
-With no `[deps]` section, `osdk deps` only tells you what it found:
+With no `[deps]` section, `osdk deps` lists manifests and candidates without installing dependencies.
+For example, a `package.json` with `"packageManager": "pnpm@10.1.2"` and no conflicting lockfile produces this report.
 
 ```
 no `[deps]` section; found manifests osdk could manage:
   /path/to/project/package.json
     candidates: bun, npm, pnpm, yarn
-
-enable one in osdk.toml, for example:
-  [deps.bun]
+    enable in osdk.toml: [deps.pnpm]
 ```
+
+The report suggests a configuration only for an unambiguous owner. In a Node project, an exact
+`packageManager` declaration or a single native lockfile can establish ownership. An invalid declaration,
+ambiguous ownership or conflicting locks prompt a manual check and still exit successfully.
+Providers disabled by `deps.disable` stay in the candidate list without an enablement suggestion.
+If a directory has both `pyproject.toml` and `requirements.txt`, the report lists both.
+It suggests only `[deps.uv]` when `uv.lock` exists and leaves the choice open otherwise.
+Suggestions apply to the directory of the listed manifest. If you configure a subproject
+from a parent directory, include its path in `[deps].roots`.
+After enabling the provider, use `osdk deps --dry-run --explain` to check the plan.
 
 ## Supported providers
 
@@ -175,10 +184,12 @@ higher:
 3. The sole eligible provider in the effective project configuration.
 
 Select the provider directly with `[deps.<provider>]`; manifests and lockfiles validate ownership.
+If `packageManager` names an unsupported manager, the ownership error identifies the file and field.
+It omits the raw value and makes no configuration suggestion.
 
 Two contradictions are refused rather than guessed: a declaration of `pnpm`
-next to nothing but a `yarn.lock`, and two lockfiles of the same ecosystem in one
-directory. Both name the specific files so you can decide which to keep.
+next to nothing but a `yarn.lock`, and lockfiles from two installers for the same
+ecosystem in one directory. Both name the specific files so you can decide which to keep.
 The one exception is a member of a native pnpm/uv workspace: there the shared
 installation at the workspace root owns the member, so a lockfile of a different
 installer inside it (a `package-lock.json` kept for a separate npm deployment,
@@ -188,10 +199,13 @@ installer rather than counting as ambiguous when several providers are enabled.
 
 An npm native workspace member is different: it is not folded into a shared
 installation. It still runs in the member directory with the member's scope, and
-only takes the root `package-lock.json` (or `npm-shrinkwrap.json`) of the nearest
-ancestor that lists it under `workspaces` as the lock that governs a frozen
-install. A member with its own lock keeps it. The ancestor search stops at the
-directory holding the effective `osdk.toml`; when the root lock is above that
+uses the root lock of the nearest ancestor that lists it under `workspaces` for
+a frozen install. A member with its own lock keeps it. In either directory, npm
+prefers `npm-shrinkwrap.json` over `package-lock.json` and skips zero-byte files.
+A member with only empty locks fails the frozen check. If the member gains its
+own lock, `--verify` compares that lock with the digest recorded at install time.
+If it leaves the workspace without a lock, the old root lock cannot satisfy
+verification. The ancestor search stops at the directory holding the effective `osdk.toml`; when the root lock is above that
 directory, declare the member in the workspace root's configuration instead.
 
 A manifest that will not parse is also an error rather than a skip. Walking
@@ -208,10 +222,25 @@ it took effect:
 - No lockfile → a plain install, plus a `warning:` line saying a lockfile will be
   created.
 
-An npm workspace member uses the root lock of the nearest ancestor that lists it
-under `workspaces`, even when it has no `package-lock.json` of its own. `npm ci`
-still runs in the member directory with the member's scope, not the whole
-workspace. If the root lock is removed, the frozen check fails and names both the
+Standalone projects and separately locked members with no workspaces of their
+own use `--workspaces=false`, keeping the install and receipt local. Install the
+shared workspace first and the independent member separately. npm can clear
+other members’ `node_modules`, so osdk rejects a combined selection. If an
+independent member has a local receipt, move its `node_modules` aside before
+reinstalling the workspace. For a nested workspace, select its members directly
+or remove the nested root from the outer workspace before installing it in full.
+
+Before installing from a workspace root, osdk runs the selected npm’s
+`npm prefix` offline. If it points to another workspace, installation stops
+without clearing the existing files. A dry run only previews the plan.
+
+An npm member without a local lock uses the root lock of the nearest ancestor
+that lists it under `workspaces`. Selecting one such member runs `npm ci` in its
+directory with `--workspace=.`. This selects the requested member even if the
+environment or `.npmrc` names a different one. To install the full workspace,
+clear any `workspace` and `workspaces` filters from the npm environment and
+`.npmrc` first. Otherwise osdk stops before installation. If the root lock is removed,
+the frozen check fails and names both the
 member directory and the root it searched. A subdirectory that no ancestor lists
 under `workspaces` does not borrow an ancestor lock. The search only looks inside
 the effective configuration directory and its descendants; to use a root lock
@@ -225,7 +254,7 @@ environment, sources, tool versions (including native files such as `.nvmrc`)
 and timeout; a mismatch is an error asking for identical settings, never one
 member's build scripts or runtime applied to another.
 
-osdk resolves relative `npm_config_userconfig`, `HOME` and `USERPROFILE` values
+osdk resolves relative `npm_config_userconfig`, `npm_config_globalconfig`, `HOME` and `USERPROFILE` values
 from each member directory, including values inherited from the shell. If
 `../policy.npmrc` points to different files, osdk stops before any prerequisite
 runs. Equivalent paths and case variants of the same npm config key can share
@@ -453,6 +482,10 @@ selected registry into pnpm. If the command passes `--registry`, or
 you wrote wins and osdk does not override it. A `run` whose program is not a
 package manager (a script, `make`, ...) is unaffected. The `sources:` line of
 `osdk deps --dry-run --explain` states the decision.
+
+A custom `[deps.npm].run` tracks the project’s `package.json`,
+`npm-shrinkwrap.json` and `package-lock.json` by default. If the command uses a
+lock elsewhere, list all inputs in `sources`. This replaces the defaults.
 
 ## Full configuration
 

@@ -351,6 +351,12 @@ its digest. Only after that validation does the graph become a compatibility
 input to the backend. A later successful write migrates the entry to lock schema 4
 metadata only; the existing sidecar file is not deleted automatically.
 
+The installed manifest retains only the frozen graph digest. During local
+inventory checks, osdk reads the installed `package-lock.json` and compares
+its SHA-256 with both the receipt and the digest in the install identity.
+Editing the receipt to agree with a modified lock still fails that check.
+Replaying the original project lock still requires the full sidecar above.
+
 ## Isolated/global install identity, shims, and conflict rejection
 
 For an isolated install, the backend scans the synthetic project's complete
@@ -370,9 +376,22 @@ depth, manifest count, and file size.
 
 Dynamic roots are fingerprinted beneath the backend and exact version, with
 isolated and global npm remaining separate namespaces. Consequently, multiple
-same-backend/version identities can coexist in one scope. Reuse and lifecycle
-commands derive the exact identity first and never treat another fingerprint as a
-version-compatible fallback.
+same-backend/version identities can coexist in one scope.
+
+Plain npm uninstall filters the isolated inventory by the requested version.
+It excludes user-level declarations before looking up a named project alias,
+a direct project key or other project aliases, in that order. Package keys
+compare by canonical lowercase name. Explicit options are applied before
+comparing identities at the same priority. Invalid selected aliases and
+conflicting identities stop removal.
+
+Without a project declaration or explicit options, it validates each candidate using the identity in
+its manifest, including the Node dependency and registry. Multiple matching
+identities for the chosen version block removal. Global options do not
+resolve that ambiguity. The diagnostic about an unchanged global installation
+requires a verified global copy and no verified isolated copy. Damaged
+isolated copies may still be on disk.
+
 In the current schema-4 lock bridge, the exact managed Node dependency is part
 of the install ID. A legacy frozen-graph digest participates when it is already
 an input before installation. Compact native-lock hashes are currently injected

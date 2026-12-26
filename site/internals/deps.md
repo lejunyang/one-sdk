@@ -514,7 +514,7 @@ Cargo 的 `sources = []` 关闭新鲜度判定。
 
 ## npm 工作区锁归属
 
-npm 成员自己没有 `package-lock.json` 时，原生 npm 会用最近的、在 `package.json` 的
+npm 成员没有自己的 npm 锁时，原生 npm 会用最近的、在 `package.json` 的
 `workspaces` 里声明了它的祖先的根锁。osdk 在规划阶段静态解析这条链：从成员目录向上，
 停在配置 `osdk.toml` 所在目录，找到第一个声明了该成员的祖先即停。`workspaces` 支持
 数组和 `{ "packages": [...] }` 两种写法。npm 先按声明顺序把模式串折叠成最终的包含
@@ -525,22 +525,39 @@ npm 成员自己没有 `package-lock.json` 时，原生 npm 会用最近的、�
 `matcher` / `expand` / `check_boundary`，不另写目录扫描。整个判定不起进程，所以 `--dry-run` 和 `--no-install-tools` 与实跑
 得到同一个结论。祖先清单存在但解析失败时报错并指出文件，不静默跳过——跳过会把它
 错误地接到更外层的锁上。没被任何祖先声明过的子目录不借用祖先锁；成员自己带锁时
-保留自己的锁。
+保留自己的锁。项目检测和祖先查找都按 npm 的顺序先找 `npm-shrinkwrap.json`，再找
+`package-lock.json`。两者并存时，指纹、锁记录和校验都用第一份非零字节文件。
+只有空文件的目录仍归 npm 管，不能用空文件通过冻结检查，也不会借用祖先锁。
 
 归属只决定“哪把锁有效”，不决定“装什么”：命令、cwd、安装范围和 `osdk.lock` 里的
-manifest 仍是成员的。`npm ci` 在成员目录执行，装的是这个成员的范围，不会像 pnpm/uv
-共享安装那样扩成整个 workspace。根锁被移走时冻结检查报错，同时写出成员目录和查过的
+manifest 仍是成员的。单选借锁成员时，`npm ci` 在成员目录显式传 `--workspace=.`、
+`--workspaces=true` 和 `--include-workspace-root=false`。npm 会用环境或 `.npmrc`
+里的设置覆盖从工作目录推断的默认成员，显式参数能保住所选范围。合并时换成各成员的
+相对路径。选中根时执行根命令，先拒绝可能缩小安装范围的环境或 `.npmrc` 筛选。
+组内比较设置和计算共享执行指纹时略过这些范围参数。根锁被移走时冻结检查报错，同时写出成员目录和查过的
 workspace 根；非冻结时降级为 `npm install`，提示会创建或更新锁。
 
 这条归属接在 Cargo 已有的 `NativeLockOwner` 通道上，按 provider 分派。新鲜度输入是
-成员清单、根清单和根锁：provider 默认的 `package-lock.json` 从输入里去掉（成员通常
-没有这个文件），换成根锁路径。`node_modules` 必需产物和 `--verify` 读的
+成员清单、根清单和根锁。内置命令将默认输入里的两种 npm 锁换成实际使用的锁路径。
+自定义 `run` 不推断归属，默认跟踪项目目录里存在的两种 npm 锁。`node_modules` 必需产物和 `--verify` 读的
 `node_modules/.package-lock.json` 收据都定位到归属根，因为 npm 把安装提升到根。
 `osdk.lock` 的成员条目记成员 manifest 加根锁相对 `osdk.lock` 的路径（如
 `../../package-lock.json`）、kind 和 sha256，不写 workspace coverage；只有确实无法
-相对表达时才回退到绝对路径。旧记录里的绝对路径在 verify 时按当前归属根重新定位，
-所以移动项目后校验的是新检出，而不是旧目录。发现期的判据（`detect_in`、双锁冲突、
+相对表达时才回退到绝对路径。校验时按当前归属确定锁路径，再和记录的摘要比较。
+即使原来的相对路径仍指向有效根锁，成员新增自己的锁后也会校验该成员的锁。
+若成员离开工作区且没有自己的锁，校验会报告缺锁。发现期的判据（`detect_in`、双锁冲突、
 pnpm 成员其他安装器锁豁免）不变：祖先锁只进入规划期，不会让成员变成“自己有锁”。
+
+没有子工作区的独立项目传 `--workspaces=false`，避免 npm 自行上探。嵌套根不能直接
+整根安装，因为 npm 会跳到外层。合选内层成员时，从一个成员目录传相对路径。
+npm 即使只安装一个成员也可能清空其他成员的 `node_modules`。共享安装按目录顺序
+取得根和自带锁成员的安装锁，检查独立收据，再执行命令。冲突的选项在调度前就会拒绝。
+默认产物跟踪包含曾经出现的 `node_modules/.package-lock.json`，只剩空目录时会重装。
+
+从工作区根执行安装时，npm 仍可能跳到配置上界之外。授权后先用同一可执行文件和环境
+运行离线、禁脚本的 `npm prefix`，要求只返回当前根的绝对路径。失败、路径不符或超时
+时不清空旧安装证据。超时取配置值与 15 秒中较短者。列举、预览、校验与缓存命中均不探测。
+旧版安装记录无法证明实际范围，升级后首次使用会重装。
 
 多个成员共用一个归属根的 `node_modules`，而 `npm ci` 会整体替换它。归属根因此保存
 **一轮安装证据**：这一轮实际执行过的成员（相对归属根、以 `/` 分隔）、每个成员的
@@ -561,7 +578,7 @@ pnpm 成员其他安装器锁豁免）不变：祖先锁只进入规划期，不
 `NODE_ENV=production` 都会让上一轮失效并按新策略重装，不会把省略了开发依赖的旧树
 当成已是最新。环境变量里的空值按 npm 自己的规则跳过（回落到 `.npmrc` 或默认），
 `.npmrc` 里显式的 `omit=` 才是能压过 `NODE_ENV` 默认值的覆写。用户级 `.npmrc` 的
-位置也取自这份有效环境：`[deps].env` 声明的 `npm_config_userconfig`、`HOME` 或
+位置也取自这份有效环境：`[deps].env` 声明的 `npm_config_userconfig`、`npm_config_globalconfig`、`HOME` 或
 `USERPROFILE` 会覆盖继承值，安装、归属根指纹和 `--verify` 因此读同一个配置文件。
 Windows 上 `UserProfile` 和 `USERPROFILE` 表示同一变量，Unix 则区分大小写。
 相对路径按 npm 子进程的工作目录解析（选中成员时是成员目录），读的就是 npm 实际读取

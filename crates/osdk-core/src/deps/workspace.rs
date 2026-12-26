@@ -221,7 +221,7 @@ impl NativeLockOwner {
 
 /// Resolve the npm lock that governs the selected project.
 ///
-/// npm installs a workspace member from the lockfile of the nearest ancestor
+/// A member without a local lock uses the lockfile of the nearest ancestor
 /// whose `package.json` lists it under `workspaces`. That decision is static:
 /// it reads manifests and globs, so a `--dry-run` and a `--no-install-tools`
 /// run reach the same conclusion as a real install. Only *which lock is
@@ -244,15 +244,13 @@ pub fn npm_lock_owner(
         status: NativeLockStatus::Checked,
         reason: None,
     };
-    // A member that already carries its own lock keeps it: npm prefers the
-    // closest lockfile. There is no native comparison for a member that is both
-    // listed in a workspace and carries a lock, so this stays unchanged and the
-    // root lock is not consulted.
-    if let Some(lock) = &project.native_lock {
-        owner.inputs = vec![project.manifest.clone(), lock.clone()];
-        return Ok(owner);
-    }
-    let Some(root) = declaring_npm_workspace_root(project, ceiling)? else {
+    // A local npm file establishes ownership even if empty. Never borrow
+    // another project's lock to cover an incomplete local one.
+    let root = if project.native_lock.is_some() {
+        project.root.clone()
+    } else if let Some(root) = declaring_npm_workspace_root(&project.root, ceiling)? {
+        root
+    } else {
         // Not a declared member of any configured workspace: the project is
         // independent, and an ancestor lock must not be borrowed.
         return Ok(owner);
@@ -262,6 +260,9 @@ pub fn npm_lock_owner(
     owner.lock = npm_workspace_lock(&root);
     match &owner.lock {
         Some(lock) => owner.inputs.push(lock.clone()),
+        None if owner.root == project.root => {
+            owner.reason = Some(format!("empty npm lockfile in {}", root.display()))
+        }
         None => {
             owner.reason = Some(format!(
                 "no package-lock.json in npm workspace root {}",
@@ -272,14 +273,14 @@ pub fn npm_lock_owner(
     Ok(owner)
 }
 
-/// The nearest ancestor that lists `project.root` under its `workspaces`.
+/// The nearest ancestor that lists `project` under its `workspaces`.
 ///
 /// Nearest wins and the walk stops at the first match, so a nested workspace
 /// cannot be overridden by an outer one. A manifest that exists but cannot be
 /// parsed is an error rather than "not a workspace": skipping it would silently
 /// attach the member to a grandparent lock.
-fn declaring_npm_workspace_root(
-    project: &DetectedProject,
+pub fn declaring_npm_workspace_root(
+    project: &Path,
     ceiling: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
     let Some(ceiling) = ceiling else {
@@ -287,30 +288,33 @@ fn declaring_npm_workspace_root(
     };
     // A ceiling outside the member's ancestry would make the walk leave the
     // configured tree; refuse to search rather than borrow from a stranger.
-    if !project.root.starts_with(ceiling) {
+    if !project.starts_with(ceiling) {
         return Ok(None);
     }
-    for ancestor in project.root.ancestors().skip(1) {
+    for ancestor in project.ancestors().skip(1) {
         if !ancestor.starts_with(ceiling) {
             break;
         }
-        if declares_npm_member(ancestor, &project.root)? {
+        if npm_members(ancestor)?
+            .iter()
+            .any(|member| member == project)
+        {
             return Ok(Some(ancestor.to_path_buf()));
         }
     }
     Ok(None)
 }
 
-fn declares_npm_member(root: &Path, member: &Path) -> Result<bool> {
+/// The same bounded expansion for ownership and install-scope checks.
+pub fn npm_members(root: &Path) -> Result<Vec<PathBuf>> {
     let manifest = root.join("package.json");
     if !manifest.is_file() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let Some(patterns) = read_npm_workspaces(&manifest)? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let members = npm_workspace_members(root, &patterns, "package.json")?;
-    Ok(members.iter().any(|path| path == member))
+    npm_workspace_members(root, &patterns, "package.json")
 }
 
 /// Expand npm `workspaces` patterns the way npm's own `@npmcli/map-workspaces`
@@ -459,15 +463,18 @@ fn read_npm_workspaces(manifest: &Path) -> Result<Option<Vec<String>>> {
     Ok(Some(patterns_out))
 }
 
-/// The workspace root's own lock, in the same preference order the provider
-/// schema uses for a project's lock so both paths agree.
+/// Arborist loads `shrinkwrap || packageLock` before parsing JSON. A zero-byte
+/// file falls through, but even one space is input for npm to validate.
 fn npm_workspace_lock(root: &Path) -> Option<PathBuf> {
     let schema = super::provider_schema("npm")?;
     schema
         .native_locks
         .iter()
         .map(|name| root.join(name))
-        .find(|path| path.is_file())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|file| file.is_file() && file.len() != 0)
+        })
 }
 
 fn cargo_lock_configuration(

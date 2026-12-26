@@ -86,7 +86,7 @@ tool_conflicts = "prefer"
 | 其他内置及动态 backend | 无 | 无 |
 | 声明式插件 backend | 定义声明了文件时支持 `idiomatic` | 其他文件按定义的 `idiomatic_files` 顺序；保留名 `.nvmrc` / `.node-version` 仍使用独立类型；不增加枚举值 |
 
-普通版本文件接受一行版本值（可含注释）；例外是 `.python-version` 可以像 pyenv 那样每行一个版本列出多个，`.tool-versions` 的一行也可以像 asdf 那样列出多个版本：运行第一个已安装的版本，都没装时按第一个报告未安装；这些文件以及 `.tool-versions`、`package.json` 开头的 UTF-8 BOM（记事本与 PowerShell 会写入）会被忽略。这不表示支持任意原生管理器配置语法。`.sdkmanrc` 按 SDKMAN 自己的多键格式读取：只使用 `java=` 一项，其厂商后缀映射为发行版（`java=21.0.2-tem` 选择 `temurin-21.0.2`，`-amzn` 为 Corretto，`-zulu` 为 Zulu，`-graalce` 为 GraalVM Community 等）。未知厂商或 JavaFX/CRaC 构建会报错，而不是悄悄换成 Temurin；没有 `java=` 的文件不声明 Java。Rust toolchain 文件和 Go 的 `go` 指令使用专门解析。
+普通版本文件接受一行版本值（可含注释）；例外是 `.python-version` 可以像 pyenv 那样每行一个版本列出多个，`.tool-versions` 的一行也可以像 asdf 那样列出多个版本：运行第一个已安装的版本，都没装时按第一个报告未安装；这些文件以及 `.tool-versions`、`package.json` 开头的 UTF-8 BOM（记事本与 PowerShell 会写入）会被忽略。这不表示支持任意原生管理器配置语法。`.sdkmanrc` 按 SDKMAN 自己的多键格式读取：只使用 `java=` 一项，其厂商后缀映射为发行版（`java=21.0.2-tem` 选择 `temurin-21.0.2`，`-amzn` 为 Corretto，`-zulu` 为 Zulu，`-graalce` 为 GraalVM Community 等）。未知厂商或 JavaFX/CRaC 构建会报错，诊断注明 `.sdkmanrc#java`，不回显原值。没有 `java=` 的文件不声明 Java。Rust toolchain 文件和 Go 的 `go` 指令使用专门解析。
 
 未知字符串和重复项会报错：`"node"`、`".python-version"`、`"go.mod"` 都不是合法的 `tool_order` 值。遗漏的声明类型会按 `tools` 决定的默认相对顺序追加，不会被禁用。`system` 不会自动追加，遗漏即禁用。`[]` 清除继承的自定义顺序并禁用继承的 `system`。`idiomatic` 内先按固定文件名顺序，再看目录距离，因此祖先目录的 `go.mod` 声明可以优先于更近的 `.go-version`；`tool_order` 不能反转这两个文件。下方提供[三个可运行示例](#示例-node、python-与-javascript-管理器)。
 
@@ -209,6 +209,6 @@ osdk current node --sources --probe
 
 默认诊断不执行工具、不安装、不获取远程目录元数据、不改项目文件。发现 system 路径时版本仍未知。严格策略需要进一步检查 system 兼容性时，`resolution_status="verification-required"` 与 `candidate` 表示临时排序结果，不能视为严格验证成功。`--probe` 才运行有时限的原生探测和真实冲突检查；它可能执行 JS 管理器选定的 Node，所需托管 Node 必须已安装。探测模式经过配置 trust 检查，不安装缺失运行时，也不换安装器重试。原生可执行文件本身仍保留其通常的进程行为。
 
-`--json` 输出一个对象，包含 `schema_version=1`、`tool`、`project`、`configured_order`、`effective_order`、`tool_conflicts`、`inventory_complete`、`sources`、`evidence`、`selected`、`resolution_status`、`error`、`notes`。`selected` 标明 managed/system、安全的数字选择器或已探测版本，以及适用的外部执行路径。不透明选择器会脱敏；不转储其他工具的原始值或环境变量值。已知解析/探测错误输出报告并非零退出；无效 TOML/策略或未知 backend 可能在报告构造之前失败，仅向 stderr 输出错误，不输出 JSON 对象。只读临时报告退出码为零；自动化必须检查 `resolution_status`，不能仅凭退出码判断已验证。
+`--json` 输出一个对象，包含 `schema_version=1`、`tool`、`project`、`configured_order`、`effective_order`、`tool_conflicts`、`inventory_complete`、`sources`、`evidence`、`selected`、`resolution_status`、`error`、`notes`。`selected` 标明 managed/system、安全的数字选择器或已探测版本，以及适用的外部执行路径。`selected.value` 和 `evidence[].reason` 中的不透明选择器均显示为 `[opaque selector]`，包括 `osdk.lock` 解析前后的值。报告不转储其他工具的原始值或环境变量值。已知解析/探测错误输出报告并非零退出；无效 TOML/策略或未知 backend 可能在报告构造之前失败，仅向 stderr 输出错误，不输出 JSON 对象。只读临时报告退出码为零；自动化必须检查 `resolution_status`，不能仅凭退出码判断已验证。
 
 策略仍直接编辑 TOML：尚未实现 `osdk config get precedence.tool_order`。`sources` 查询 SDK 下载镜像，`registry` 查询项目包来源，`cache env` 描述缓存映射，都不能替代 `current TOOL --sources`。显式执行请求、已安装动态包 receipt 和锁回放具有单独权威，此项目声明诊断不模拟它们。

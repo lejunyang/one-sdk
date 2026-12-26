@@ -36,6 +36,7 @@ const EXEC_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 struct ExecRequest {
     argv: Vec<String>,
     shell: bool,
+    explicit_java: bool,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     input: Option<Vec<u8>>,
@@ -236,7 +237,11 @@ fn install_host_api(lua: &Lua, context: &ScriptContext, restored: RestoredEnv) -
                 (program.clone(), command)
             };
             command.current_dir(&request.cwd);
-            apply_task_env(&mut command, &request.env, &inherited);
+            let mut child_env = inherited.clone();
+            if request.explicit_java {
+                std::sync::Arc::make_mut(&mut child_env).release_java();
+            }
+            apply_task_env(&mut command, &request.env, &child_env);
             let captured = crate::tasks::tree::run_captured(
                 &mut command,
                 timeout,
@@ -653,6 +658,7 @@ fn parse_exec_request(
     default_env: &BTreeMap<String, String>,
 ) -> mlua::Result<ExecRequest> {
     let values: Vec<Value> = values.into_iter().collect();
+    let mut explicit_java = false;
     let (argv, shell, cwd, env, input, check) = if let [Value::Table(options)] = values.as_slice() {
         for pair in options.clone().pairs::<Value, Value>() {
             let (key, _) = pair?;
@@ -702,6 +708,10 @@ fn parse_exec_request(
         if let Some(overrides) = options.get::<Option<mlua::Table>>("env")? {
             for pair in overrides.pairs::<String, String>() {
                 let (key, value) = pair?;
+                if super::runner::is_java_record(&key) {
+                    continue;
+                }
+                explicit_java |= super::same_env_key(&key, "JAVA_HOME");
                 if super::is_path_key(&key) {
                     env.retain(|key, _| !super::is_path_key(key));
                     crate::execution::clear_mapped_path_record(&mut env);
@@ -751,6 +761,7 @@ fn parse_exec_request(
     Ok(ExecRequest {
         argv,
         shell,
+        explicit_java,
         cwd,
         env,
         input,

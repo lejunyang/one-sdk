@@ -62,6 +62,12 @@ from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`. Before applying a task's
 It removes their records from the child environment so nested invocations
 cannot restore them again. Records for variables still managed remain intact.
 
+The first task to inject `JAVA_HOME` saves its original value and presence for
+children even without shell activation. Later tasks keep that snapshot. An
+explicit `JAVA_HOME` in a task or a Lua `exec` releases Java ownership for that
+child. Task and Lua `env` tables cannot replace `OSDK_MANAGED_ENV` or the
+`OSDK_ORIG_JAVA_HOME` value and its `_PRESENT` and `_SET` flags.
+
 ## Resolution order and shim priority
 
 Active versions use the shared `resolve_active_config` / `resolve_selection` path. `settings.precedence.tool_order` ranks source kinds and selects the nearest declaration within each kind; `tool_conflicts` controls conflict checking. See [resolution](./resolution#configurable-declaration-precedence) for project extends, native files and global layers. Explicit versions and lock replay bypass this ordering.

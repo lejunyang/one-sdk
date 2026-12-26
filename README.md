@@ -528,14 +528,12 @@ The hints name the package and offer a remedy for the selected manager version.
 scripts, or change the wrapped command's exit code. See
 [when global install scripts are blocked](site/en/guide/tools/npm.md#when-global-install-scripts-are-blocked).
 
-`where --global` and `uninstall --global` explicitly target the
-user-wide npm installation whose exact configured identity matches. Without
-that flag, the existing project/isolated behavior is preserved; uninstall
-removes only the
-selected identity root, while sibling identities of the same package version
-remain installed. A global uninstall also removes its user config, lock entry,
-and now-unowned shims. Project-managed npm dependencies and their curated
-`.osdk/npm-bin` generation remain separate from these osdk-owned roots.
+`osdk uninstall npm:prettier@3.6.2` removes an isolated copy and leaves the
+global command, user config and user lock intact. If several copies match,
+specify the installer, for example `osdk uninstall 'npm:prettier[installer=npm]@3.6.2'`.
+Use `where --global` and `uninstall --global` for the user-wide install.
+Global removal also clears its pin, lock entry and any shims it alone owned.
+Your project package manager still owns its dependencies.
 
 Guide: [npm developer tools](site/en/guide/tools/npm.md)
 
@@ -608,12 +606,17 @@ if the member directory still has its own lockfile. Install or link Rust first
 when using `--no-install-tools`. For a standalone crate with a committed
 `Cargo.lock`, `osdk deps --frozen` can prepare Rust on the first run.
 
-An npm workspace member behaves the same way for the lock, without widening the
-install: `osdk deps //packages/web:npm --frozen` uses the root
-`package-lock.json` of the nearest ancestor that lists it under `workspaces`,
-runs `npm ci` in the member directory, and installs only that member's scope. A
-member with its own lock keeps it, and a directory no ancestor lists under
-`workspaces` does not borrow the ancestor lock. The search stops at the directory holding the effective `osdk.toml`; when the root lock is above that directory, declare the member in the workspace root's configuration. Selecting several members of one root installs them together in a single `npm ci` and keeps only the selected range; because they share the root `node_modules`, installing a different member marks the previous one stale and selecting it again reinstalls. Members selected together must also agree on npm settings (build scripts, environment, sources, resolved tool versions such as a `.nvmrc` Node pin, and timeout); a mismatch is refused instead of running one member's build scripts for another.
+For npm, `osdk deps //packages/web:npm --frozen` uses the member’s own lock
+and installs locally when it has one. In each directory npm prefers
+`npm-shrinkwrap.json` over `package-lock.json`. Without a local lock, the member
+uses the lock of the nearest ancestor that lists it under `workspaces`, up to
+the effective `osdk.toml` directory.
+
+Members using the same root lock can share one install when their npm settings
+match. Installing another selection can clear the previous one. Install a member
+with its own lock separately, after the shared workspace. Before reinstalling
+the workspace, move any independent install aside so npm cannot clear it.
+See the [dependency guide](site/en/guide/project/deps.md) for nested workspaces.
 
 Build and lifecycle scripts are off by default. Turn them on per provider, which
 requires approving the config:
@@ -633,7 +636,8 @@ osdk deps --no-install-tools
 ```
 
 With no `[deps]` section, `osdk deps` only reports what it found and which
-providers could manage it. It installs nothing.
+providers could manage it. It suggests a configuration when the owner is clear.
+It installs nothing.
 
 Guide: [application dependencies](site/en/guide/project/deps.md)
 

@@ -555,7 +555,7 @@ pub fn owned_in(
                 return Err(Error::config(format!(
                     "{} declares `{}` but {} is owned by `{}`",
                     directory.display(),
-                    declared.name,
+                    owner_for_message(&declared.name, ecosystem, &locked.manifest)?,
                     locked.native_lock.as_ref().unwrap().display(),
                     locked.provider
                 )));
@@ -585,6 +585,7 @@ pub fn owned_in(
                     .iter()
                     .find(|peer| configs.contains_key(&*peer.provider))
                 {
+                    let owner = owner_for_message(owner, ecosystem, &rival.manifest)?;
                     return Err(Error::config(format!("{} declares package manager `{owner}`, so provider `{}` does not own it; enable `[deps.{owner}]` instead", directory.display(), rival.provider)));
                 }
             }

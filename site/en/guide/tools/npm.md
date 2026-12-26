@@ -363,13 +363,26 @@ osdk --yes uninstall --global npm:prettier@3.6.2
 osdk reshim
 ```
 
-Plain `where` follows the explicit/current configuration scope and otherwise
-retains its isolated-first compatibility behavior. Within that scope, both
-commands select the exact configured install identity; plain `uninstall` removes
-only that isolated identity and leaves the user-level selection and commands
-alone, failing with a hint to add `--global` when only a global installation
-exists. `--global` targets the matching user-wide identity. Other identities of the same package version remain installed. A
-package added to a real project remains owned by that project and its package
+Plain `where` follows the configured scope, preferring an isolated copy when
+there is no scope hint. Plain `uninstall` only removes isolated copies. The
+global installer's settings never select one. If osdk can verify a global
+copy but no isolated copy, it reports that the global copy is unchanged.
+An isolated copy with a damaged lock can also trigger this message.
+`--global` targets the separate global installation.
+
+An explicitly named project alias takes priority, followed by a direct project
+package entry, then other project aliases for the same package. Command-line
+options override the corresponding project options. A global alias can name
+the package but cannot select an isolated copy. Conflicting options at the
+same priority stop removal.
+
+Without a project declaration or explicit options, osdk considers all valid
+isolated copies of the requested version.
+If several match, it exits with an error and leaves them all in place. For
+example, use `osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'` for a copy
+recorded with npm, or `[installer=auto]` for the default installer setting.
+
+`--global` targets the matching user-wide install. A package added to a real project remains owned by that project and its package
 manager. Activated commands come from the curated
 generation, whose launchers target the configured package's validated declared
 files under `node_modules/<package>`.
@@ -501,6 +514,11 @@ Commit `package.json`, the native project lock, `osdk.toml`, and `osdk.lock` for
 a project workflow. Legacy lock-schema-2 graph sidecars remain readable for
 compatibility, but current lock-schema-4 writes do not create a new sidecar or
 embed its payload.
+
+For an isolated copy installed from a schema 2 lock, `list`, `where` and
+`uninstall` check the installed `package-lock.json` against its original
+digest. A missing or modified lock makes that copy ineligible.
+
 This lock schema is independent of `.osdk-install.json` schema 1: the install
 identity selects local storage and lifecycle operations, while `osdk.lock` schema
 4 records the schema-3-compatible npm options and replay metadata. `.osdk-tool.json` is legacy detection
