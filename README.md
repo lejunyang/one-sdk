@@ -1315,6 +1315,8 @@ osdk install --force node@20.11.1
 re-hashes the files it lists. It reports mismatches caused by a self-update,
 a manual edit or an incomplete restore. If a recorded download receipt has
 changed or disappeared, `osdk lock` stops before replacing the lockfile.
+On Unix, installing another version with the same file contents but
+different permissions preserves each version’s permissions.
 For symlink installs, keep the original absolute store path so osdk can
 check the links and their contents. Plain `install` skips existing installs.
 Use `--force` to reinstall the affected version. Only `--verify` reads every

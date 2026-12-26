@@ -59,5 +59,10 @@ materializing objects into a version directory.
 | `copy` | Regular byte copy |
 | `symlink` / `sym` | Explicit symbolic links; failure does not fall back, and `auto` never selects this |
 
+On Unix, a file in an SDK archive or skill may match a stored object byte for byte
+but require different permissions. osdk makes an independent copy for that file,
+even in `hardlink` or `symlink` mode. The same script can be executable in one
+version and plain data in another.
+
 The SDK/model CAS does not contain package managers' native caches; those formats
 are incompatible. See [Native cache semantics](../tools/package-managers#native-cache-semantics).

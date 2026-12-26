@@ -18,7 +18,11 @@ pub mod dirlink;
 mod gc;
 pub mod link;
 pub mod manifest;
+#[cfg(all(test, unix))]
+mod modes_test;
 mod object_link;
+#[cfg(unix)]
+mod unix;
 
 pub use gc::GcCandidate;
 use link::{materialize, LinkMode};
@@ -56,9 +60,6 @@ impl Cas {
         self.object_path(hash).exists()
     }
 
-    /// Ingest a file's bytes into the store, returning its hash. If an object
-    /// with the same content already exists, the source is not duplicated.
-    /// Returns `(hash, is_new)`.
     /// Confirm an existing object still holds the content its name promises,
     /// discarding it if not.
     ///
@@ -96,19 +97,25 @@ impl Cas {
         if let Some(parent) = obj.parent() {
             create_dir_all(parent)?;
         }
-        // Move into place when possible (same fs), else copy. Use a temp name
-        // then atomic rename so concurrent ingests don't see partial objects.
-        let tmp = obj.with_extension("tmp");
-        match std::fs::rename(src, &obj) {
-            Ok(()) => {}
-            Err(_) => {
-                std::fs::copy(src, &tmp).map_err(|e| Error::io(&tmp, e))?;
-                // ignore error if another process won the race
-                let _ = std::fs::rename(&tmp, &obj);
-                let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        let published = unix::publish(src, &obj, &hash, false)?;
+        #[cfg(not(unix))]
+        let published = {
+            // Move into place when possible (same fs), else copy. Use a temp name
+            // then atomic rename so concurrent ingests don't see partial objects.
+            let tmp = obj.with_extension("tmp");
+            match std::fs::rename(src, &obj) {
+                Ok(()) => {}
+                Err(_) => {
+                    std::fs::copy(src, &tmp).map_err(|e| Error::io(&tmp, e))?;
+                    // ignore error if another process won the race
+                    let _ = std::fs::rename(&tmp, &obj);
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
-        }
-        Ok((hash, true, size))
+            true
+        };
+        Ok((hash, published, size))
     }
 
     /// Ingest one file and return its content hash, whether the object was new,
@@ -130,17 +137,25 @@ impl Cas {
         if let Some(parent) = object.parent() {
             create_dir_all(parent)?;
         }
-        let temporary = object.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::copy(src, &temporary).map_err(|error| Error::io(&temporary, error))?;
-        match std::fs::rename(&temporary, &object) {
-            Ok(()) => Ok((hash, true, size)),
-            Err(_) if object.exists() => {
-                let _ = std::fs::remove_file(&temporary);
-                Ok((hash, false, size))
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&temporary);
-                Err(Error::io(&object, error))
+        #[cfg(unix)]
+        {
+            let published = unix::publish(src, &object, &hash, true)?;
+            Ok((hash, published, size))
+        }
+        #[cfg(not(unix))]
+        {
+            let temporary = object.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::copy(src, &temporary).map_err(|error| Error::io(&temporary, error))?;
+            match std::fs::rename(&temporary, &object) {
+                Ok(()) => Ok((hash, true, size)),
+                Err(_) if object.exists() => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Ok((hash, false, size))
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Err(Error::io(&object, error))
+                }
             }
         }
     }
@@ -214,15 +229,20 @@ impl Cas {
                     symlink: Some(rel_to_slash(&target)),
                 });
             } else if ft.is_file() {
-                let mode_bits = file_mode(path);
+                #[cfg(unix)]
+                let mode_bits = unix::file_mode(path)?;
+                #[cfg(not(unix))]
+                let mode_bits = 0;
                 let (hash, is_new, size) = self.ingest_file(path)?;
                 if is_new {
                     objects_new += 1;
                     bytes_ingested += size;
                 }
                 let obj = self.object_path(&hash);
+                #[cfg(unix)]
+                unix::materialize_entry(&obj, &dst, mode, mode_bits)?;
+                #[cfg(not(unix))]
                 materialize(&obj, &dst, mode)?;
-                apply_mode(&dst, mode_bits);
                 files_written += 1;
                 manifest.files.push(FileEntry {
                     path: rel_str,
@@ -270,30 +290,6 @@ fn rel_to_slash(p: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
-
-#[cfg(unix)]
-fn file_mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode())
-        .unwrap_or(0o644)
-}
-
-#[cfg(not(unix))]
-fn file_mode(_path: &Path) -> u32 {
-    0
-}
-
-#[cfg(unix)]
-fn apply_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    if mode != 0 {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-}
-
-#[cfg(not(unix))]
-fn apply_mode(_path: &Path, _mode: u32) {}
 
 #[cfg(unix)]
 fn recreate_symlink(_source_link: &Path, target: &Path, dst: &Path) -> Result<()> {

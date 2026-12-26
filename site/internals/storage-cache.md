@@ -73,7 +73,9 @@ store 根目录、两级分片和对象本身都不能是链接或 Windows 重�
 
 ## CAS 写入与物化
 
-每个普通文件以 BLAKE3 内容 hash 定位到两级 fan-out 路径。SDK 的 `ingest_file` 优先把解压源 rename 到最终对象；跨文件系统时复制到 `.tmp` 后 rename。并发 ingest 依靠最终对象存在性与 rename 竞争，但没有每对象锁。一个细节是 SDK 路径的共享临时名是 `<hash>.tmp`，失败的最终 rename 被忽略；如果最终对象仍不存在，当前实现仍会继续物化并在稍后报缺失/IO 错误，而不是在 ingest 点给出专门的竞争错误。
+CAS 仍按文件内容的 BLAKE3 哈希寻址。在 Unix 上，`ingest_file` 优先移入解压好的文件，不覆盖同名对象。跨卷写入和 `ingest_preserve` 在目标分片目录中为每次写入单独创建临时文件。若其他发布者先写入，校验已有对象的哈希后才会复用。Windows 沿用原先的移动和复制方式。
+
+SDK 或技能文件需要的 Unix 权限与对象不同时，osdk 在安装目录中单独复制文件，通过打开的文件句柄设置权限，再移到目标位置。权限相同则沿用配置的链接方式。两种情况都不会通过符号链接或在共享文件上执行 chmod。
 
 模型使用 [`ModelStore::publish`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/model/mod.rs#L174)：先按 snapshot identity 获取 `models/<name>/.locks/<snapshot>.lock`，验证文件大小与可选 SHA-256，再用保留下载源的 `ingest_preserve` 写 CAS，物化到 PID 临时 snapshot，写 CAS manifest、模型 manifest 和完成标记，rename 到最终 snapshot，最后以临时文件加 rename 更新 `current.json`。模型锁只串行化相同模型 snapshot，不是模型级或全局 store 锁；同一模型的不同 snapshot 可并发发布并在 `current.json` 上 last-writer-wins，而 model removal 没有取得对应的模型级锁，也可能与发布竞争。这些 rename 没有 fsync/durability 或跨平台替换原子性保证。
 

@@ -54,5 +54,7 @@ mode 和 symlink 目标，再把对象物化到版本目录。
 | `copy` | 普通字节复制 |
 | `symlink` / `sym` | 显式符号链接；失败不回退，且 `auto` 永不选择它 |
 
+在 Unix 上，SDK 归档或技能中若有文件与存储对象内容相同、权限不同，osdk 会为这个文件单独创建副本，保留它自己的权限。显式指定 `hardlink` 或 `symlink` 时也一样。比如两个版本的同一个脚本可以分别是可执行文件和普通数据文件。
+
 SDK/模型 CAS 不包含不同 package manager 的原生缓存；后者格式互不兼容，见
 [原生缓存语义](../tools/package-managers#原生缓存语义)。
