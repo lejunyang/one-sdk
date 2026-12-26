@@ -53,7 +53,7 @@ CLI 与分层配置
   或 containerd 控制面所有；限定范围的清理只支持 Docker 与 BuildKit。这些路径都不会读取
   或创建 osdk OCI 存储，也不会扫描实现私有的原生存储。
 - SDK 来源选择与项目依赖 registry 选择是两套机制。registry preflight 只决定单次启动前的环境；manager 最多运行一次，候选全部不健康时 fail closed，根本不启动。
-- 安装锁按具体对象缩小竞争范围；CAS 对象发布、manifest 发布与 GC 没有一个覆盖全局的串行化临界区。GC 的正确性边界应按[存储与缓存](./storage-cache)中的说明理解。
+- 多个发布者可以同时工作。GC 等待 CAS 发布结束，适用范围见[存储与缓存](./storage-cache)。
 
 ## 代码导航
 

@@ -99,7 +99,21 @@ impl InstallRecord {
         version: &str,
         aliases: &[&str],
     ) -> Result<Vec<Drift>> {
-        let mut drift = self.manifest.verify_install(root, tool, version, aliases)?;
+        self.verify_install_in_store(root, tool, version, aliases, None)
+    }
+
+    /// A trusted store is required to verify files materialized as CAS links.
+    pub fn verify_install_in_store(
+        &self,
+        root: &Path,
+        tool: &str,
+        version: &str,
+        aliases: &[&str],
+        store: Option<&crate::store::Cas>,
+    ) -> Result<Vec<Drift>> {
+        let mut drift = self
+            .manifest
+            .verify_install_in_store(root, tool, version, aliases, store)?;
         let existing = drift
             .iter()
             .position(|item| item.path == ARTIFACT_RECEIPT_FILE);

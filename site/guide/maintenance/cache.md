@@ -20,14 +20,17 @@ osdk prune [--dry-run]
 | `cache dir` | 打印缓存根、downloads、CAS 和 downstream 根目录 |
 | `cache env` | 打印所有受支持的下游原生缓存环境映射 |
 | `cache clean` | 删除下载副本及 uv/pip 原生缓存，保留 CAS 与安装 |
-| `prune --dry-run` | 当前只输出演练提示，不计算或列出候选对象 |
+| `prune --dry-run` | 只读预览，按哈希顺序列出前 20 个对象及其大小，汇总全部候选对象的数量和逻辑字节数 |
 | `model sync --prune` | 清理本项目已弃用且无其他项目或视图使用的远程快照，随后回收无引用的 CAS 对象。跳过引入项目清理前物化的快照和用 `--keep-snapshot` 保留的快照 |
-| `prune` | 以 SDK installs 与模型 snapshots 的 manifest 为根，删除无引用 CAS 对象 |
+| `prune` | 只回收 SDK 安装、模型快照和已暂存技能都未引用的 CAS 对象 |
 
 `cache clean` 不删除 CAS、安装、模型或 remote/source metadata；在 `<cache>/pkg` 中只清 uv/pip，不清其他 manager store。
 清理前会检查目标路径。链接、无效目录或与持久数据重叠的目标会让命令在删除前退出。
 如果执行中途失败，`cache clean` 会报告已完成的阶段。
-GC 遇到损坏 manifest 会拒绝继续，防止误删仍在使用的对象。
+
+预览中的逻辑字节数按文件长度相加。文件仍有其他硬链接时，实际释放的磁盘空间可能更少。运行 `osdk prune` 确认后会重新扫描，保护预览之后新增的引用。
+
+`osdk prune` 保留临时文件及其他无关文件。扫描失败、清单损坏、链接可能隐藏清单，或存储目录和清单目录重叠时，清理会在删除前停止。清理会等待本版 osdk 发布完对象。安装期间，预览结果可能变化。请避免与旧版或外部程序同时写入。数据目录或安装目录不同的环境请分开设置 `OSDK_STORE_DIR`。
 
 清理 uv 缓存时，受管 uv 0.13.1 或更新版本会等待占用同一缓存的 uv 安装完成。
 受管 uv 不可用，或版本在 0.8.19 至 0.13.0 之间时，`cache clean` 会先尝试取得 uv 的缓存锁。

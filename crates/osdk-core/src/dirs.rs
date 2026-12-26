@@ -399,8 +399,12 @@ impl Dirs {
         self.config.join("osdk.lock")
     }
 
-    /// Create the core directory tree (idempotent).
-    pub fn ensure(&self) -> Result<()> {
+    /// Check configurable roots without creating any state.
+    pub fn validate_roots(&self) -> Result<()> {
+        self.missing_roots().map(|_| ())
+    }
+
+    fn missing_roots(&self) -> Result<Vec<&PathBuf>> {
         // Check all configurable roots before writing any of them. Follow
         // symlinks and avoid a second filesystem call for existing directories.
         let mut missing = Vec::new();
@@ -431,7 +435,12 @@ impl Dirs {
                 )));
             }
         }
-        for path in missing {
+        Ok(missing)
+    }
+
+    /// Create the core directory tree (idempotent).
+    pub fn ensure(&self) -> Result<()> {
+        for path in self.missing_roots()? {
             create_dir_all(path)?;
         }
         for d in [

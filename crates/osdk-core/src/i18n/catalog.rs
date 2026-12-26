@@ -630,9 +630,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "msg.prune_dry_run",
         (
-            "(dry-run) prune does not delete; run `osdk prune` to reclaim space",
-            "（演练）prune 不会删除；运行 `osdk prune` 以回收空间",
+            "(dry-run) would prune {count} object(s), {bytes} logical bytes",
+            "（预览）可清理 {count} 个对象，逻辑大小共 {bytes} 字节",
         ),
+    );
+    m.insert(
+        "msg.prune_more",
+        ("... {count} more object(s)", "另有 {count} 个对象未列出"),
     );
     m.insert(
         "msg.reshimmed",
@@ -4008,8 +4012,8 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "help.prune.flag.dry_run",
         (
-            "Show what would be freed without deleting",
-            "仅显示将释放的内容而不删除",
+            "Preview object hashes, total count and logical bytes without deleting",
+            "预览对象哈希、总数和逻辑字节数，不删除文件",
         ),
     );
     m.insert(

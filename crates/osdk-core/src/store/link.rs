@@ -199,11 +199,31 @@ fn try_reflink(src: &Path, dst: &Path) -> Result<bool> {
 
 fn is_unsupported(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
-    matches!(e.kind(), Unsupported | InvalidInput)
-        // cross-device / not-supported errnos surface as Other on some platforms
-        || e.raw_os_error()
-            .map(|n| n == 18 /* EXDEV */ || n == 95 /* EOPNOTSUPP */ || n == 38 /* ENOSYS */)
-            .unwrap_or(false)
+    if matches!(e.kind(), Unsupported | InvalidInput) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED};
+        // A volume without block cloning can reject a reflink-copy control
+        // request with either code, as a Win32 error or HRESULT_FROM_WIN32.
+        const HRESULT_INVALID_FUNCTION: u32 = 0x8007_0000 | ERROR_INVALID_FUNCTION;
+        const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0000 | ERROR_NOT_SUPPORTED;
+        matches!(
+            e.raw_os_error().map(|code| code as u32),
+            Some(
+                ERROR_INVALID_FUNCTION
+                    | HRESULT_INVALID_FUNCTION
+                    | ERROR_NOT_SUPPORTED
+                    | HRESULT_NOT_SUPPORTED
+            )
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        // EXDEV, EOPNOTSUPP and ENOSYS can surface as Other.
+        matches!(e.raw_os_error(), Some(18 | 95 | 38))
+    }
 }
 
 fn copy(src: &Path, dst: &Path) -> Result<()> {
@@ -218,7 +238,39 @@ fn symlink_file(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn symlink_file(src: &Path, dst: &Path) -> Result<()> {
-    std::os::windows::fs::symlink_file(src, dst).map_err(|e| Error::io(dst, e))
+    let target = windows_symlink_target(src).map_err(|e| Error::io(src, e))?;
+    std::os::windows::fs::symlink_file(target, dst).map_err(|e| Error::io(dst, e))
+}
+
+// Rust passes the target to CreateSymbolicLinkW verbatim. Normalize separators
+// before adding an extended prefix, without resolving any links in the store.
+#[cfg(windows)]
+fn windows_symlink_target(src: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    // A relative target is interpreted from the link's parent.
+    if !src.is_absolute() {
+        return Ok(src.to_owned());
+    }
+    let target = std::path::absolute(src)?;
+    let Some(Component::Prefix(prefix)) = target.components().next() else {
+        return Ok(target);
+    };
+    let (start, skip) = match prefix.kind() {
+        Prefix::Disk(_) => (r"\\?\", 0),
+        Prefix::UNC(..) => (r"\\?\UNC\", 2),
+        _ => return Ok(target),
+    };
+    let wide: Vec<_> = target.as_os_str().encode_wide().collect();
+    if wide.len() < MAX_PATH as usize {
+        return Ok(target);
+    }
+    let mut extended = OsString::from(start);
+    extended.push(OsString::from_wide(&wide[skip..]));
+    Ok(extended.into())
 }
 
 #[cfg(test)]
@@ -263,6 +315,102 @@ mod tests {
         let used = materialize(&src, &dst, LinkMode::Copy).unwrap();
         assert_eq!(used, LinkMode::Copy);
         assert_eq!(std::fs::read(&dst).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_symlink_targets_are_native_before_creation() {
+        for (input, expected) in [
+            ("C:/store/file", r"C:\store\file"),
+            (r"..\file", r"..\file"),
+            (r"\\?\C:\store\file", r"\\?\C:\store\file"),
+        ] {
+            assert_eq!(
+                windows_symlink_target(Path::new(input))
+                    .unwrap()
+                    .as_os_str(),
+                expected
+            );
+        }
+        let tail = "path/".repeat(60) + "file";
+        for (base, expected) in [
+            ("C:/", r"\\?\C:\"),
+            ("//server/share/", r"\\?\UNC\server\share\"),
+        ] {
+            let target = windows_symlink_target(Path::new(&format!("{base}{tail}"))).unwrap();
+            let expected = format!("{expected}{}", tail.replace('/', r"\"));
+            assert_eq!(target.as_os_str(), std::ffi::OsStr::new(&expected));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reflink_fallback_checks_the_entire_error_code() {
+        let unsupported =
+            |code: u32| is_unsupported(&std::io::Error::from_raw_os_error(code as i32));
+        for code in [1, 0x8007_0001, 50, 0x8007_0032] {
+            assert!(unsupported(code), "{code:#x}");
+        }
+        // Missing file, access denied, sharing violation, disk full, existing
+        // file, unrelated Unix errnos and another facility with the same low bits.
+        for code in [2, 5, 32, 80, 112, 183, 18, 38, 95] {
+            assert!(!unsupported(code), "{code:#x}");
+            assert!(!unsupported(0x8007_0000 | code), "{code:#x}");
+        }
+        for code in [0x8004_0001, 0x0007_0001, 0x8004_0032, 0x0007_0032] {
+            assert!(!unsupported(code), "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn explicit_reflink_materializes_an_independent_file() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("source");
+        let dst = td.path().join("destination");
+        write(&src, b"original");
+        // The temporary volume may support cloning. Use a separate file on
+        // that volume to check which mode materialize should report.
+        let probe = td.path().join("probe");
+        let expected = match reflink_copy::reflink(&src, &probe) {
+            Ok(()) => {
+                std::fs::remove_file(&probe).unwrap();
+                LinkMode::Reflink
+            }
+            Err(e) if is_unsupported(&e) => LinkMode::Copy,
+            Err(e) => {
+                let Err(Error::Io { source, .. }) = materialize(&src, &dst, LinkMode::Reflink)
+                else {
+                    panic!("unexpected clone error must propagate: {e}");
+                };
+                assert_eq!(source.raw_os_error(), e.raw_os_error());
+                assert!(!dst.exists());
+                return;
+            }
+        };
+
+        assert_eq!(
+            materialize(&src, &dst, LinkMode::Reflink).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read(&dst).unwrap(), b"original");
+        write(&dst, b"edited");
+        assert_eq!(std::fs::read(&src).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(td.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reflink_preserves_an_existing_destination() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("source");
+        let dst = td.path().join("destination");
+        write(&src, b"original");
+        write(&dst, b"keep");
+        let Err(Error::Io { source, .. }) = try_reflink(&src, &dst) else {
+            panic!("an existing file must prevent the copy fallback");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
     }
 
     #[cfg(windows)]

@@ -147,7 +147,7 @@ inventory 会先于完成标记发布，因此中断的收尾过程不会被误�
 
 本地 snapshot 的 manifest 不保存输入绝对路径；lock 读写两端都拒绝 `provider=local`，因为另一台机器无法按任意本地路径复现。CLI 在发布前拒绝同名声明/lock 和 `hf-cache` view；成功后可渲染 ComfyUI view，重复导入会按持久化 view state 重渲染既有视图。`--json` 复用 schema 1 `ModelShowOutput`，stdout 不混入人类报告。
 
-`model list/show/path/verify/remove` 操作当前逻辑名。`verify` 同时检查 CAS BLAKE3 hash 和 SHA-256；`remove` 删除该逻辑名的全部 snapshot，再以 SDK installs 与 models 为 root 做 CAS GC。离线 sync 可以用已有快照的 manifest 和经校验的 CAS 对象重放。没有匹配的快照记录时，才需要缓存的 provider metadata 与所选下载文件。
+`model list/show/path/verify/remove` 操作当前逻辑名。`verify` 同时检查 CAS BLAKE3 hash 和 SHA-256；`remove` 删除该逻辑名的全部 snapshot，再以 SDK 安装、模型和暂存技能为根，回收无引用的 CAS 对象。离线 sync 可以用已有快照的 manifest 和经校验的 CAS 对象重放。没有匹配的快照记录时，才需要缓存的 provider metadata 与所选下载文件。
 
 同步成功后，以规范化项目根为身份，把选中的锁路径及实际物化的快照键登记到
 `<data>/model-refs/<root-id>.json`。新拉取、按锁还原和校验后复用都登记。

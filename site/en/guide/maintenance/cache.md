@@ -20,14 +20,17 @@ osdk prune [--dry-run]
 | `cache dir` | Print cache root, downloads, CAS, and downstream-cache root |
 | `cache env` | Print all supported downstream native-cache environment mappings |
 | `cache clean` | Remove download copies and uv/pip native caches; preserve CAS and installs |
-| `prune --dry-run` | Currently print a dry-run notice without computing or listing candidate objects |
+| `prune --dry-run` | List the first 20 object hashes and sizes in hash order, with the count and logical bytes for all candidates. Read-only |
 | `model sync --prune` | Remove retired project snapshots when no other project or view still uses them, then reclaim unreferenced CAS objects. Preserve older snapshots and snapshots kept with `--keep-snapshot` |
-| `prune` | Use SDK-install and model-snapshot manifests as roots and remove unreferenced CAS objects |
+| `prune` | Remove only CAS objects unused by SDK installations, model snapshots and staged skills |
 
 `cache clean` preserves CAS, installations, models and remote/source metadata. Within `<cache>/pkg`, only uv/pip are cleaned.
 Cleanup checks its targets before deletion and rejects links, invalid directories and targets that overlap persistent data.
 If a later stage fails, `cache clean` reports which earlier stages completed.
-GC refuses to continue when it encounters a corrupt manifest, protecting objects that may still be referenced.
+
+Logical bytes add up the file lengths. Other hardlinks can reduce the disk space recovered. After confirmation, `osdk prune` scans again so that references added since the preview are protected.
+
+`osdk prune` leaves temporary and unrelated files alone. A scan error, corrupt manifest, link that could hide a manifest or overlap between the store and a manifest root stops cleanup before deletion. Cleanup waits for this version of osdk to finish publishing objects. Previews can change while an installation runs. Avoid concurrent changes by older versions or external programs. Do not share one `OSDK_STORE_DIR` between environments with different data or install directories.
 
 For uv cache cleanup, managed uv 0.13.1 or later waits for uv installs using the same cache.
 If managed uv is unavailable or is between 0.8.19 and 0.13.0, `cache clean` tries to acquire uv's cache lock first.

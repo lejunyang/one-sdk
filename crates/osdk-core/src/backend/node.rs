@@ -682,6 +682,83 @@ mod tests {
     }
 
     #[test]
+    fn npm_defaults_replace_only_a_verified_store_link() {
+        use crate::store::{link::LinkMode, manifest::Manifest};
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(temp.path());
+        let root = ctx.dirs.install_path("node", "20.0.0");
+        let extracted = temp.path().join("extracted");
+        let relative = "lib/node_modules/npm/npmrc";
+        let original = "prefix=/example\n";
+        let config = root.join(relative);
+        std::fs::create_dir_all(extracted.join("lib/node_modules/npm")).unwrap();
+        std::fs::write(extracted.join(relative), original).unwrap();
+        std::fs::write(extracted.join("shared"), original).unwrap();
+        match ctx
+            .cas
+            .ingest_tree(&extracted, &root, "node", "20.0.0", LinkMode::Symlink)
+        {
+            Ok(_) => {}
+            Err(crate::error::Error::Io { source, .. })
+                if cfg!(windows) && source.raw_os_error() == Some(1314) =>
+            {
+                return
+            }
+            Err(error) => panic!("{error}"),
+        }
+        let path = Manifest::manifest_path(&root);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["artifact_receipt_hash"] = serde_json::json!("unchanged");
+        record["extra"] = serde_json::json!([1, 2]);
+        let before = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&path, &before).unwrap();
+        let refresh = || {
+            NodeBackend
+                .ensure_post_install(&ctx, &ToolVersion::new("node", "20.0.0"))
+                .unwrap()
+        };
+        let object = std::fs::read_link(&config).unwrap();
+        let foreign = temp.path().join("foreign");
+        std::fs::write(&foreign, original).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        symlink(&foreign, &config).unwrap();
+        refresh();
+        assert!(config.is_symlink());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_file(&config).unwrap();
+        symlink(&object, &config).unwrap();
+        std::fs::write(&object, "prefix=/changed\n").unwrap();
+        refresh();
+        assert!(config.is_symlink());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        std::fs::write(&object, original).unwrap();
+        refresh();
+        assert!(!config.is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared")).unwrap(),
+            original
+        );
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let hash = crate::store::hash_file(&config).unwrap();
+        assert_ne!(hash, blake3::hash(original.as_bytes()).to_hex().to_string());
+        record["files"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f["path"] == relative)
+            .unwrap()["hash"] = hash.into();
+        assert_eq!(updated, record);
+    }
+
+    #[test]
     fn native_npm_defaults_preserve_integrity_without_hiding_existing_drift() {
         use crate::store::manifest::Manifest;
         let temp = tempfile::tempdir().unwrap();

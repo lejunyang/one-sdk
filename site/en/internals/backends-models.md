@@ -177,7 +177,7 @@ Local imports use [`model/local.rs`](https://github.com/lejunyang/one-sdk/blob/m
 
 A local snapshot manifest never persists the input absolute path. Both lock writing and lock replay reject `provider=local`, because another machine cannot reproduce an arbitrary local path. Before publishing, the CLI rejects same-name project declarations/locks and an `hf-cache` view. It may render a ComfyUI view, and a later import re-renders any persisted view membership. `--json` reuses schema-1 `ModelShowOutput` without human text on stdout.
 
-`model list/show/path/verify/remove` operate on the current logical name. Verification checks both the CAS BLAKE3 hash and SHA-256. Removal deletes all snapshots under that logical name, then runs CAS GC with SDK installs and models as roots. Offline sync can replay a recorded snapshot from its manifests and verified CAS objects. With no matching snapshot record, replay requires cached provider metadata and the selected downloads.
+`model list/show/path/verify/remove` operate on the current logical name. Verification checks both the CAS BLAKE3 hash and SHA-256. Removal deletes all snapshots under that logical name, then runs CAS GC with SDK installs, models and staged skills as roots. Offline sync can replay a recorded snapshot from its manifests and verified CAS objects. With no matching snapshot record, replay requires cached provider metadata and the selected downloads.
 
 Successful sync registers the exact materialized snapshot key in
 `<data>/model-refs/<root-id>.json`, using the canonical project root and selected

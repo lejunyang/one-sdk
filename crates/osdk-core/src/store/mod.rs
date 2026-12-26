@@ -15,9 +15,12 @@ use crate::dirs::create_dir_all;
 use crate::error::{Error, Result};
 
 pub mod dirlink;
+mod gc;
 pub mod link;
 pub mod manifest;
+mod object_link;
 
+pub use gc::GcCandidate;
 use link::{materialize, LinkMode};
 use manifest::{FileEntry, Manifest};
 
@@ -179,6 +182,7 @@ impl Cas {
         version: &str,
         mode: LinkMode,
     ) -> Result<MaterializeReport> {
+        let _publication = self.begin_publication()?;
         create_dir_all(install_dir)?;
         let mut manifest = Manifest::new(tool, version, mode.to_string());
         let mut files_written = 0usize;
@@ -242,64 +246,6 @@ impl Cas {
     /// `installs_root`. Returns (objects_removed, bytes_removed).
     pub fn gc(&self, installs_root: &Path) -> Result<(usize, u64)> {
         self.gc_roots(&[installs_root])
-    }
-
-    /// Garbage-collect objects not referenced by a manifest below any root.
-    pub fn gc_roots(&self, roots: &[&Path]) -> Result<(usize, u64)> {
-        use std::collections::HashSet;
-        let mut live: HashSet<String> = HashSet::new();
-        for root in roots {
-            if !root.exists() {
-                continue;
-            }
-            for entry in WalkDir::new(root).follow_links(false) {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                if entry.file_name() == manifest::MANIFEST_FILE {
-                    let install = entry.path().parent().unwrap();
-                    let manifest = Manifest::load(install).map_err(|error| {
-                        Error::other(format!(
-                            "refusing store GC because manifest is corrupt at {}: {error}",
-                            install.display()
-                        ))
-                    })?;
-                    for hash in manifest.referenced_hashes() {
-                        live.insert(hash.to_string());
-                    }
-                }
-            }
-        }
-
-        let mut removed = 0usize;
-        let mut bytes = 0u64;
-        if self.root.exists() {
-            for entry in WalkDir::new(&self.root).follow_links(false) {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let name = entry.file_name().to_string_lossy().to_string();
-                // object file names are the hex hash; skip temp files
-                if name.ends_with(".tmp") {
-                    let _ = std::fs::remove_file(entry.path());
-                    continue;
-                }
-                if !live.contains(&name) {
-                    if let Ok(m) = entry.metadata() {
-                        bytes += m.len();
-                    }
-                    if std::fs::remove_file(entry.path()).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
-        }
-        Ok((removed, bytes))
     }
 }
 
@@ -521,11 +467,174 @@ mod tests {
 
         // store holds exactly 3 objects total: BINARY, same-doc, BINARY-v2
         let count = WalkDir::new(cas.root())
+            .min_depth(3)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
             .count();
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn gc_only_removes_regular_objects_in_their_own_shards() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let source = td.path().join("payload");
+        write(&source, b"orphan");
+        let (hash, _, size) = cas.ingest(&source).unwrap();
+        let object = cas.object_path(&hash);
+        let protected = [
+            cas.root().join("note.txt"),
+            cas.root().join(&hash),
+            cas.root()
+                .join("extra")
+                .join(&hash[..2])
+                .join(&hash[2..4])
+                .join(&hash),
+            cas.root().join("00/11").join(&hash),
+            object.with_extension("tmp"),
+            object.with_extension("tmp-123"),
+            object.with_file_name(format!("{}A", &hash[..63])),
+            object.with_file_name(&hash[..63]),
+            object.with_file_name(format!("{}g", &hash[..63])),
+        ];
+        for path in &protected {
+            write(path, b"keep");
+        }
+        assert_eq!(cas.gc(&td.path().join("installs")).unwrap(), (1, size));
+        assert!(!object.exists());
+        for path in protected {
+            assert_eq!(std::fs::read(path).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    fn gc_stops_before_deletion_on_invalid_roots_or_references() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let source = td.path().join("payload");
+        write(&source, b"orphan");
+        let (hash, _, _) = cas.ingest_preserve(&source).unwrap();
+        let installs = td.path().join("installs");
+        let broken = installs.join("private").join(manifest::MANIFEST_FILE);
+        write(&broken, br#"{"tool":"example","version":"1","link_mode":"copy","files":[{"path":"a","hash":"bad"}]}"#);
+        for root in [&source, cas.root(), td.path(), &installs] {
+            let error = cas.gc(root).unwrap_err().to_string();
+            assert!(!error.contains("private"), "{error}");
+            assert!(cas.has_object(&hash));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_stops_on_incomplete_traversal() {
+        use std::fs::{read_dir, set_permissions, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let hash = "ab".repeat(32);
+        write(&cas.object_path(&hash), b"keep");
+        let installs = td.path().join("installs");
+        for directory in [installs.join("private"), cas.root().join("cd/ef")] {
+            create_dir_all(&directory).unwrap();
+            set_permissions(&directory, Permissions::from_mode(0o000)).unwrap();
+            // A privileged process may still be able to read mode 000.
+            if read_dir(&directory).is_err() {
+                assert!(cas.gc(&installs).is_err());
+                assert!(cas.has_object(&hash));
+            }
+            set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn gc_distinguishes_missing_roots_from_unresolved_ancestors_and_overlap() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let hash = "ab".repeat(32);
+        write(&cas.object_path(&hash), b"keep");
+        assert!(cas.gc_roots(&[]).is_err());
+        assert!(cas.gc(Path::new("")).is_err());
+        assert!(cas.gc(&cas.root().join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = td.path().join("alias");
+            std::os::unix::fs::symlink(td.path().join("gone"), &alias).unwrap();
+            assert!(cas.gc(&alias.join("models")).is_err());
+            assert!(cas.gc(&td.path().join("missing/../models")).is_err());
+        }
+        assert!(cas.has_object(&hash));
+        assert_eq!(cas.gc(&td.path().join("new/models")).unwrap(), (1, 4));
+    }
+
+    #[test]
+    fn gc_rejects_links_that_can_hide_manifests() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let hash = "ab".repeat(32);
+        write(&cas.object_path(&hash), b"keep");
+        let external = td.path().join("external");
+        create_dir_all(&external).unwrap();
+        for root in ["models", "installs", "skills"] {
+            let path = td.path().join(root);
+            create_dir_all(&path).unwrap();
+            dirlink::create(&external, &path.join("demo")).unwrap();
+            assert!(cas.gc(&path).is_err());
+            assert!(cas.has_object(&hash));
+        }
+    }
+
+    #[test]
+    fn gc_accepts_projections_back_into_the_same_install_tree() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let data = td.path().join("data");
+        let alias = td.path().join("alias");
+        create_dir_all(&data).unwrap();
+        dirlink::create(&data, &alias).unwrap();
+        let installs = alias.join("installs");
+        let target = installs.join("android-platform-tools/1");
+        let projection = installs.join("android-sdk/platform-tools");
+        create_dir_all(&target).unwrap();
+        create_dir_all(projection.parent().unwrap()).unwrap();
+        dirlink::create(&target, &projection).unwrap();
+        assert_eq!(cas.gc(&installs).unwrap(), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_preserves_cas_links_after_a_native_manifest_refresh() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let extracted = td.path().join("extracted");
+        let installs = td.path().join("installs");
+        let dest = installs.join("demo/1");
+        write(&extracted.join("tool"), b"keep");
+        cas.ingest_tree(&extracted, &dest, "demo", "1", LinkMode::Symlink)
+            .unwrap();
+        Manifest::record_tree(&dest, "demo", "1").unwrap();
+        assert_eq!(cas.gc(&installs).unwrap(), (0, 0));
+        assert_eq!(std::fs::read(dest.join("tool")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn gc_does_not_follow_linked_roots_or_shards() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let external = Cas::new(td.path().join("external"));
+        let hash = "ab".repeat(32);
+        let live = "cd".repeat(32);
+        write(&external.object_path(&hash), b"external");
+        write(&cas.object_path(&live), b"local");
+        dirlink::create(&external.root().join("ab"), &cas.root().join("ab")).unwrap();
+        let alias = td.path().join("alias");
+        dirlink::create(external.root(), &alias).unwrap();
+        let installs = td.path().join("installs");
+        assert!(Cas::new(&alias).gc(&installs).is_err());
+        assert!(cas.gc(&alias).is_err());
+        assert_eq!(cas.gc(&installs).unwrap(), (1, 5));
+        assert!(external.has_object(&hash));
     }
 
     #[test]
@@ -563,6 +672,7 @@ mod tests {
         assert!(error.to_string().contains("refusing store GC"));
         assert_eq!(
             WalkDir::new(cas.root())
+                .min_depth(3)
                 .into_iter()
                 .filter_map(|entry| entry.ok())
                 .filter(|entry| entry.file_type().is_file())

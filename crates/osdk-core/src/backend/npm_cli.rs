@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use crate::backend::{Backend, Ctx, InstallCtx};
 use crate::error::{Error, Result};
 use crate::pipeline::{self, ArchiveKind, InstallPlan, PipelineCtx};
-use crate::platform::Os;
 use crate::source::Source;
 use crate::version::{ToolVersion, VersionInfo};
 
@@ -25,8 +24,59 @@ pub(crate) fn configure_global_prefix(
     }
     let _lock = crate::lock::FileLock::acquire(ctx.dirs.data.join("locks/npm-defaults.lock"))?;
     let path = npm_root.join("npmrc");
-    let original = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let relative = path
+        .strip_prefix(install_root)
+        .map_err(|error| Error::other(error.to_string()))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    let baseline = || {
+        pipeline::InstallRecord::load(install_root)
+            .ok()
+            .filter(|record| matches!(record.manifest.tool.as_str(), "node" | "npm"))
+    };
+    let mut linked = None;
+    let original = match path.symlink_metadata() {
+        Ok(meta) if crate::store::dirlink::is_link(&meta) => {
+            // Only detach an unmodified materialized object. A foreign link
+            // must not supply defaults or be replaced during reshim.
+            let Some(record) = baseline() else {
+                return Ok(());
+            };
+            let Some(hash) = record
+                .manifest
+                .files
+                .iter()
+                .find(|entry| entry.path == relative && entry.symlink.is_none())
+                .and_then(|entry| entry.hash.as_deref())
+                .filter(|_| record.manifest.link_mode == "symlink")
+            else {
+                return Ok(());
+            };
+            let file = match ctx.cas.open_linked_object(&path, hash) {
+                Ok(Some(file)) => file,
+                Ok(None) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(Error::io(&path, error)),
+            };
+            let text = std::io::read_to_string(file).map_err(|error| Error::io(&path, error))?;
+            if blake3::hash(text.as_bytes()).to_hex().as_str() != hash {
+                return Ok(());
+            }
+            linked = Some(record);
+            text
+        }
+        Ok(_) => {
+            // A replacement between the metadata check and open must not
+            // turn this branch into an unchecked read through a symlink.
+            let bytes = crate::inventory::read_stable_regular_file(&path, u64::MAX)
+                .map_err(|error| Error::io(&path, error))?;
+            String::from_utf8(bytes).map_err(|error| {
+                Error::io(
+                    &path,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                )
+            })?
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(Error::io(&path, error)),
     };
@@ -53,16 +103,9 @@ pub(crate) fn configure_global_prefix(
         // Update only a clean, previously recorded entry. Re-recording the
         // whole tree here would silently bless pre-existing binary or npmrc
         // modifications. Missing/corrupt old manifests remain unverifiable.
-        let relative = path
-            .strip_prefix(install_root)
-            .map_err(|error| Error::other(error.to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let baseline = pipeline::InstallRecord::load(install_root)
-            .ok()
-            .filter(|record| matches!(record.manifest.tool.as_str(), "node" | "npm"));
         let mut updated = None;
-        if let Some(mut record) = baseline {
+        let verified_link = linked.is_some();
+        if let Some(mut record) = linked.or_else(baseline) {
             let manifest = &mut record.manifest;
             let expected = blake3::hash(original.as_bytes()).to_hex().to_string();
             let new_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
@@ -73,8 +116,9 @@ pub(crate) fn configure_global_prefix(
             {
                 if entry.symlink.is_none()
                     && entry.hash.as_deref() == Some(expected.as_str())
-                    && std::fs::symlink_metadata(&path)
-                        .is_ok_and(|metadata| metadata.file_type().is_file())
+                    && (verified_link
+                        || std::fs::symlink_metadata(&path)
+                            .is_ok_and(|metadata| metadata.file_type().is_file()))
                 {
                     entry.hash = Some(new_hash);
                     updated = Some(record);
@@ -93,10 +137,33 @@ pub(crate) fn configure_global_prefix(
         }
         // Atomic replacement breaks CAS hard links instead of modifying a
         // shared blob in place. Do not rewrite unchanged files on every run.
-        crate::fs::write_atomic(&path, text.as_bytes()).map_err(|error| Error::io(&path, error))?;
+        if cfg!(windows) && verified_link {
+            replace_linked_defaults(&path, text.as_bytes())
+        } else {
+            crate::fs::write_atomic(&path, text.as_bytes())
+        }
+        .map_err(|error| Error::io(&path, error))?;
         if let Some(record) = updated {
             record.replace(install_root)?;
         }
+    }
+    Ok(())
+}
+
+// Wine can leave stale reparse data behind when MoveFileExW replaces a link
+// directly. Stage the new file first, then move the verified link aside under
+// the defaults lock. Keep its backup if restoring it also fails.
+fn replace_linked_defaults(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let stage = tempfile::tempdir_in(path.parent().expect("npmrc has a parent"))?;
+    let old = stage.path().join("old");
+    let new = stage.path().join("new");
+    std::fs::write(&new, bytes)?;
+    std::fs::rename(path, &old)?;
+    if let Err(error) = std::fs::rename(new, path) {
+        if std::fs::rename(old, path).is_err() {
+            let _ = stage.keep();
+        }
+        return Err(error);
     }
     Ok(())
 }
@@ -162,17 +229,7 @@ impl Backend for NpmBackend {
             offline: ctx.config.settings.offline,
             require_checksums: true,
         };
-        let install = pipeline::run(&plan, &pipeline_ctx).await?;
-        let entry = install.join("bin/npm-cli.js");
-        let npx_entry = install.join("bin/npx-cli.js");
-        if !entry.is_file() || !npx_entry.is_file() {
-            let _ = std::fs::remove_dir_all(&install);
-            return Err(Error::other(format!(
-                "npm {} archive is missing bin/npm-cli.js or bin/npx-cli.js",
-                tv.version
-            )));
-        }
-        write_launchers(&install.join("bin"), &entry, &npx_entry, ctx.platform.os)?;
+        let install = super::node_launchers::install(&plan, &pipeline_ctx, write_launchers).await?;
         configure_global_prefix(ctx, &install, &install)?;
         Ok(())
     }
@@ -212,37 +269,21 @@ impl Backend for NpmBackend {
     }
 }
 
-#[cfg(unix)]
+#[cfg(feature = "install")]
 fn write_launchers(
-    bin_dir: &std::path::Path,
-    npm: &std::path::Path,
-    npx: &std::path::Path,
-    _os: Os,
+    root: &std::path::Path,
+    manifest: &mut crate::store::manifest::Manifest,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for (name, script) in [("npm", npm), ("npx", npx)] {
-        let path = bin_dir.join(name);
-        let contents = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", script.display());
-        std::fs::write(&path, contents).map_err(|error| Error::io(&path, error))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| Error::io(&path, error))?;
+    let npm = root.join("bin/npm-cli.js");
+    let npx = root.join("bin/npx-cli.js");
+    if !npm.is_file() || !npx.is_file() {
+        return Err(Error::other(format!(
+            "npm {} archive is missing bin/npm-cli.js or bin/npx-cli.js",
+            manifest.version
+        )));
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_launchers(
-    bin_dir: &std::path::Path,
-    npm: &std::path::Path,
-    npx: &std::path::Path,
-    _os: Os,
-) -> Result<()> {
-    for (name, script) in [("npm", npm), ("npx", npx)] {
-        let path = bin_dir.join(format!("{name}.cmd"));
-        let contents = format!("@echo off\r\nnode \"{}\" %*\r\n", script.display());
-        std::fs::write(&path, contents).map_err(|error| Error::io(&path, error))?;
-    }
-    Ok(())
+    super::node_launchers::publish(root, manifest, "npm", &npm)?;
+    super::node_launchers::publish(root, manifest, "npx", &npx)
 }
 
 #[cfg(test)]
@@ -260,7 +301,10 @@ mod tests {
         let npx = bin.join("npx-cli.js");
         std::fs::write(&npm, "").unwrap();
         std::fs::write(&npx, "").unwrap();
-        write_launchers(&bin, &npm, &npx, Os::Linux).unwrap();
+        let mut manifest = crate::store::manifest::Manifest::new("npm", "1", "copy");
+        write_launchers(temp.path(), &mut manifest).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.verify(temp.path()).unwrap().is_empty());
         let launcher = std::fs::read_to_string(bin.join("npm")).unwrap();
         assert!(launcher.contains("exec node"));
         assert!(launcher.contains("npm-cli.js"));

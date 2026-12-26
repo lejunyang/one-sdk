@@ -228,8 +228,7 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
     }
     println!("{}", t!("msg.uninstalled", tool = tv));
     // Reclaim now-unreferenced store objects.
-    let models = app.ctx.dirs.models();
-    let (removed, bytes) = app.ctx.cas.gc_roots(&[&app.ctx.dirs.installs, &models])?;
+    let (removed, bytes) = gc_store(app)?;
     if removed > 0 {
         println!(
             "{}",

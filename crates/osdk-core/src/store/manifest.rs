@@ -196,7 +196,7 @@ impl Manifest {
     /// Reads every file, so it belongs behind an explicit command rather than
     /// on the execution path.
     pub fn verify(&self, install_dir: &Path) -> Result<Vec<Drift>> {
-        self.verify_files(install_dir, &self.tool, Vec::new())
+        self.verify_files(install_dir, &self.tool, Vec::new(), None)
     }
 
     /// Compare against the backend and version discovered independently of
@@ -207,6 +207,17 @@ impl Manifest {
         tool: &str,
         version: &str,
         aliases: &[&str],
+    ) -> Result<Vec<Drift>> {
+        self.verify_install_in_store(install_dir, tool, version, aliases, None)
+    }
+
+    pub(crate) fn verify_install_in_store(
+        &self,
+        install_dir: &Path,
+        tool: &str,
+        version: &str,
+        aliases: &[&str],
+        store: Option<&super::Cas>,
     ) -> Result<Vec<Drift>> {
         let mut drift = Vec::new();
         let mut mismatch = |field, expected: &str, actual: &str| {
@@ -225,7 +236,7 @@ impl Manifest {
         if self.version != version {
             mismatch("version", version, &self.version);
         }
-        self.verify_files(install_dir, tool, drift)
+        self.verify_files(install_dir, tool, drift, store)
     }
 
     fn verify_files(
@@ -233,6 +244,7 @@ impl Manifest {
         install_dir: &Path,
         tool: &str,
         mut drift: Vec<Drift>,
+        store: Option<&super::Cas>,
     ) -> Result<Vec<Drift>> {
         use std::io::ErrorKind::{NotADirectory, NotFound};
 
@@ -287,21 +299,11 @@ impl Manifest {
                     }
                 }
                 (None, Some(expected)) => {
-                    if metadata.file_type().is_symlink() || !metadata.is_file() {
+                    let cas = store.filter(|_| self.link_mode == "symlink");
+                    if let Some(kind) = verify_regular_file(&path, &metadata, expected, cas)? {
                         drift.push(Drift {
                             path: entry.path.clone(),
-                            kind: DriftKind::KindChanged,
-                        });
-                        continue;
-                    }
-                    let actual = crate::store::hash_file(&path)?;
-                    if !actual.eq_ignore_ascii_case(expected) {
-                        drift.push(Drift {
-                            path: entry.path.clone(),
-                            kind: DriftKind::Modified {
-                                expected: expected.clone(),
-                                actual,
-                            },
+                            kind,
                         });
                     }
                 }
@@ -314,6 +316,43 @@ impl Manifest {
         }
         Ok(drift)
     }
+}
+
+fn verify_regular_file(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    expected: &str,
+    store: Option<&super::Cas>,
+) -> Result<Option<DriftKind>> {
+    let actual = if metadata.file_type().is_symlink() {
+        let Some(store) = store else {
+            return Ok(Some(DriftKind::KindChanged));
+        };
+        let file = match store.open_linked_object(path, expected) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(Some(DriftKind::KindChanged)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(DriftKind::Missing))
+            }
+            Err(error) => return Err(Error::io(path, error)),
+        };
+        blake3::Hasher::new()
+            .update_reader(file)
+            .map_err(|error| Error::io(path, error))?
+            .finalize()
+            .to_hex()
+            .to_string()
+    } else if metadata.is_file() && !super::dirlink::is_link(metadata) {
+        super::hash_file(path)?
+    } else {
+        return Ok(Some(DriftKind::KindChanged));
+    };
+    Ok(
+        (!actual.eq_ignore_ascii_case(expected)).then(|| DriftKind::Modified {
+            expected: expected.into(),
+            actual,
+        }),
+    )
 }
 
 fn is_python_runtime_cache(tool: &str, path: &str) -> bool {

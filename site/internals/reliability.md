@@ -55,7 +55,7 @@ runtime 身份；详见 [Go 开发工具实现](./go-tools)。
 
 [`store/mod.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/mod.rs)用 BLAKE3 内容哈希作为对象名。新对象优先 rename；跨文件系统时先复制到临时对象再 rename，因此正常读取者不会看到半个 CAS 对象。竞争者已先发布对象时，保留获胜对象并清理临时文件。物化默认 `auto`：同文件系统依次尝试 hardlink、reflink、copy；跨文件系统尝试 reflink 后 copy。symlink 只在显式选择时使用。详见 [`store/link.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/link.rs)。
 
-边界：CAS 的并发发布依赖原子 rename 和“目标已存在”检查，没有围绕每个对象单独加锁；临时名的唯一性主要来自进程 ID。同进程内同时 ingest 同一新 hash 的极端竞争不应被表述为严格事务。GC 会扫描安装和模型 manifest，遇到损坏的 manifest 会拒绝继续，避免因静默忽略而删除仍在使用的对象；当前 GC 调用没有全局锁，因此它不能与并发安装/发布形成严格隔离。
+边界：CAS 的并发发布依赖原子 rename 和“目标已存在”检查，没有围绕每个对象单独加锁；临时名的唯一性主要来自进程 ID。同进程内同时 ingest 同一新 hash 的极端竞争不应被表述为严格事务。GC 会扫描安装、模型和暂存技能的清单，遇到损坏的 manifest 会拒绝继续，避免因静默忽略而删除仍在使用的对象。GC 扫描和删除时独占存储锁，发布者共享持锁到清单可见。
 
 ## 模型快照
 

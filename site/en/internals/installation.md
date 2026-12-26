@@ -71,6 +71,11 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 6. Verify the supplied or previously persisted checksum, and verify attestation plus its authenticated digest when present. Fail when `require_checksums=true` and neither is available.
 7. Extract into a scratch directory under the cache. An optional subdirectory must be relative, contain no `..` or platform prefix, and remain beneath scratch.
 8. Ingest files into the BLAKE3 CAS, then materialize the install tree using reflink, hardlink, or copy according to configuration.
+   Standalone npm, pnpm, and Yarn generate their launchers under the version lock.
+   Yarn uses `bin/yarn.js` or the older `lib/cli.js` and rejects archives missing both.
+   Each launcher replaces the directory entry with a private file, leaving
+   shared bytes and permissions intact. Only the launcher entries change in
+   the new manifest. Generation failure stops publication.
 9. Write `.osdk-artifact.json`. Fixed tools record a digest of its bytes in the install manifest before writing `.osdk-complete` last.
 
 Before materialization, the pipeline rejects entries at the selected root

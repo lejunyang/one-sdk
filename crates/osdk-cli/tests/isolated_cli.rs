@@ -5567,6 +5567,245 @@ fn cache_env_lists_both_pnpm_store_variable_generations() {
 }
 
 #[test]
+fn store_gc_waits_for_publication_and_rescans_after_acquiring_the_lock() {
+    use osdk_core::store::{
+        manifest::{FileEntry, Manifest},
+        Cas,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cas = Cas::new(root.join("store"));
+    let source = root.join("weights.bin");
+    std::fs::write(&source, b"new object").unwrap();
+    let (hash, _, _) = cas.ingest_preserve(&source).unwrap();
+    let lock = std::fs::File::create_new(cas.root().join(".osdk-gc.lock")).unwrap();
+
+    // Wait for real lock contention, not an arbitrary delay after spawning.
+    let wait_for_lock = |args: &[&str]| {
+        let mut child = isolated_command(root, root, &osdk())
+            .args(["--offline", "--yes", "-vv"])
+            .args(args)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if line.contains("waiting for CAS lock") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        if receiver.recv_timeout(ISOLATED_COMMAND_TIMEOUT).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no contention signal for {args:?}");
+        }
+        child
+    };
+    lock.lock_shared().unwrap();
+    let mut prune = wait_for_lock(&["prune"]);
+    assert!(cas.has_object(&hash));
+    let install = root.join("installs/demo/1");
+    std::fs::create_dir_all(&install).unwrap();
+    let mut manifest = Manifest::new("demo", "1", "copy");
+    manifest.files.push(FileEntry {
+        path: "weights.bin".into(),
+        hash: Some(hash.clone()),
+        mode: 0,
+        symlink: None,
+    });
+    manifest.save(&install).unwrap();
+    lock.unlock().unwrap();
+    assert!(prune.wait().unwrap().success());
+    assert!(cas.has_object(&hash));
+
+    // Exercise the real model and skill (ingest_tree) publication paths too.
+    let skill = root.join("demo");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: fixture\n---\n",
+    )
+    .unwrap();
+    for args in [
+        &["model", "import", "demo", "weights.bin"][..],
+        &["skills", "add", "./demo", "-a", "codex", "--no-lock"][..],
+    ] {
+        lock.lock().unwrap();
+        let mut publisher = wait_for_lock(args);
+        lock.unlock().unwrap();
+        assert!(publisher.wait().unwrap().success(), "{args:?}");
+    }
+}
+
+#[test]
+fn prune_preview_is_read_only_bounded_and_matches_confirmed_cleanup() {
+    use osdk_core::store::{link::LinkMode, Cas};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let preview = ["prune", "--dry-run"];
+    let empty = run_isolated(root, &preview);
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("0 object(s), 0 logical bytes"));
+    for dir in ["store", "installs", "data", "cache", "config"] {
+        assert!(!root.join(dir).exists(), "dry-run created {dir}");
+    }
+
+    let cas = Cas::new(root.join("store"));
+    let source = root.join("payload");
+    let mut hashes = Vec::new();
+    for index in 0..23 {
+        std::fs::write(&source, [index, 1]).unwrap();
+        hashes.push(cas.ingest(&source).unwrap().0);
+    }
+    hashes.sort();
+    let unrelated = cas.root().join("private.tmp");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let extracted = root.join("extracted");
+    std::fs::create_dir(&extracted).unwrap();
+    let mut live = Vec::new();
+    for (dir, content) in [("installs/demo/1", "tool"), ("data/models/demo", "model")] {
+        std::fs::write(extracted.join("file"), content).unwrap();
+        let report = cas
+            .ingest_tree(&extracted, &root.join(dir), "demo", "1", LinkMode::Copy)
+            .unwrap();
+        live.push(
+            report
+                .manifest
+                .referenced_hashes()
+                .next()
+                .unwrap()
+                .to_string(),
+        );
+    }
+
+    let output = run_isolated(root, &preview);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("23 object(s), 46 logical bytes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("3 more"), "{stdout}");
+    assert!(!stdout.contains("private") && !stdout.contains(&root.display().to_string()));
+    for (index, hash) in hashes.iter().enumerate() {
+        assert_eq!(
+            stdout.contains(&format!("{hash}  2 B")),
+            index < 20,
+            "{stdout}"
+        );
+        assert!(cas.has_object(hash));
+    }
+    for hash in &live {
+        assert!(!stdout.contains(hash));
+    }
+    assert!(!run_isolated(root, &["prune"]).status.success());
+    assert!(hashes.iter().all(|hash| cas.has_object(hash)));
+
+    // The actual command rescans. An object can acquire a reference since preview.
+    std::fs::write(extracted.join("file"), [0, 1]).unwrap();
+    let report = cas
+        .ingest_tree(
+            &extracted,
+            &root.join("installs/new/1"),
+            "new",
+            "1",
+            LinkMode::Copy,
+        )
+        .unwrap();
+    live.push(
+        report
+            .manifest
+            .referenced_hashes()
+            .next()
+            .unwrap()
+            .to_string(),
+    );
+    let output = run_isolated(root, &["--yes", "prune"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("pruned 22 object(s), 44 B"));
+    assert!(live.iter().all(|hash| cas.has_object(hash)));
+    for hash in &hashes {
+        assert_eq!(cas.has_object(hash), live.contains(hash));
+    }
+    assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+}
+
+#[test]
+fn prune_preview_rejects_corrupt_manifests_without_printing_private_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bad = root.join("data/models/private");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(".osdk-manifest.json"), b"{broken").unwrap();
+    for args in [["prune", "--dry-run"], ["--yes", "prune"]] {
+        let output = run_isolated(root, &args);
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("corrupt manifest"), "{stderr}");
+        assert!(!stderr.contains("private") && !stderr.contains(&root.display().to_string()));
+        let output = run_isolated_in_with_env(
+            root,
+            root,
+            &args,
+            &[(
+                "OSDK_INSTALL_DIR",
+                "data/models/private/.osdk-manifest.json",
+            )],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("cannot validate osdk directories"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("private"), "{stderr}");
+    }
+}
+
+#[test]
+fn prune_keeps_objects_used_by_staged_skills() {
+    use osdk_core::skills::install::{read_skill_dir, stage};
+    use osdk_core::store::{hash_file, link::LinkMode, Cas};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = osdk_core::dirs::Dirs {
+        data: root.join("data"),
+        store: root.join("store"),
+        installs: root.join("installs"),
+        cache: root.join("cache"),
+        config: root.join("config"),
+    };
+    let skill = root.join("skill");
+    std::fs::create_dir(&skill).unwrap();
+    let file = skill.join("SKILL.md");
+    std::fs::write(&file, "---\nname: demo\ndescription: example\n---\n").unwrap();
+    // This is skill content, even when it resembles a model snapshot path.
+    let docs = skill.join("snapshots/example");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join(".osdk-model.json"), b"example content").unwrap();
+    let package = read_skill_dir(&skill).unwrap();
+    stage(&dirs, "local:demo", &package, LinkMode::Copy).unwrap();
+    let cas = Cas::new(dirs.store);
+    let hash = hash_file(&file).unwrap();
+    assert!(cas.has_object(&hash));
+    let preview = run_isolated(root, &["prune", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("0 object(s), 0 logical bytes"));
+    let output = run_isolated(root, &["--yes", "prune"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(cas.has_object(&hash));
+}
+
+#[test]
 fn yes_environment_confirms_prune() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated_in_with_env(
@@ -16647,6 +16886,87 @@ fn a_broken_manifest_inside_a_root_fails_closed() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("package.json"), "{stderr}");
+}
+
+#[test]
+fn doctor_checks_symlink_materialization_against_the_configured_store() {
+    use osdk_core::store::{link::LinkMode, manifest::Manifest, Cas};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Cas::new(root.join("store"));
+    let extracted = root.join("extracted");
+    let install = root.join("installs/zig/1.0.0");
+    std::fs::create_dir_all(&extracted).unwrap();
+    std::fs::write(extracted.join("tool"), b"original").unwrap();
+    // Creating a file symlink may be unavailable on Windows.
+    if let Err(error) = symlink("tool", extracted.join("alias")) {
+        if cfg!(windows) && error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{error}");
+    }
+    let mut manifest = store
+        .ingest_tree(&extracted, &install, "zig", "1.0.0", LinkMode::Symlink)
+        .unwrap()
+        .manifest;
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    let tool = install.join("tool");
+    let hash = manifest.referenced_hashes().next().unwrap().to_owned();
+    let object = store.object_path(&hash);
+    assert!(tool.is_symlink());
+    let verify = || {
+        let output = run_isolated(root, &["doctor", "--verify", "--tool", "zig"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = verify();
+    assert!(clean.contains("checked 1 install(s), 0 changed"), "{clean}");
+    // A caller without a trusted store must still reject an arbitrary link.
+    assert_eq!(
+        Manifest::load(&install)
+            .unwrap()
+            .verify(&install)
+            .unwrap()
+            .len(),
+        1
+    );
+    manifest.link_mode = "copy".into();
+    manifest.save(&install).unwrap();
+    assert!(verify().contains("tool: file type changed"));
+    manifest.link_mode = "symlink".into();
+    let regular = manifest
+        .files
+        .iter()
+        .position(|f| f.path == "tool")
+        .unwrap();
+    manifest.files[regular].hash = Some("bad".into());
+    manifest.save(&install).unwrap();
+    assert!(verify().contains("tool: file type changed"));
+    manifest.files[regular].hash = Some(hash.clone());
+    manifest.save(&install).unwrap();
+
+    let foreign = Cas::new(root.join("private-location")).object_path(&hash);
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::copy(&object, &foreign).unwrap();
+    std::fs::remove_file(&tool).unwrap();
+    symlink(&foreign, &tool).unwrap();
+    let report = verify();
+    assert!(report.contains("tool: file type changed"), "{report}");
+    assert!(!report.contains("private-location"), "{report}");
+
+    std::fs::remove_file(&tool).unwrap();
+    symlink(&object, &tool).unwrap();
+    std::fs::write(&object, b"changed").unwrap();
+    assert!(verify().contains("tool: contents changed"));
+    std::fs::remove_file(&object).unwrap();
+    assert!(verify().contains("tool: missing"));
+    symlink(&foreign, &object).unwrap();
+    assert!(verify().contains("tool: file type changed"));
 }
 
 #[test]

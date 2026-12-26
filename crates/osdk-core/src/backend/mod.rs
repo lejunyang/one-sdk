@@ -37,6 +37,8 @@ pub mod jvm_tools;
 pub mod native_npm;
 pub mod native_tool;
 pub mod node;
+#[cfg(feature = "install")]
+mod node_launchers;
 pub mod npm_cli;
 pub mod npm_package;
 pub mod pnpm;

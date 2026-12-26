@@ -58,11 +58,19 @@ identity in `.osdk-install.json` validated against its path, since the root
 directory name is a fingerprint. File checks still use the installed tool's
 rules after a mismatch. Unlisted files do not count as drift.
 
-When writing a lockfile, osdk opens an existing fixed-tool version lock
-read-only and tries to hold a shared lock while reading the receipt.
-An active exclusive installer lock causes an immediate error. If a version
-lock first appears during the read, osdk discards that result too. This
-check creates no files or directories for uninstalled versions.
+For files materialized with `symlink`, the manifest stores the original hash.
+`doctor` derives the absolute object path from the configured store and a valid
+BLAKE3 digest, checks the link target, and hashes an independently opened
+object handle. The store root, both shard directories and the object must be
+free of symlinks and Windows reparse points. Without a trusted store, the
+file-only verifier still treats a link in place of a regular file as drift.
+
+The managed npm prefix refresh checks a linked `npmrc` against the same
+store and digest before replacing it with a regular file. It updates only
+that entry in the install record. On Windows, the writer stages the new
+file and moves the verified link aside under the defaults lock. The two
+renames leave a short gap for readers outside the lock. If publication fails,
+the writer tries to restore the link and keeps the backup if restoration fails.
 
 For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
 digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
@@ -70,6 +78,12 @@ has no CAS object. In-place manifests can track the same file in `files`.
 Verification and lock writes use the existing record, with no backfill
 from the current receipt. Comparing two local files cannot establish origin
 if both have been rewritten.
+
+When writing a lockfile, osdk opens an existing fixed-tool version lock
+read-only and tries to hold a shared lock while reading the receipt.
+An active exclusive installer lock causes an immediate error. If a version
+lock first appears during the read, osdk discards that result too. This
+check creates no files or directories for uninstalled versions.
 
 ## CAS writes and materialization
 
@@ -128,9 +142,15 @@ Both commands preserve alternate cache directories chosen by users, model-client
 
 ## GC, removal, and the concurrency caveat
 
-[`Cas::gc_roots`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/mod.rs#L207) is a mark-and-sweep pass. It recursively scans every `.osdk-manifest.json` under installs and models, collects hashes into a live set, then walks the store and removes regular files outside that set. A corrupt manifest fails the entire GC closed before deletion. Directory traversal errors are skipped. Files whose names end exactly in `.tmp` are opportunistically deleted before liveness checking; other temporary forms such as `.tmp-<pid>` receive no special protection and are handled as ordinary unreferenced files.
+`Cas::gc_roots` scans SDK installations, model snapshots and staged skills for `.osdk-manifest.json`. It also reads `models/<name>/snapshots/<key>/.osdk-model.json`. Files with that model filename elsewhere are ordinary payloads. A malformed manifest, invalid hash, linked root or manifest, overlapping store and manifest roots, or traversal error stops the scan before deletion.
 
-`osdk prune`, post-SDK-uninstall cleanup, and post-model-remove cleanup call this function directly. Uninstall removes the install tree before GC, and model removal does the same for its model tree. The current implementation has **no claim/lease mechanism and acquires no global GC lock**. Although the module comment in [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) mentions guarding store GC, no GC call site actually uses `FileLock`. It is therefore incorrect to claim that claim GC is globally serialized, or that GC is mutually exclusive with installation/publication of a different version or model.
+Roots may be absent on a fresh machine. Overlap checks resolve existing ancestors and reject broken links and unresolved `..` segments. GC does not follow links. It permits links inside a manifest tree, projections back into the same root and a model’s `current` alias. Other links could hide manifests and stop GC. A symlink target ending in a CAS object path also protects that hash.
+
+Only regular files at `<store>/<aa>/<bb>/<hash>` qualify. The hash must have 64 lowercase hex digits and start with `aabb`. GC skips links, temporary files (including `.tmp` and `.tmp-<pid>`) and paths outside this layout. It checks names and references without rehashing file contents.
+
+`osdk prune` and automatic GC after uninstall or snapshot removal take an exclusive lock on `<store>/.osdk-gc.lock` before scanning and hold it through deletion. SDK and skill tree ingestion and model publication share that lock from before the first object write until their manifests are visible. Model publication also holds it through the final rename and rollback. Multiple publishers can run together.
+
+The CAS lock comes last, after any project registry, download, version or snapshot locks. No asynchronous work runs under it. The OS releases it when the file closes. Keep the lock file in place so processes use the same file. Previews neither create nor acquire it and may see in-progress writes.
 
 Model sync registration and snapshot removal share `<data>/model-refs/registry.lock`.
 Project pruning considers only that project's retired keys. Fresh snapshot
@@ -145,6 +165,8 @@ Unuse with `--keep-snapshot` atomically records the kept snapshot keys in
 `.osdk-kept.json` under the model directory. Explicit `model remove` clears
 the record when it removes the directory.
 
-This leaves a real race window: another process can create a reference between GC's live-set scan and deletion, and an installer can create CAS objects before writing its manifest, allowing concurrent GC to regard those objects as unreachable. Per-version and per-snapshot locks do not close that global window. Production guidance should treat concurrent `prune`/removal and installation as uncoordinated operations.
+Coordination requires a filesystem with working file locks and processes using this protocol. Avoid concurrent changes by older versions or external writers. GC sees only the configured manifest roots. Independent installations with different data or install directories must use distinct stores.
 
-Finally, GC removes object files only, leaving empty fan-out directories. Individual deletion failures are silently skipped and do not increase the removed-object count, but their sizes may already be included in the reported byte total.
+Both `prune --dry-run` and cleanup use `Cas::gc_candidates`. The preview sorts by hash and prints at most 20 hashes with file lengths. Totals include all candidates. Execution runs a fresh scan.
+
+GC leaves empty shard directories in place. A failed removal stops the command with an error. Earlier removals are not rolled back.

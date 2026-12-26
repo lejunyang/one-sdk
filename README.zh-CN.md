@@ -361,6 +361,9 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
+`osdk doctor --verify` 会检查独立安装的 npm、pnpm 和 Yarn 的启动脚本。
+如需重建脚本，按原工具名和版本重装，例如 `osdk install --force npm@11.5.2`。
+
 如果选中的 Node 没有自带 `corepack`，可用 `npm install -g corepack@<version>` 安装。
 `corepack` shim 会用选中的 Node 运行这个包。切到无版本声明的目录时，shim 可以
 运行原 PATH 上已有的 `corepack`、`pnpm` 等命令。
@@ -1113,6 +1116,8 @@ osdk --yes prune
 会等待使用同一缓存的安装结束。`osdk cache prune` 回收未使用的 uv 缓存，
 `osdk prune` 回收未引用的共享内容。请在 pip 安装结束后再运行 `cache clean`。
 
+先运行 `osdk prune --dry-run`，查看最多 20 个对象的哈希，以及所有候选对象的总数和逻辑大小。
+文件仍有其他硬链接时，实际释放的磁盘空间可能更少。清理会等待本版 osdk 发布完对象。
 
 下载副本默认最多保留 2 GiB；更大的模型仍可安装，成功后清掉超预算下载副本。运行 `osdk config set --global download_cache.max_size_bytes 0` 可成功即删。使用 `osdk cache status --json` 查看、`osdk cache trim --dry-run` 预览和 `osdk cache trim` 回收。本地内容和快照记录完整时，下载副本已删也可离线重建模型。
 
@@ -1128,8 +1133,8 @@ osdk install --force node@20.11.1
 `doctor --verify` 会核对安装清单中的工具名和版本，再重新哈希清单列出的文件。
 工具自更新、手工改动或备份恢复不完整造成的差异都会列出来。
 如果清单记录的下载回执有改动或已丢失，`osdk lock` 会停止写入，保留原锁文件。
-普通 `install` 会跳过已有安装，
-可用 `--force` 重装受影响的版本。只有开启 `--verify` 才会逐个读取文件，不影响普通诊断和工具启动。
+使用符号链接安装时，请沿用原 store 的绝对路径，方便核对链接和文件内容。
+普通 `install` 会跳过已有安装，可用 `--force` 重装受影响的版本。只有开启 `--verify` 才会逐个读取文件，不影响普通诊断和工具启动。
 
 动态工具按每个安装身份的实际目录校验。新安装的 PyPI 工具会记录完整性基线；旧安装需用 `--force` 重装后建立基线。Python 字节码缓存不参与校验。
 

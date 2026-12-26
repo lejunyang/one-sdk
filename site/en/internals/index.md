@@ -53,7 +53,7 @@ Not every backend is required to reuse this path literally. The uniform interfac
   paths reads or creates an osdk OCI store or scans implementation-private native
   stores.
 - SDK source selection and project dependency registry selection are separate mechanisms. Registry preflight only chooses the environment before one launch: the manager runs at most once, and if every candidate is unhealthy the operation fails closed without starting it.
-- Installation locks narrow contention to specific objects. CAS object publication, manifest publication, and garbage collection are not covered by one global serialization boundary; interpret the GC safety model as documented in [Storage and caches](./storage-cache).
+- Publishers can run together. Store GC waits for CAS publication to finish. See [Storage and caches](./storage-cache).
 
 ## Code map
 

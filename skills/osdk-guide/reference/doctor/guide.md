@@ -22,6 +22,10 @@ osdk doctor --verify --tool node
 读取清单列出的文件时，权限不足等错误会中断校验。未登记的新增文件不计入变化。
 只运行 reshim 无法修复漂移。清单已登记的 `.osdk-artifact.json` 也会核对。
 旧安装若未登记回执，即使报告没有变化也无法确认回执内容。
+
+`symlink` 模式请沿用原 store 的绝对路径。普通文件的链接须直接指向该 store 中对应的对象，
+内容也须匹配。改指别处的同内容文件仍会报告类型变化。归档自带的链接按记录的目标校验。
+
 `symlink extracted as a plain file`
 是 osdk 0.0.9 及更早版本把 zip 符号链接解压成普通文件的遗留（需下载缓存中仍有原归档才能检出）；
 普通 `osdk install` 遇到这种安装也会自动重装。代理诊断会
@@ -59,7 +63,8 @@ npm 12 全局安装不保存锁文件。经 osdk shim 安装时，osdk 核对归
 于 `-g`。osdk 自有的 `osdk use -g` 安装不读取用户 npmrc，需要放行时用
 `-o allow_builds=true`。doctor 不修改 npmrc、不运行包脚本，也不因这些发现改变退出码。
 
-托管 npm 默认 prefix 的合法刷新不会被误报为配置漂移；更新只维护已知干净的对应文件
-记录，不会重录整个安装目录或掩盖既有修改，旧安装缺失的完整性基线也不会自动生成。
+托管 npm 默认 prefix 刷新时只维护原本完好的 `npmrc` 记录。若安装时创建了 store 链接，
+osdk 先核对目标和内容，再用独立文件替换链接。已有修改、缺失或错误的基线不会自动修复。
+旧安装若因默认 prefix 刷新留下错误的 `npmrc` 记录，用 `--force` 重装。
 
 System npm/pnpm 的全局包按实际原生 prefix、PNPM_HOME/global-dir 检查，与 osdk 共享目录分开。目录未知时沿提示查询，不把 System 策略套到托管包。显式 pin 缺失不会选最新已安装副本；候选 manager 单独标注。

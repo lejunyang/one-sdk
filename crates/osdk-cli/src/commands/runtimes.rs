@@ -649,8 +649,7 @@ pub async fn model(app: &mut App, command: ModelCommand) -> Result<()> {
             let removed = store.remove(&name)?;
             drop(guard);
             if removed {
-                let models = app.ctx.dirs.models();
-                let (pruned, bytes) = app.ctx.cas.gc_roots(&[&app.ctx.dirs.installs, &models])?;
+                let (pruned, bytes) = gc_store(app)?;
                 println!(
                     "removed local snapshot {name}; pruned {} object(s), {} freed; project declaration and lock retained",
                     pruned,
@@ -901,8 +900,7 @@ fn model_unuse(
     }
     drop(guard);
     if snapshots_removed > 0 {
-        let models = app.ctx.dirs.models();
-        let (objects, bytes) = app.ctx.cas.gc_roots(&[&app.ctx.dirs.installs, &models])?;
+        let (objects, bytes) = gc_store(app)?;
         println!(
             "removed {snapshots_removed} snapshot(s) of {name}; pruned {objects} object(s), {} freed",
             human_bytes(bytes)
@@ -1486,8 +1484,7 @@ pub(crate) async fn model_sync(
     render_views(pending_views)?;
     drop(guard);
     if pruned > 0 && !dry_run {
-        let models = app.ctx.dirs.models();
-        let (objects, bytes) = app.ctx.cas.gc_roots(&[&app.ctx.dirs.installs, &models])?;
+        let (objects, bytes) = gc_store(app)?;
         emitter.emit(
             &crate::model_output::ModelSyncEvent::new("gc", "completed", false)
                 .action("prune-cas")

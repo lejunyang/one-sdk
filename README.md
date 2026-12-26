@@ -408,6 +408,10 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
+Use `osdk doctor --verify` to check standalone npm, pnpm, and Yarn launchers.
+To rebuild one, run `osdk install --force` with the manager and version,
+for example `osdk install --force npm@11.5.2`.
+
 If your selected Node has no bundled `corepack`, you can install it with
 `npm install -g corepack@<version>`. The `corepack` shim runs that package with the
 selected Node. In a directory with no version declaration, existing host
@@ -1287,6 +1291,10 @@ Managed uv 0.13.1 or later waits for installs using the same cache. Run
 reclaim unreferenced shared content. Wait for pip installs to finish before
 running `cache clean`.
 
+Before pruning, run `osdk prune --dry-run` to see up to 20 object hashes and
+the total count and logical size of all candidates. Shared files can make
+the actual disk space recovered smaller. Cleanup waits for concurrent
+publication by this version of osdk.
 
 Download copies default to a 2 GiB retention budget. Larger models still install; oversized copies are removed after success. Set `osdk config set --global download_cache.max_size_bytes 0` to retain none. Inspect with `osdk cache status --json`, preview with `osdk cache trim --dry-run`, and trim with `osdk cache trim`. Models with intact local content and snapshot records can be rebuilt offline after download copies are removed.
 
@@ -1303,7 +1311,8 @@ osdk install --force node@20.11.1
 re-hashes the files it lists. It reports mismatches caused by a self-update,
 a manual edit or an incomplete restore. If a recorded download receipt has
 changed or disappeared, `osdk lock` stops before replacing the lockfile.
-Plain `install` skips existing installs.
+For symlink installs, keep the original absolute store path so osdk can
+check the links and their contents. Plain `install` skips existing installs.
 Use `--force` to reinstall the affected version. Only `--verify` reads every
 listed file, so ordinary diagnostics and tool startup stay fast.
 
