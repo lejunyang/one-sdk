@@ -370,9 +370,15 @@ depth, manifest count, and file size.
 
 Dynamic roots are fingerprinted beneath the backend and exact version, with
 isolated and global npm remaining separate namespaces. Consequently, multiple
-same-backend/version identities can coexist in one scope. Reuse and lifecycle
-commands derive the exact identity first and never treat another fingerprint as a
-version-compatible fallback.
+same-backend/version identities can coexist in one scope.
+
+Plain npm uninstall filters the isolated inventory by the requested version.
+It retains material options from the selected project declaration or explicit
+operand. Without either, it validates each candidate using the identity in
+its manifest, including the Node dependency and registry. Multiple matching
+identities for the chosen version block removal. Global options do not
+resolve that ambiguity. The global-only hint checks each scope independently.
+
 In the current schema-4 lock bridge, the exact managed Node dependency is part
 of the install ID. A legacy frozen-graph digest participates when it is already
 an input before installation. Compact native-lock hashes are currently injected

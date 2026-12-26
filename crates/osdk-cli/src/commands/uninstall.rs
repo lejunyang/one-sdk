@@ -70,21 +70,7 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
             requested_spec_literal(&tool).is_some(),
         )?)
     } else if let Some(npm) = npm_backend.as_ref() {
-        // Without --global only isolated installs are eligible, whatever the
-        // user-level configuration selects for the same package.
-        let mut hint = npm_scope_hint(&req, false);
-        hint.options.insert(
-            osdk_core::npm_tools::LOCKED_NPM_SCOPE_OPTION.into(),
-            osdk_core::npm_tools::ToolScope::Project.as_str().into(),
-        );
-        let installed = npm.list_installed_identities_for(&app.ctx, &hint)?;
-        if installed.is_empty()
-            && !npm
-                .list_installed_identities_for(&app.ctx, &npm_scope_hint(&req, true))?
-                .is_empty()
-        {
-            anyhow::bail!(t!("err.npm_installed_globally", tool = req.backend));
-        }
+        let installed = isolated_npm_candidates(app, npm, &tool, &req)?;
         let spec = match &req.spec {
             VersionSpec::Exact(_) | VersionSpec::Pinned(_) | VersionSpec::Prefix(_) => &req.spec,
             other => return Err(anyhow!(t!("err.specify_exact", spec = other))),
@@ -338,6 +324,50 @@ fn remove_matching_global_selections(
         }
         Ok(())
     })
+}
+
+fn isolated_npm_candidates(
+    app: &App,
+    npm: &osdk_core::backend::npm_package::NpmPackageBackend,
+    operand: &str,
+    request: &ToolRequest,
+) -> Result<Vec<ToolVersion>> {
+    use osdk_core::config::ToolConfigOrigin;
+    use osdk_core::npm_tools::ToolScope;
+    let config = &app.ctx.config;
+    let parts = osdk_core::tool::ToolSpecParts::parse(operand)?;
+    let origin = configured_option_entry(
+        &request.backend,
+        &config.tool_configs,
+        &config.tools,
+        Some(&parts.id),
+    )
+    .and_then(|(key, _)| config.tool_origin(key));
+    let project = matches!(
+        origin,
+        Some(ToolConfigOrigin::ProjectConfig(_) | ToolConfigOrigin::ToolVersions(_))
+    );
+    // A global pin records its installer even if the user let osdk choose it.
+    // That installer must neither hide nor disambiguate an isolated install.
+    let mut hint = npm_scope_hint(request, false);
+    if !project {
+        hint.options.clear();
+    }
+    // Include an explicit installer=auto, which canonicalizes to no installer.
+    hint.options.extend(parts.options);
+    let selector = (project || !hint.options.is_empty()).then_some(&hint);
+    let installed = npm.isolated_uninstall_candidates(&app.ctx, selector, &request.spec)?;
+    if installed.is_empty()
+        && !npm
+            .list_installed_for_scope(&app.ctx, ToolScope::Global)?
+            .is_empty()
+        && npm
+            .list_installed_for_scope(&app.ctx, ToolScope::Project)?
+            .is_empty()
+    {
+        anyhow::bail!(t!("err.npm_installed_globally", tool = request.backend));
+    }
+    Ok(installed)
 }
 
 pub(crate) fn npm_scope_hint(request: &ToolRequest, global: bool) -> ToolVersion {

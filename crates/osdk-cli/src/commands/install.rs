@@ -2335,24 +2335,35 @@ pub(crate) fn gather_requests_unchecked(app: &App, tools: Vec<String>) -> Result
     Ok(out)
 }
 
+/// The key matters when the caller needs to distinguish project options
+/// from user defaults. Keep alias precedence identical to option inheritance.
+pub(crate) fn configured_option_entry<'a>(
+    backend: &str,
+    tool_configs: &'a std::collections::BTreeMap<String, osdk_core::config::ToolConfigEntry>,
+    tools: &std::collections::BTreeMap<String, String>,
+    configured_key: Option<&str>,
+) -> Option<(&'a String, &'a osdk_core::config::ToolConfigEntry)> {
+    configured_key
+        .and_then(|key| tool_configs.get_key_value(key))
+        .or_else(|| tool_configs.get_key_value(backend))
+        .or_else(|| {
+            tools.iter().find_map(|(key, value)| {
+                ToolRequest::parse(value)
+                    .ok()
+                    .filter(|configured| configured.backend == backend)
+                    .and_then(|_| tool_configs.get_key_value(key))
+            })
+        })
+}
+
 pub(crate) fn inherit_configured_options_from(
     request: &mut ToolRequest,
     tool_configs: &std::collections::BTreeMap<String, osdk_core::config::ToolConfigEntry>,
     tools: &std::collections::BTreeMap<String, String>,
     configured_key: Option<&str>,
 ) {
-    let configured = configured_key
-        .and_then(|key| tool_configs.get(key))
-        .or_else(|| tool_configs.get(&request.backend))
-        .or_else(|| {
-            tools.iter().find_map(|(key, value)| {
-                ToolRequest::parse(value)
-                    .ok()
-                    .filter(|configured| configured.backend == request.backend)
-                    .and_then(|_| tool_configs.get(key))
-            })
-        })
-        .map(|entry| entry.to_request_options())
+    let configured = configured_option_entry(&request.backend, tool_configs, tools, configured_key)
+        .map(|(_, entry)| entry.to_request_options())
         .unwrap_or_default();
     let explicit = std::mem::take(&mut request.options);
     request.options = configured;

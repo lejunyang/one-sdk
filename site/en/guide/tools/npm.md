@@ -363,13 +363,18 @@ osdk --yes uninstall --global npm:prettier@3.6.2
 osdk reshim
 ```
 
-Plain `where` follows the explicit/current configuration scope and otherwise
-retains its isolated-first compatibility behavior. Within that scope, both
-commands select the exact configured install identity; plain `uninstall` removes
-only that isolated identity and leaves the user-level selection and commands
-alone, failing with a hint to add `--global` when only a global installation
-exists. `--global` targets the matching user-wide identity. Other identities of the same package version remain installed. A
-package added to a real project remains owned by that project and its package
+Plain `where` follows the configured scope, preferring an isolated copy when
+there is no scope hint. Plain `uninstall` only removes isolated copies. The
+global installer's settings never select one. If only a global copy exists,
+osdk leaves it in place and suggests `--global`.
+
+Project declarations and explicit options narrow the selection. Without
+either, osdk considers all valid isolated copies of the requested version.
+If several match, it exits with an error and leaves them all in place. For
+example, use `osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'` for a copy
+recorded with npm, or `[installer=auto]` for the default installer setting.
+
+`--global` targets the matching user-wide install. A package added to a real project remains owned by that project and its package
 manager. Activated commands come from the curated
 generation, whose launchers target the configured package's validated declared
 files under `node_modules/<package>`.

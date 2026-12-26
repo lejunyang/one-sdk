@@ -13994,11 +13994,14 @@ fn native_container_help_is_localized() {
 
 /// A complete isolated install of @antfu/ni on node 1.0.0, as npm leaves it.
 #[cfg(unix)]
-fn write_isolated_ni(root: &Path, version: &str) -> PathBuf {
-    let options = std::collections::BTreeMap::from([
+fn write_isolated_ni(root: &Path, version: &str, installer: Option<&str>) -> PathBuf {
+    let mut options = std::collections::BTreeMap::from([
         ("__osdk_node_version".into(), "1.0.0".into()),
         ("__osdk_npm_scope".into(), "project".into()),
     ]);
+    if let Some(installer) = installer {
+        options.insert("installer".into(), installer.into());
+    }
     let identity = osdk_core::tool::InstallIdentity::new(
         "npm:@antfu/ni",
         version,
@@ -14133,7 +14136,7 @@ fn reshim_keeps_same_dynamic_backend_across_multiple_installed_versions() {
     std::os::unix::fs::symlink(shim_bin_dir.join("osdk-shim"), data_bin.join("osdk-shim")).unwrap();
 
     for version in ["1.0.0", "1.1.0"] {
-        write_isolated_ni(temporary.path(), version);
+        write_isolated_ni(temporary.path(), version, None);
     }
     write_fixture_node(temporary.path());
 
@@ -14173,7 +14176,7 @@ fn write_global_ni(root: &Path, version: &str) -> PathBuf {
         version,
         osdk_core::platform::Platform::current().to_string(),
         osdk_core::tool::InstallScope::Global,
-        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::from([("installer".into(), "npm".into())]),
         vec![osdk_core::tool::InstallDependency {
             kind: osdk_core::tool::InstallDependencyKind::Runtime,
             id: "node".into(),
@@ -14235,13 +14238,15 @@ fn write_global_ni(root: &Path, version: &str) -> PathBuf {
 #[cfg(unix)]
 #[test]
 fn plain_npm_uninstall_leaves_the_global_install_alone() {
-    const PIN: &str = "[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = { version = \"=1.0.0\", __osdk_node_version = \"1.0.0\" }\n";
-    for (isolated, declared, selector) in [
-        // The global version itself, another one, and the `=` spelling.
-        ("1.0.0", true, "npm:@antfu/ni@1.0.0"),
-        ("1.1.0", true, "npm:@antfu/ni@1.1.0"),
-        ("1.1.0", false, "npm:@antfu/ni@1.1.0"),
-        ("1.1.0", true, "npm:@antfu/ni@=1.1.0"),
+    const PIN: &str = "[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = { version = \"=1.0.0\", installer = \"npm\" }\n";
+    for (isolated, declared, installer, selector) in [
+        // A global pin written later must not hide an older default install.
+        ("1.1.0", false, None, "npm:@antfu/ni@1.1.0"),
+        ("1.0.0", false, None, "npm:@antfu/ni@=1.0.0"),
+        ("1.1.0", false, Some("npm"), "npm:@antfu/ni@1.1.0"),
+        ("1.0.0", true, None, "npm:@antfu/ni@1.0.0"),
+        ("1.1.0", true, None, "npm:@antfu/ni@1.1.0"),
+        ("1.1.0", true, None, "npm:@antfu/ni@=1.1.0"),
     ] {
         let case = format!("{selector}, declared: {declared}");
         let temporary = tempfile::tempdir().unwrap();
@@ -14250,6 +14255,23 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(root.join("config")).unwrap();
         std::fs::write(root.join("config/config.toml"), PIN).unwrap();
+        let platform =
+            osdk_core::version::lock_pin::platform_key(osdk_core::platform::Platform::current());
+        let lock = format!(
+            r#"schema = 4
+[platforms.{platform}.tools."npm:@antfu/ni"]
+request = "1.0.0"
+version = "1.0.0"
+[platforms.{platform}.tools."npm:@antfu/ni".options]
+installer = "npm"
+[platforms.{platform}.tools."npm:@antfu/ni".npm]
+package = "@antfu/ni"
+scope = "global"
+installer = "npm"
+node_version = "1.0.0"
+"#
+        );
+        std::fs::write(root.join("config/osdk.lock"), &lock).unwrap();
         let tools = if declared {
             format!("[tools]\nnode = \"1.0.0\"\n\"npm:@antfu/ni\" = \"{isolated}\"\n")
         } else {
@@ -14262,7 +14284,7 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
         std::os::unix::fs::symlink(&shim, root.join("data/bin/osdk-shim")).unwrap();
         write_fixture_node(root);
         let global = write_global_ni(root, "1.0.0");
-        let local = write_isolated_ni(root, isolated);
+        let local = write_isolated_ni(root, isolated, installer);
         let run = |directory: &Path, arguments: &[&str]| {
             run_isolated_in_with_env(
                 root,
@@ -14295,6 +14317,10 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
             PIN,
             "{case}"
         );
+        assert_eq!(
+            std::fs::read_to_string(root.join("config/osdk.lock")).unwrap(),
+            lock
+        );
         assert!(command.exists(), "{case}: the global command is gone");
 
         // Nothing isolated is left, and the global one needs to be asked for.
@@ -14304,6 +14330,70 @@ fn plain_npm_uninstall_leaves_the_global_install_alone() {
         assert!(reason.contains("--global"), "{case}: {reason}");
         assert!(global.join("bin/ni").is_file(), "{case}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_requires_an_unambiguous_isolated_identity() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let npm = write_isolated_ni(root, "1.0.0", Some("npm"));
+    let global = write_global_ni(root, "1.0.0");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[tools]\nnode='1.0.0'\n'npm:@antfu/ni'={version='1.0.0', installer='npm'}\n",
+    )
+    .unwrap();
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let ambiguous = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("multiple installed identities"),
+        "{ambiguous:?}"
+    );
+    assert!(default.is_dir() && npm.is_dir());
+
+    let other = uninstall("npm:@antfu/ni[installer=pnpm]@1.0.0");
+    assert!(!other.status.success(), "{other:?}");
+    assert!(
+        !String::from_utf8_lossy(&other.stderr).contains("--global"),
+        "{other:?}"
+    );
+    assert!(default.is_dir() && npm.is_dir());
+
+    let selected = uninstall("npm:@antfu/ni[installer=npm]@=1.0.0");
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(default.is_dir() && !npm.exists());
+    assert!(global.is_dir());
+    let selected = uninstall("npm:@antfu/ni[installer=auto]@1.0.0");
+    assert!(selected.status.success(), "{selected:?}");
+    assert!(!default.exists() && global.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_keeps_project_and_alias_option_precedence() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let npm = write_isolated_ni(root, "1.0.0", Some("npm"));
+    let project = "[tools]\n'npm:@antfu/ni'='1.0.0'\nchosen={version='npm:@antfu/ni@1.0.0', installer='npm'}\n";
+    std::fs::write(root.join("osdk.toml"), project).unwrap();
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let chosen = uninstall("chosen@=1.0.0");
+    assert!(chosen.status.success(), "{chosen:?}");
+    assert!(default.is_dir() && !npm.exists());
+    let direct = uninstall("npm:@antfu/ni@1");
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(!default.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("osdk.toml")).unwrap(),
+        project
+    );
 }
 
 #[cfg(unix)]

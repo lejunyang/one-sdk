@@ -528,14 +528,12 @@ The hints name the package and offer a remedy for the selected manager version.
 scripts, or change the wrapped command's exit code. See
 [when global install scripts are blocked](site/en/guide/tools/npm.md#when-global-install-scripts-are-blocked).
 
-`where --global` and `uninstall --global` explicitly target the
-user-wide npm installation whose exact configured identity matches. Without
-that flag, the existing project/isolated behavior is preserved; uninstall
-removes only the
-selected identity root, while sibling identities of the same package version
-remain installed. A global uninstall also removes its user config, lock entry,
-and now-unowned shims. Project-managed npm dependencies and their curated
-`.osdk/npm-bin` generation remain separate from these osdk-owned roots.
+`osdk uninstall npm:prettier@3.6.2` removes an isolated copy and leaves the
+global command, user config and user lock intact. If several copies match,
+specify the installer, for example `osdk uninstall 'npm:prettier[installer=npm]@3.6.2'`.
+Use `where --global` and `uninstall --global` for the user-wide install.
+Global removal also clears its pin, lock entry and any shims it alone owned.
+Your project package manager still owns its dependencies.
 
 Guide: [npm developer tools](site/en/guide/tools/npm.md)
 

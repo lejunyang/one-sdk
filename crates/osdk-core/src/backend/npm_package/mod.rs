@@ -18,7 +18,7 @@ use crate::npm_tools::{
 use crate::pipeline;
 use crate::source::Source;
 use crate::tool::{InstallDependency, InstallDependencyKind, InstallIdentity, InstallScope};
-use crate::version::{ToolRequest, ToolVersion, VersionInfo};
+use crate::version::{ToolRequest, ToolVersion, VersionInfo, VersionSpec};
 
 const PROVIDER: &str = "npm-package";
 const GLOBAL_INSTALL_NAMESPACE: &str = "npm-global";
@@ -470,6 +470,23 @@ impl NpmPackageBackend {
         }
     }
 
+    /// A plain uninstall can name an isolated version without selecting its
+    /// material options. Keep all validated identities so ambiguity is visible.
+    pub fn isolated_uninstall_candidates(
+        &self,
+        ctx: &Ctx,
+        selector: Option<&ToolVersion>,
+        spec: &VersionSpec,
+    ) -> Result<Vec<ToolVersion>> {
+        // Check only the requested versions. A broken receipt or old frozen
+        // graph on an unrelated version must not block this removal.
+        self.matching_identities(ctx, selector, ToolScope::Project, |version| match spec {
+            VersionSpec::Exact(want) | VersionSpec::Pinned(want) => version == want,
+            VersionSpec::Prefix(_) => spec.matches_version(version),
+            _ => false,
+        })
+    }
+
     /// Explicitly scope an installed-version query without fabricating lock
     /// metadata. Primarily useful for commands such as `where --global`.
     pub fn list_installed_for_scope(&self, ctx: &Ctx, scope: ToolScope) -> Result<Vec<String>> {
@@ -637,6 +654,16 @@ impl NpmPackageBackend {
         selector: &ToolVersion,
         scope: ToolScope,
     ) -> Result<Vec<ToolVersion>> {
+        self.matching_identities(ctx, Some(selector), scope, |_| true)
+    }
+
+    fn matching_identities(
+        &self,
+        ctx: &Ctx,
+        selector: Option<&ToolVersion>,
+        scope: ToolScope,
+        matches_version: impl Fn(&str) -> bool,
+    ) -> Result<Vec<ToolVersion>> {
         let base = match scope {
             ToolScope::Project => ctx
                 .dirs
@@ -658,13 +685,17 @@ impl NpmPackageBackend {
             &ctx.dirs.installs,
             &crate::inventory::ScanOptions::default(),
         )?;
-        let expected_options =
-            crate::backend::dynamic::identity_options(self.id(), &selector.options)?;
+        let expected_options = selector
+            .map(|tv| crate::backend::dynamic::identity_options(self.id(), &tv.options))
+            .transpose()?;
         for install in report.installs {
             if !install.install_root.starts_with(&base)
                 || install.manifest.identity.tool != self.id
                 || install.manifest.identity.platform != ctx.platform.to_string()
-                || install.manifest.identity.material_options != expected_options
+                || !matches_version(&install.manifest.identity.version)
+                || expected_options
+                    .as_ref()
+                    .is_some_and(|options| &install.manifest.identity.material_options != options)
                 || install.manifest.identity.scope
                     != match scope {
                         ToolScope::Project => InstallScope::Isolated,
@@ -673,9 +704,8 @@ impl NpmPackageBackend {
             {
                 continue;
             }
-            let mut candidate = if selector
-                .options
-                .contains_key(LOCKED_NPM_NODE_VERSION_OPTION)
+            let mut candidate = if let Some(selector) =
+                selector.filter(|tv| tv.options.contains_key(LOCKED_NPM_NODE_VERSION_OPTION))
             {
                 selector.clone()
             } else {
@@ -2841,6 +2871,26 @@ scope = "project"
         tool.options
             .insert(LOCKED_NPM_LOCKFILE_OPTION.into(), lockfile.into());
         tool
+    }
+
+    #[test]
+    fn isolated_uninstall_only_checks_matching_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = offline_test_ctx(temp.path());
+        let backend = NpmPackageBackend::from_id("npm:prettier").unwrap();
+        let lockfile = npm_test_lockfile(backend.package(), "1.0.0", "sha512-fixture-integrity");
+        let old = locked_version(backend.id(), backend.package(), "1.0.0", &lockfile);
+        let selected = npm_test_version(&backend, "1.1.0");
+        for version in [&old, &selected] {
+            write_scope_fixture(&backend, &ctx, version, ToolScope::Project, "prettier");
+        }
+        for spec in ["1.1.0", "=1.1.0", "1.1"] {
+            let candidates = backend
+                .isolated_uninstall_candidates(&ctx, None, &VersionSpec::parse(spec))
+                .unwrap();
+            assert_eq!(candidates.len(), 1, "{spec}");
+            assert_eq!(candidates[0].version, "1.1.0");
+        }
     }
 
     #[test]

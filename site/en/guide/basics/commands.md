@@ -121,9 +121,10 @@ resolving to it; linked registrations keep their separate identity and are
 never removed as a side effect. A script that verifies the target before removal should pass the
 actual toolchain name to both `where` and `uninstall`, rather than using
 `rust@latest`. It asks for confirmation, so pass
-`--yes` in automation. When a regular dynamic tool is removed, osdk also removes
-any user-global pin and user lock entry that still select that version; project
-configuration and project locks are unchanged. Newly unreferenced CAS objects
+`--yes` in automation. Plain npm tool removal keeps the global selection and
+only removes an [isolated copy](../tools/npm). For other dynamic tools, osdk
+also clears the user pin and user lock entry if they select that version.
+Project configuration and project locks are unchanged. Newly unreferenced CAS objects
 are collected afterward. When a configured tool is not installed, shell
 activation does not silently use a same-named command from the system PATH: the
 prompt hook activates the other installed tools and prints, once above the prompt,

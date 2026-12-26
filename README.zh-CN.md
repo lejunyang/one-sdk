@@ -453,11 +453,10 @@ npm shim 会读取用户 npmrc 中的 `global=true`。需要在项目内安装�
 `-o allow_builds=true` 等 osdk 选项。osdk 不修改 npmrc、不自动放行或运行脚本，
 也不改变被包装命令的退出码。详见[全局安装脚本被拦时](site/guide/tools/npm.md#全局安装脚本被拦时)。
 
-`where --global` 与 `uninstall --global` 会显式操作配置精确匹配的用户级 npm 安装；不带
-该标志时继续保持原有项目/隔离行为。卸载只删除选中的身份根，同一包版本的其他身份仍然
-保留。全局卸载还会同步删除对应的用户配置、锁条目，以及不再有其他 owner 的 shim。
-项目自身包管理器维护的 npm 依赖及其 `.osdk/npm-bin` 筛选 generation 与这些 osdk 自有
-安装根保持独立。
+`osdk uninstall npm:prettier@3.6.2` 只删除隔离副本，保留全局命令、用户配置和用户锁文件。
+同版本匹配多份时可指定安装器，例如 `osdk uninstall 'npm:prettier[installer=npm]@3.6.2'`。
+查询或删除全局安装用 `where --global` 或 `uninstall --global`。全局卸载还会清理对应的配置、
+锁条目和不再有其他工具使用的 shim。项目依赖仍由项目包管理器维护。
 
 指南：[npm 开发工具](site/guide/tools/npm.md)
 

@@ -292,10 +292,16 @@ osdk --yes uninstall --global npm:prettier@3.6.2
 osdk reshim
 ```
 
-普通 `where` 按显式/当前配置作用域解析，没有作用域信号时保留 isolated-first 兼容行为；
-在该作用域内，两条命令都会选择配置精确匹配的安装身份。普通 `uninstall` 只删除该隔离
-身份，不改用户级的选择和命令；只有全局安装时它会报错，提示加 `--global`。`--global` 则操作匹配的用户级身份；同一包版本的其他身份仍然保留。加入真实项目的
-包仍由项目及其包管理器所有。激活命令来自筛选 generation，其中的 launcher
+普通 `where` 按配置的作用域查找，没有指定作用域时优先找隔离安装。
+普通 `uninstall` 只删除隔离副本，全局安装器设置不参与选择。
+如果只装了全局副本，osdk 会保留它并提示使用 `--global`。
+
+项目声明和显式选项会限定要删除的副本。两者都没有时，osdk 会检查指定版本的所有有效隔离副本。
+如果仍有多份匹配，命令会报错并全部保留。例如，用
+`osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'` 删除记录了 npm 安装器的副本，
+用 `[installer=auto]` 选择使用默认安装器设置的副本。
+
+`--global` 只操作匹配的全局副本。加入真实项目的包仍由项目及其包管理器所有。激活命令来自筛选 generation，其中的 launcher
 指向 `node_modules/<package>` 下已配置包通过校验的声明文件。
 `osdk list-remote npm:prettier [FILTER]` 可列出 Registry 中的稳定版本。
 

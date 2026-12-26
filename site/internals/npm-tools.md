@@ -275,8 +275,12 @@ canonical target 必须仍在根内；缺失 bin、重复名称、路径穿越�
 不跟随符号链接，并对深度、数量和文件大小设限。
 
 动态安装根位于 backend 与精确版本之下，并带身份指纹；隔离与全局 npm 仍属于不同
-namespace。因此，同一 scope 中相同 backend/version 的多个身份可以共存。复用及 lifecycle
-命令会先派生精确身份，绝不会把另一个 fingerprint 当作版本兼容回退。
+namespace。因此，同一作用域内相同的包和版本可以有多个安装身份。
+
+普通 npm 卸载先按请求的版本筛选隔离安装，保留选中项目声明和命令行显式指定的选项。
+两者都没有时，按每份清单里的完整身份校验，包括 Node 依赖和 registry。
+选定版本仍有多个身份时拒绝删除，全局选项不参与筛选。
+判断是否只有全局安装时，分别检查两个作用域。
 
 `.osdk-tool.json` 只作为遗留状态识别 metadata。其旧 schema 1 与 schema 2 都不能授权复用、
 activation、shim 执行、`where`、uninstall 或 `reshim`；这些动态 inventory schema 之间没有
