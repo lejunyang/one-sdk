@@ -39,6 +39,8 @@ skipped entry does not affect the positions of restored entries. The displacemen
 record is replaced or cleared with its owning segment. When `osdk exec` and tasks rebuild a child's PATH, they
 pass along a record for the newly prepended segment. Descendants can then
 remove that segment while keeping entries already restored to inherited PATH.
+An explicit task `env` PATH replaces that path for shell, argv and Lua steps.
+Their children carry no insertion record for the outer or current project.
 
 Only entries actually displaced during Zsh activation get a displacement
 record. Manual deletions and later Zsh deduplication can produce the same

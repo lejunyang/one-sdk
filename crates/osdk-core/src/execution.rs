@@ -157,6 +157,13 @@ pub fn apply_path_record(command: &mut std::process::Command, path: &OsStr, pref
 }
 
 pub(crate) fn clear_mapped_path_record(env: &mut std::collections::BTreeMap<String, String>) {
+    #[cfg(windows)]
+    env.retain(|name, _| {
+        !PATH_RECORD_VARS
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case(name))
+    });
+    #[cfg(not(windows))]
     for key in PATH_RECORD_VARS {
         env.remove(key);
     }

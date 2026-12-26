@@ -142,7 +142,7 @@ PATH、timeout 和进程树终止语义。
 - `move(src, dst)`：创建目标父目录后原生 rename；源/目标需在同一文件系统。
 - `remove(p)`：删除文件/符号链接/整棵目录；不存在返回 false。
 - `glob(pattern)`：pattern 相对任务 `dir`，返回排序后的绝对路径数组；拒绝绝对 pattern。
-- `which(program)` / `osdk.which(program)`：按任务 PATH 查可执行文件，缺失返回 nil。
+- `which(program)` / `osdk.which(program)`：按任务 PATH 查可执行文件，缺失返回 nil。任务自己的 `env.PATH` 会整体替换项目路径，在 Windows 上也可写成 `env.Path`。
 
 除 `join`、`parent`、`basename`、`extension` 这类纯词法函数外，相对路径统一从任务
 `dir` 解析。目录符号链接在 Windows 上受宿主权限限制。

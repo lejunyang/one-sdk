@@ -1923,6 +1923,84 @@ assert(exec { command = command, env = custom }.stdout:find("[user-value][custom
     assert!(out.status.success(), "{out:?}");
 }
 
+#[cfg(feature = "scripts")]
+#[test]
+fn task_environment_lua_path_override_replaces_the_managed_prefix() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let custom = root.join("custom tools");
+    std::fs::create_dir(&custom).unwrap();
+    let tool = format!("fixture-tool{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(unix)]
+    write_executable(&custom.join(&tool), "#!/bin/sh\nexit 0\n");
+    #[cfg(windows)]
+    std::fs::write(custom.join(&tool), "fixture").unwrap();
+
+    let install = root.join("installs").join("node").join("22.0.0");
+    let bin = if cfg!(windows) {
+        install.clone()
+    } else {
+        install.join("bin")
+    };
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    let (_, _, host) = print_variable_command("PATH");
+    let custom_path =
+        std::env::join_paths(std::iter::once(custom).chain(std::env::split_paths(&host[0].1)))
+            .unwrap();
+    let path_key = if cfg!(windows) { "Path" } else { "PATH" };
+    let ordinary_key = if cfg!(windows) { "OTHER" } else { "Path" };
+    let record = if cfg!(windows) {
+        "Osdk_Added_Path"
+    } else {
+        "OSDK_ADDED_PATH"
+    };
+    std::fs::write(
+        root.join("osdk.toml"),
+        format!(
+            r#"
+[tools]
+node = "22.0.0"
+[tasks.control]
+env = {{ {ordinary_key} = "ordinary" }}
+lua = '''
+assert(env("OSDK_ADDED_PATH") == env("EXPECTED_BIN"))
+assert(env("PATH"):find(env("EXPECTED_BIN"), 1, true) == 1)
+assert(which("{tool}") == nil)
+'''
+[tasks.custom]
+env = {{ {path_key} = {custom_path:?}, {record} = "stale" }}
+lua = '''
+local expected = env("EXPECTED_PATH")
+assert(env("PATH") == expected, env("PATH"))
+assert(os.getenv("{path_key}") == expected)
+assert(which("{tool}"))
+assert(env("OSDK_ADDED_PATH") == nil)
+assert(os.getenv("OSDK_ADDED_PATH_MATCH") == nil)
+local show = platform.windows and "echo [%PATH%] & if defined OSDK_ADDED_PATH echo leaked"
+  or 'echo "[$PATH]"; if test -n "$OSDK_ADDED_PATH"; then echo leaked; fi'
+local out = exec {{ command = show, check = true }}.stdout
+assert(out:find("[" .. expected .. "]", 1, true) and not out:find("leaked"), out)
+'''
+"#
+        ),
+    )
+    .unwrap();
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        ("OSDK_ADDED_PATH", "outer"),
+        ("OSDK_ADDED_PATH_MATCH", "1/1"),
+        ("EXPECTED_BIN", bin.to_str().unwrap()),
+        ("EXPECTED_PATH", custom_path.to_str().unwrap()),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    for name in ["control", "custom"] {
+        let out =
+            run_isolated_in_with_env(root, root, &["--offline", "run", "--no-deps", name], &vars);
+        assert!(out.status.success(), "{name}: {out:?}");
+    }
+}
+
 /// A task gets the directory's activation on top of the PATH it was given --
 /// without the entries an outer activation added. Started from a shell whose
 /// hook had activated something else, those entries used to stay in the

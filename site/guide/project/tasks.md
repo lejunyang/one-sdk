@@ -712,7 +712,8 @@ osdk 同时设置三个变量：
 前者的作用是让 profile 里的 osdk 激活钩子识别出「环境已经准备好了」，
 不再叠加第二次激活。
 
-任务自己的 `env` 优先级最高，可以覆盖上面任何一项：
+任务自己的 `env` 可以覆盖项目注入的变量。显式设置 `PATH` 后，shell、argv 和 Lua
+都使用这份完整路径，osdk 不再前置工具目录。Windows 上 `Path` 与 `PATH` 等效。
 
 ```toml
 [tasks.test]

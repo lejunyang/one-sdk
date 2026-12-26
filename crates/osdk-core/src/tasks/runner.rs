@@ -493,16 +493,28 @@ impl TaskEnv {
         RestoredEnv(edits)
     }
 
+    /// Shell, argv and Lua must agree on both the value and the part osdk
+    /// owns. A task-supplied PATH belongs entirely to the task.
     fn path(
         &self,
         ambient: &str,
-    ) -> std::result::Result<std::ffi::OsString, std::env::JoinPathsError> {
-        std::env::join_paths(
+        task: Option<&TaskDef>,
+    ) -> std::result::Result<(std::ffi::OsString, usize), std::env::JoinPathsError> {
+        if let Some((_, value)) = task.and_then(|def| {
+            def.env
+                .iter()
+                .rev()
+                .find(|(key, _)| super::is_path_key(key))
+        }) {
+            return Ok((value.into(), 0));
+        }
+        let path = std::env::join_paths(
             self.path_prepend
                 .iter()
                 .cloned()
                 .chain(std::env::split_paths(ambient)),
-        )
+        )?;
+        Ok((path, self.path_prepend.len()))
     }
 
     /// Apply this environment plus the task's own vars to a command.
@@ -521,21 +533,11 @@ impl TaskEnv {
         for (key, value) in &self.set_vars {
             command.env(key, value);
         }
-        // Set even with nothing to prepend: `current_path` is the inherited
-        // PATH without an outer activation's entries, which the child would
-        // otherwise inherit.
-        let path = self.path(current_path);
-        if let Ok(path) = &path {
-            command.env("PATH", path);
-        }
-        for (key, value) in &task.env {
-            command.env(key, value);
-        }
-        let custom_path = task.env.keys().any(|key| super::is_path_key(key));
-        if custom_path {
-            crate::execution::clear_path_record(command);
-        } else if let Ok(path) = path {
-            crate::execution::apply_path_record(command, &path, self.path_prepend.len());
+        command.envs(&task.env);
+        // Even with no prefix, the ambient path excludes any outer activation.
+        if let Ok((path, prefix_len)) = self.path(current_path, Some(task)) {
+            command.env("PATH", &path);
+            crate::execution::apply_path_record(command, &path, prefix_len);
         }
         command.env(TASK_MARKER, "1");
         command.env(TASK_NAME_VAR, name);
@@ -667,12 +669,10 @@ impl Spawner for ProcessSpawner {
         }
         let arguments = self.arguments_for(task).cloned().unwrap_or_default();
         env.extend(arguments.env_vars());
-        if let Ok(path) = self.env.path(&self.base_path) {
-            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        if let Ok((path, prefix_len)) = self.env.path(&self.base_path, self.defs.get(task)) {
+            super::set_script_env(&mut env, "PATH".into(), path.to_string_lossy().into_owned());
             crate::execution::clear_mapped_path_record(&mut env);
-            if let Some(record) =
-                crate::execution::path_prefix_record(&path, self.env.path_prepend.len())
-            {
+            if let Some(record) = crate::execution::path_prefix_record(&path, prefix_len) {
                 env.extend(
                     record
                         .into_iter()

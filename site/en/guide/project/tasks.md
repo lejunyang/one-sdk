@@ -807,7 +807,9 @@ osdk also sets three variables:
 The first exists so an osdk activation hook in a shell profile can tell that the
 environment is already prepared and skip layering a second activation on top.
 
-A task's own `env` wins over all of the above:
+A task's own `env` overrides project variables. If it sets `PATH`, shell, argv
+and Lua steps use that path as supplied, without any tool directories prepended.
+On Windows, `Path` and `PATH` are equivalent.
 
 ```toml
 [tasks.test]
