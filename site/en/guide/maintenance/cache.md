@@ -30,7 +30,7 @@ If a later stage fails, `cache clean` reports which earlier stages completed.
 
 Logical bytes add up the file lengths. Other hardlinks can reduce the disk space recovered. After confirmation, `osdk prune` scans again so that references added since the preview are protected.
 
-`osdk prune` leaves temporary and unrelated files alone. A scan error, corrupt manifest or overlap between the store and a manifest root stops cleanup before deletion. Wait for installations and model publication to finish before pruning.
+`osdk prune` leaves temporary and unrelated files alone. A scan error, corrupt manifest, link that could hide a manifest or overlap between the store and a manifest root stops cleanup before deletion. Wait for installations and model publication to finish before pruning.
 
 For uv cache cleanup, managed uv 0.13.1 or later waits for uv installs using the same cache.
 If managed uv is unavailable or is between 0.8.19 and 0.13.0, `cache clean` tries to acquire uv's cache lock first.

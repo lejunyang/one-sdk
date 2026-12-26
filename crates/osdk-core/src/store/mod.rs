@@ -546,6 +546,72 @@ mod tests {
     }
 
     #[test]
+    fn gc_distinguishes_missing_roots_from_unresolved_ancestors_and_overlap() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let hash = "ab".repeat(32);
+        write(&cas.object_path(&hash), b"keep");
+        assert!(cas.gc_roots(&[]).is_err());
+        assert!(cas.gc(Path::new("")).is_err());
+        assert!(cas.gc(&cas.root().join("missing")).is_err());
+        #[cfg(unix)]
+        {
+            let alias = td.path().join("alias");
+            std::os::unix::fs::symlink(td.path().join("gone"), &alias).unwrap();
+            assert!(cas.gc(&alias.join("models")).is_err());
+            assert!(cas.gc(&td.path().join("missing/../models")).is_err());
+        }
+        assert!(cas.has_object(&hash));
+        assert_eq!(cas.gc(&td.path().join("new/models")).unwrap(), (1, 4));
+    }
+
+    #[test]
+    fn gc_rejects_links_that_can_hide_manifests() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let hash = "ab".repeat(32);
+        write(&cas.object_path(&hash), b"keep");
+        let external = td.path().join("external");
+        create_dir_all(&external).unwrap();
+        for root in ["models", "installs", "skills"] {
+            let path = td.path().join(root);
+            create_dir_all(&path).unwrap();
+            dirlink::create(&external, &path.join("demo")).unwrap();
+            assert!(cas.gc(&path).is_err());
+            assert!(cas.has_object(&hash));
+        }
+    }
+
+    #[test]
+    fn gc_accepts_projections_back_into_the_same_install_tree() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let installs = td.path().join("installs");
+        let target = installs.join("android-platform-tools/1");
+        let projection = installs.join("android-sdk/platform-tools");
+        create_dir_all(&target).unwrap();
+        create_dir_all(projection.parent().unwrap()).unwrap();
+        dirlink::create(&target, &projection).unwrap();
+        assert_eq!(cas.gc(&installs).unwrap(), (0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_preserves_cas_links_after_a_native_manifest_refresh() {
+        let td = tempfile::tempdir().unwrap();
+        let cas = Cas::new(td.path().join("store"));
+        let extracted = td.path().join("extracted");
+        let installs = td.path().join("installs");
+        let dest = installs.join("demo/1");
+        write(&extracted.join("tool"), b"keep");
+        cas.ingest_tree(&extracted, &dest, "demo", "1", LinkMode::Symlink)
+            .unwrap();
+        Manifest::record_tree(&dest, "demo", "1").unwrap();
+        assert_eq!(cas.gc(&installs).unwrap(), (0, 0));
+        assert_eq!(std::fs::read(dest.join("tool")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn gc_does_not_follow_linked_roots_or_shards() {
         let td = tempfile::tempdir().unwrap();
         let cas = Cas::new(td.path().join("store"));

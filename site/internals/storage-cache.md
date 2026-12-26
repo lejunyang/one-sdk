@@ -118,6 +118,8 @@ uv 0.8.19 起在安装时持有 `<cache>/pkg/uv/.lock` 的共享锁。原生 `ca
 
 `Cas::gc_roots` 扫描 SDK 安装、模型快照和暂存技能下的 `.osdk-manifest.json`，另读取 `models/<名称>/snapshots/<快照>/.osdk-model.json`。其他位置的同名模型文件作为普通内容处理。遇到清单损坏、哈希格式错误、根目录或清单是链接、存储目录与清单目录重叠或遍历出错时，扫描会在删除前停止。
 
+首次运行时允许根目录尚未创建。检查目录重叠时会解析已存在的祖先，遇到断链或无法解析的 `..` 则停止。扫描不跟随链接。允许清单目录内的链接、指回同一棵树的投影和模型的 `current` 别名。其他链接可能隐藏清单，会使回收停止。符号链接目标末尾符合 CAS 布局时，相应哈希也受保护。
+
 只有 `<store>/<aa>/<bb>/<hash>` 下的普通文件才可能被回收。文件名必须是 64 位小写十六进制哈希，前四位与两级目录名 `aabb` 一致。GC 跳过链接、临时文件（包括 `.tmp` 和 `.tmp-<pid>`）及其他路径。扫描核对文件名和引用，不重新计算文件内容的哈希。
 
 `osdk prune`、SDK `uninstall` 后和 `model remove` 后都会直接调用该函数。`uninstall` 先删除安装目录，之后才 GC；model remove 同理。当前实现**没有 claim/lease 机制，也没有获取全局 GC 锁**。尽管 [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 的模块注释提到 guard store GC，实际 GC 调用点没有使用 `FileLock`。因此不能宣称 claim GC 是全局串行的，也不能宣称 GC 与正在进行的不同版本安装/模型发布互斥。

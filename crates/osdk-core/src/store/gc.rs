@@ -41,24 +41,25 @@ impl Cas {
     /// Inspect the same objects as `gc_roots` without changing any files.
     /// Execution always rescans rather than accepting a stale preview.
     pub fn gc_candidates(&self, roots: &[&Path]) -> Result<Vec<GcCandidate>> {
-        let store = real_root(&self.root)?;
+        if roots.is_empty() {
+            return Err(Error::other("refusing store GC: no manifest roots"));
+        }
+        let (store, exists) = real_root(&self.root)?;
         let mut live = HashSet::new();
         for root in roots {
-            let Some(root) = real_root(root)? else {
-                continue;
-            };
-            if let Some(store) = &store {
-                if store.starts_with(&root) || root.starts_with(store) {
-                    return Err(Error::other(
-                        "refusing store GC: store and manifest roots overlap",
-                    ));
-                }
+            let (root, present) = real_root(root)?;
+            if store.starts_with(&root) || root.starts_with(&store) {
+                return Err(Error::other(
+                    "refusing store GC: store and manifest roots overlap",
+                ));
             }
-            mark(&root, &mut live)?;
+            if present {
+                mark(&root, &mut live)?;
+            }
         }
 
         let mut objects = Vec::new();
-        if let Some(store) = store {
+        if exists {
             let cas = Cas::new(store);
             let mut walk = WalkDir::new(cas.root())
                 .follow_root_links(false)
@@ -102,23 +103,50 @@ fn scan_error<T>(_: T) -> Error {
     Error::other("refusing store GC: cannot scan a store or manifest directory")
 }
 
-fn real_root(path: &Path) -> Result<Option<PathBuf>> {
-    // A trailing separator can cause symlink_metadata to follow a link.
+// A missing leaf is normal on a fresh machine. Resolve its existing parent
+// before comparing roots. A broken ancestor or unresolved `..` must not turn
+// an inaccessible reference tree into an empty one.
+fn real_root(path: &Path) -> Result<(PathBuf, bool)> {
+    let path = std::path::absolute(path).map_err(scan_error)?;
+    // Drop trailing separators so symlink_metadata inspects the root itself.
     let path: PathBuf = path.components().collect();
-    match path.symlink_metadata() {
-        Ok(meta) if meta.is_dir() && !dirlink::is_link(&meta) => {
-            fs::canonicalize(path).map(Some).map_err(scan_error)
+    for ancestor in path.ancestors() {
+        let exists = ancestor == path;
+        match ancestor.symlink_metadata() {
+            Ok(meta) if exists && dirlink::is_link(&meta) => break,
+            Ok(_) => {
+                let resolved = fs::canonicalize(ancestor).map_err(scan_error)?;
+                if !resolved.metadata().map_err(scan_error)?.is_dir() {
+                    break;
+                }
+                let suffix = path.strip_prefix(ancestor).map_err(scan_error)?;
+                return Ok((resolved.join(suffix), exists));
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && ancestor.file_name().is_some() => {}
+            Err(error) => return Err(scan_error(error)),
         }
-        Ok(_) => Err(Error::other(
-            "refusing store GC: expected a real directory root",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(scan_error(error)),
+    }
+    Err(Error::other(
+        "refusing store GC: expected a real directory root",
+    ))
+}
+
+// A native manifest refresh may record a symlink instead of its original
+// hash. Protect the target by its CAS suffix, without following the link.
+fn mark_link_target(target: &Path, live: &mut HashSet<String>) {
+    if let Some(hash) = target.file_name().and_then(|name| name.to_str()) {
+        if lower_hex(hash, 64) && target.ends_with(Cas::new("").object_path(hash)) {
+            live.insert(hash.to_string());
+        }
     }
 }
 
 fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
     let corrupt = || Error::other("refusing store GC: unreadable or corrupt manifest");
+    let mut owners = HashSet::new();
+    let mut link_parents = HashSet::new();
     let mut walk = WalkDir::new(root).follow_root_links(false).into_iter();
     while let Some(entry) = walk.next() {
         let entry = entry.map_err(scan_error)?;
@@ -135,10 +163,30 @@ fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
                 .is_some_and(|path| path.ends_with("snapshots"));
         if name != manifest::MANIFEST_FILE && !model_manifest {
             // A junction on Windows need not have a symlink file type.
-            if entry.file_type().is_dir()
-                && dirlink::is_link(&entry.metadata().map_err(scan_error)?)
+            let ty = entry.file_type();
+            if ty.is_symlink()
+                || (ty.is_dir() && dirlink::is_link(&entry.metadata().map_err(scan_error)?))
             {
-                walk.skip_current_dir();
+                if ty.is_dir() {
+                    walk.skip_current_dir();
+                }
+                if root.ends_with("models") && entry.depth() == 2 && name == "current" {
+                    continue;
+                }
+                let path = entry.path();
+                let parent = path.parent().ok_or_else(corrupt)?;
+                let target = fs::read_link(path).map_err(scan_error)?;
+                mark_link_target(&target, live);
+                // Internal aliases (e.g. the Android SDK projection) point
+                // back into the tree already being scanned.
+                let target = parent.join(target);
+                if !dunce::simplified(&target).starts_with(dunce::simplified(root))
+                    || target
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)
+                {
+                    link_parents.insert(parent.to_path_buf());
+                }
             }
             continue;
         }
@@ -153,8 +201,9 @@ fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
             live.insert(hash.to_owned());
             Ok(())
         };
+        let install = entry.path().parent().ok_or_else(corrupt)?;
+        owners.insert(install.to_path_buf());
         if name == manifest::MANIFEST_FILE {
-            let install = entry.path().parent().ok_or_else(corrupt)?;
             let manifest = Manifest::load(install).map_err(|_| corrupt())?;
             for hash in manifest.referenced_hashes() {
                 record(hash)?;
@@ -165,6 +214,15 @@ fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
             for file in model.files {
                 record(&file.cas_hash)?;
             }
+        }
+    }
+    // Order on disk is arbitrary. Only after all manifests are known can
+    // we distinguish payload links from a link hiding an entire install.
+    for parent in link_parents {
+        if !parent.ancestors().any(|dir| owners.contains(dir)) {
+            return Err(Error::other(
+                "refusing store GC: a link may hide a manifest",
+            ));
         }
     }
     Ok(())
