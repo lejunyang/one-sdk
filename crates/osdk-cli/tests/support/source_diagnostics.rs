@@ -200,6 +200,34 @@ fn current_and_where_look_up_an_abbreviated_rust_toolchain_only_once() {
 }
 
 #[test]
+fn source_diagnostics_reports_bad_sdkman_java_without_its_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join(".sdkmanrc"),
+        "java=https://private-marker.example.test/jdk\n",
+    )
+    .unwrap();
+    let (json, report) = diagnose(root, "java");
+    assert_eq!(report["resolution_status"], "error");
+    assert_eq!(report["inventory_complete"], false);
+    assert!(report["selected"].is_null());
+    let text = run_isolated(root, &["--lang", "zh", "current", "java", "--sources"]);
+    for out in [json, text] {
+        assert!(!out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(!stdout.contains("private-marker"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
+        assert!(stdout.contains(".sdkmanrc#java (unsupported SDKMAN identifier)"));
+    }
+    std::fs::write(root.join(".sdkmanrc"), "java=21.0.2-tem\n").unwrap();
+    let (out, report) = diagnose(root, "java");
+    assert!(out.status.success());
+    assert_eq!(report["resolution_status"], "selected");
+    assert_eq!(report["selected"]["value"], "[opaque selector]");
+}
+
+#[test]
 fn source_diagnostics_separates_capabilities_files_and_evidence() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

@@ -48,5 +48,5 @@ JSON 为单个 `schema_version=1` 对象，包含 tool/project/configured_order/
 tool_conflicts/inventory_complete/sources/evidence/selected/resolution_status/error/notes。
 已知解析/探测失败输出报告并非零退出；无效配置或未知 backend 可在报告建立前失败，只有
 stderr。清单不完整时 unknown 不能当作 missing，退出码零也不保证严格 system 验证完成。
-`selected.value` 和 `evidence[].reason` 中的不透明选择器均脱敏，包括锁定前后的值。报告不输出环境变量值。显式 CLI 请求、动态包 receipt 和锁回放不由此诊断模拟。
+`selected.value` 和 `evidence[].reason` 中的不透明选择器均脱敏，包括锁定前后的值。报告不输出环境变量值。`.sdkmanrc` 中不支持的 Java 标识符只报告字段和错误原因，不回显原值。显式 CLI 请求、动态包 receipt 和锁回放不由此诊断模拟。
 `config get precedence.tool_order` 尚不支持；直接编辑 TOML。
