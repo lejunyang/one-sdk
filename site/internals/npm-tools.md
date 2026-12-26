@@ -262,6 +262,10 @@ native lock 的 format/SHA-256 是否满足 owner 的格式约束。主 lock 不
 graph 内容会作为兼容输入注入 backend。只有在后续成功写入主 lock 时，条目才迁移成
 lock schema 4 metadata-only 形式；原有 sidecar 文件不会被自动删除。
 
+安装清单只保存冻结依赖图的摘要。查询本地安装时，osdk 会读取安装目录里的 `package-lock.json`，
+将 SHA-256 同时与安装回执和安装身份中的摘要比对。修改锁文件后即使同步改了回执，也无法通过校验。
+重放原项目锁时，仍须完整校验上述 sidecar。
+
 ## 隔离/全局安装身份、shim 与冲突拒绝
 
 隔离安装会扫描合成项目完整的 `node_modules/.bin`，因此记录的 bin 可能来自根包或传递

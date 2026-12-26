@@ -400,6 +400,10 @@ lock 身份。
 项目工作流应同时提交 `package.json`、原生项目 lock、`osdk.toml` 与 `osdk.lock`。旧 lock
 schema 2 graph sidecar 仍可兼容读取，但当前 lock schema 4 不再创建新 sidecar，也不嵌入
 它的 payload。
+
+对于用 schema 2 锁文件装好的隔离副本，`list`、`where` 和 `uninstall` 会核对安装目录中
+`package-lock.json` 的原始摘要。文件缺失或内容变化时，这些命令会排除该副本。
+
 这里的 lock schema 与 `.osdk-install.json` schema 1 相互独立：安装身份决定本地存储与
 lifecycle 操作，`osdk.lock` schema 4 保存与 schema 3 兼容的 npm 选项与重放 metadata；
 `.osdk-tool.json` 只用于

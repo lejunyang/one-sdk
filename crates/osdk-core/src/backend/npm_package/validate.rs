@@ -225,7 +225,7 @@ pub(crate) fn validate_isolated_install_evidence(
     version: &str,
     build_policy: &BuildPolicy,
     receipt: &NpmInstallReceipt,
-    locked_graph: Option<&LockedNpmGraph<'_>>,
+    identity_digest: Option<&str>,
 ) -> Result<bool> {
     // Isolated installs are assembled in a synthetic project and record their
     // graph digest instead of a native lock, so a receipt carrying native-lock
@@ -252,16 +252,7 @@ pub(crate) fn validate_isolated_install_evidence(
     {
         return Ok(false);
     }
-    if let Some(locked_graph) = locked_graph {
-        let expected = pipeline::verify::hash_bytes(
-            locked_graph.lockfile.as_bytes(),
-            pipeline::HashAlgo::Sha256,
-        );
-        if graph.sha256 != expected {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(identity_digest.is_none_or(|digest| graph.sha256 == digest))
 }
 
 pub(crate) fn validate_global_install_evidence(

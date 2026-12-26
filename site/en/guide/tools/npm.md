@@ -506,6 +506,11 @@ Commit `package.json`, the native project lock, `osdk.toml`, and `osdk.lock` for
 a project workflow. Legacy lock-schema-2 graph sidecars remain readable for
 compatibility, but current lock-schema-4 writes do not create a new sidecar or
 embed its payload.
+
+For an isolated copy installed from a schema 2 lock, `list`, `where` and
+`uninstall` check the installed `package-lock.json` against its original
+digest. A missing or modified lock makes that copy ineligible.
+
 This lock schema is independent of `.osdk-install.json` schema 1: the install
 identity selects local storage and lifecycle operations, while `osdk.lock` schema
 4 records the schema-3-compatible npm options and replay metadata. `.osdk-tool.json` is legacy detection

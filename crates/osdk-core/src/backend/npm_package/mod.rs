@@ -634,14 +634,33 @@ impl NpmPackageBackend {
             return Ok(false);
         }
         match scope {
-            ToolScope::Project => validate_isolated_install_evidence(
-                root,
-                &self.package,
-                &tv.version,
-                &Self::build_policy(tv)?,
-                &receipt,
-                self.locked_graph(tv)?.as_ref(),
-            ),
+            ToolScope::Project => {
+                // Inventory retains the schema-2 graph digest in the install
+                // identity, without the original sidecar. A replay request
+                // carrying any payload metadata must still validate it in full.
+                if [
+                    LOCKED_NPM_PACKAGE_OPTION,
+                    LOCKED_NPM_LOCK_FORMAT_OPTION,
+                    LOCKED_NPM_LOCKFILE_OPTION,
+                ]
+                .iter()
+                .any(|key| tv.options.contains_key(*key))
+                {
+                    self.locked_graph(tv)?;
+                }
+                validate_isolated_install_evidence(
+                    root,
+                    &self.package,
+                    &tv.version,
+                    &Self::build_policy(tv)?,
+                    &receipt,
+                    manifest
+                        .identity
+                        .materials
+                        .get("lock-graph-sha256")
+                        .map(String::as_str),
+                )
+            }
             ToolScope::Global => {
                 validate_global_install_evidence(root, &self.package, &tv.version, &receipt)
             }
@@ -2891,6 +2910,54 @@ scope = "project"
             assert_eq!(candidates.len(), 1, "{spec}");
             assert_eq!(candidates[0].version, "1.1.0");
         }
+    }
+
+    #[test]
+    fn inventory_checks_the_installed_schema_two_graph_against_its_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = offline_test_ctx(temp.path());
+        let backend = NpmPackageBackend::from_id("npm:prettier").unwrap();
+        let lockfile = npm_test_lockfile(backend.package(), "1.0.0", "sha512-fixture-integrity");
+        let version = locked_version(backend.id(), backend.package(), "1.0.0", &lockfile);
+        let root = write_scope_fixture(&backend, &ctx, &version, ToolScope::Project, "prettier");
+        let lock = root.join(PROJECT_DIR).join(NPM_LOCKFILE_NAME);
+        let candidates = || {
+            backend
+                .isolated_uninstall_candidates(&ctx, None, &VersionSpec::parse("1"))
+                .unwrap()
+        };
+
+        assert_eq!(backend.list_installed(&ctx).unwrap(), ["1.0.0"]);
+        let installed = candidates();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(
+            backend.where_install_root_for(&ctx, &installed[0]).unwrap(),
+            Some(root.clone())
+        );
+        let mut partial = version.clone();
+        partial.options.remove(LOCKED_NPM_LOCKFILE_OPTION);
+        assert!(backend
+            .validate_completed_install(&ctx, &partial, ToolScope::Project, &root)
+            .is_err());
+
+        // Even a receipt updated to agree with an edited graph cannot replace
+        // the original graph hash in the identity-addressed install root.
+        let receipt = load_npm_receipt(&root).unwrap();
+        let mut changed = receipt.clone();
+        std::fs::write(&lock, format!("{lockfile}\n")).unwrap();
+        changed.graph_sha256 =
+            Some(pipeline::verify::hash_file(&lock, pipeline::HashAlgo::Sha256).unwrap());
+        write_npm_receipt(&root, &changed).unwrap();
+        assert!(candidates().is_empty());
+        write_npm_receipt(&root, &receipt).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        assert!(candidates().is_empty());
+        std::fs::write(&lock, &lockfile).unwrap();
+        assert_eq!(candidates().len(), 1);
+
+        let other = npm_test_version(&backend, "1.0.0");
+        write_scope_fixture(&backend, &ctx, &other, ToolScope::Project, "prettier");
+        assert_eq!(candidates().len(), 2);
     }
 
     #[test]

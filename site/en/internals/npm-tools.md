@@ -351,6 +351,12 @@ its digest. Only after that validation does the graph become a compatibility
 input to the backend. A later successful write migrates the entry to lock schema 4
 metadata only; the existing sidecar file is not deleted automatically.
 
+The installed manifest retains only the frozen graph digest. During local
+inventory checks, osdk reads the installed `package-lock.json` and compares
+its SHA-256 with both the receipt and the digest in the install identity.
+Editing the receipt to agree with a modified lock still fails that check.
+Replaying the original project lock still requires the full sidecar above.
+
 ## Isolated/global install identity, shims, and conflict rejection
 
 For an isolated install, the backend scans the synthetic project's complete
