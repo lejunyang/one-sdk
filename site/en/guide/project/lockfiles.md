@@ -425,6 +425,12 @@ If the same archive tool version is being installed, `osdk lock` leaves
 the existing lockfile intact. Retry after installation finishes. You can
 still pin a version before installing it.
 
+An interrupted fixed archive installation may already have written a new
+receipt. When the version lock and receipt record exist, osdk also requires
+a regular `.osdk-complete` file. If this check fails, the old lockfile stays
+intact. Check for a backup under `.osdk-reinstall-*/previous` in the tool
+directory before reinstalling the version and retrying.
+
 Before writing a lock, osdk checks local download receipts recorded in
 install manifests. A missing, unreadable or changed receipt stops the write
 and leaves the previous lockfile intact. Run `osdk doctor --verify`, reinstall

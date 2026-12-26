@@ -25,6 +25,9 @@ osdk lock cargo:ripgrep@14 -o features=pcre2
 若同一版本的归档工具正在安装，写锁会直接停止并保留原锁文件。等安装结束再重试，
 无需删除锁文件或强制重装。未安装的版本仍可正常锁定。
 
+如果提示无法确认 `.osdk-complete`，先检查固定归档安装是否曾被中断。旧安装可能保留在工具目录的
+`.osdk-reinstall-*/previous` 中。osdk 不会自动恢复备份，不要手工补完成标记。
+
 写锁时如果清单中登记的 `.osdk-artifact.json` 缺失或有改动，osdk 会保留原锁文件。
 先用 `osdk doctor --verify` 确认受影响的版本，运行 `osdk install --force 工具名@版本` 后重试。
 

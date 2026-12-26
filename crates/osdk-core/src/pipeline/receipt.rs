@@ -319,13 +319,34 @@ pub fn checked_artifact_receipt(
             }
         }
     };
-    let receipt = checked_artifact_receipt_at(&dirs.install_path(tool, version));
+    let root = dirs.install_path(tool, version);
+    let receipt = checked(&root);
     // The installer creates its permanent lock before touching the tree.
     // If the very first install started during our read, discard that read.
     if guard.is_none() && path.try_exists().map_err(|error| Error::io(&path, error))? {
         return Err(busy());
     }
-    receipt
+    // An interrupted replacement can leave a valid, newly recorded receipt
+    // before the backend finished. The version lock has been released, but
+    // that candidate must not replace a pin. Legacy untracked receipts and
+    // absent installs keep their existing behavior.
+    let Some(checked) = receipt? else {
+        return Ok(None);
+    };
+    if guard.is_some()
+        && checked.manifest.is_some()
+        && !root
+            .join(super::COMPLETE_MARKER)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && !crate::store::dirlink::is_link(&meta))
+    {
+        return Err(Error::other(crate::t!(
+            "err.install_incomplete",
+            tool = tool,
+            version = version
+        )));
+    }
+    Ok(Some(checked.receipt))
 }
 
 pub(super) fn merge_artifact_evidence(

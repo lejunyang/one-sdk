@@ -2052,6 +2052,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.install_incomplete",
+        (
+            "Cannot confirm that {tool}@{version} finished installing (.osdk-complete). An interrupted replacement can leave the old version under .osdk-reinstall-*/previous. Check there before reinstalling.",
+            "无法确认 {tool}@{version} 已安装完成（.osdk-complete）。若重装中断，旧版本可能保留在 .osdk-reinstall-*/previous 中。请检查备份后再重装。",
+        ),
+    );
+    m.insert(
         "err.invalid_install_lock",
         (
             "The version lock must be a regular file.",

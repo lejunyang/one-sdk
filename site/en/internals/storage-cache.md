@@ -72,6 +72,12 @@ file and moves the verified link aside under the defaults lock. The two
 renames leave a short gap for readers outside the lock. If publication fails,
 the writer tries to restore the link and keeps the backup if restoration fails.
 
+Killing the installer releases its lock without guaranteeing restoration
+of the previous directory. A fixed install with both a version lock file and
+a recorded receipt digest must also have a regular `.osdk-complete` file.
+A link or an unverifiable marker stops lock publication. No backup is
+automatically selected or restored.
+
 For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
 digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
 has no CAS object. In-place manifests can track the same file in `files`.

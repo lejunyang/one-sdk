@@ -7267,6 +7267,26 @@ file_name = "fixture.zip"
     }
     std::fs::write(receipt, original).unwrap();
     assert!(verify().contains("checked 1 install(s), 0 changed"));
+
+    // A killed installer leaves the new receipt and its hash in agreement
+    // but never publishes the completion marker.
+    let marker = install.join(".osdk-complete");
+    std::fs::remove_file(&marker).unwrap();
+    for directory in [false, true] {
+        if directory {
+            std::fs::create_dir(&marker).unwrap();
+        }
+        let failed = run_isolated(root, &["--offline", "lock"]);
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains(".osdk-complete"),
+            "{failed:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), good);
+    }
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    assert!(run_isolated(root, &["--offline", "lock"]).status.success());
 }
 
 #[test]
