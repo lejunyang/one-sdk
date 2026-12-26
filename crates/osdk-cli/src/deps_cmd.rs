@@ -2808,33 +2808,45 @@ fn report_undeclared(cwd: &Path) -> anyhow::Result<()> {
     // `package.json`, so listing one line each would claim four findings where
     // there is one project and make the reader think a choice had been made for
     // them. The choice is theirs, so the candidates are shown as candidates.
-    let mut by_manifest: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    let mut by_manifest: Vec<(&Path, Vec<&DetectedProject>)> = Vec::new();
     for project in &detected {
         match by_manifest
             .iter_mut()
-            .find(|(path, _)| path == &project.manifest)
+            .find(|(path, _)| *path == project.manifest)
         {
             Some((_, providers)) => {
-                if !providers.iter().any(|name| *name == &*project.provider) {
-                    providers.push(&*project.provider);
+                if !providers
+                    .iter()
+                    .any(|other| other.provider == project.provider)
+                {
+                    providers.push(project);
                 }
             }
-            None => by_manifest.push((project.manifest.clone(), vec![&*project.provider])),
+            None => by_manifest.push((&project.manifest, vec![project])),
         }
     }
 
     println!("no `[deps]` section; found manifests osdk could manage:");
-    for (manifest, providers) in &by_manifest {
+    for (manifest, projects) in by_manifest {
+        let providers: Vec<_> = projects.iter().map(|project| &*project.provider).collect();
         println!("  {}", manifest.display());
         println!("    candidates: {}", providers.join(", "));
+        let suggestion = match projects.as_slice() {
+            [first, ..] if first.ecosystem == deps::Ecosystem::Node => {
+                deps::node::suggested_provider(&projects)
+            }
+            [only] => Some(&*only.provider),
+            _ => None,
+        };
+        if let Some(provider) = suggestion {
+            println!(
+                "    {}",
+                osdk_core::t!("msg.deps_suggest_provider", provider = provider)
+            );
+        } else {
+            println!("    {}", osdk_core::t!("msg.deps_check_owner"));
+        }
     }
-    println!();
-    println!("enable one in osdk.toml, for example:");
-    let suggestion = by_manifest
-        .first()
-        .and_then(|(_, providers)| providers.first().copied())
-        .unwrap_or("pnpm");
-    println!("  [deps.{suggestion}]");
     Ok(())
 }
 

@@ -120,13 +120,42 @@ pub fn declared_manager(
     if schema.ecosystem != Ecosystem::Node {
         return Ok(None);
     }
-    let text = std::fs::read_to_string(manifest).map_err(|error| Error::io(manifest, error))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))?;
-    Ok(value
+    Ok(read_manifest(manifest)?
         .get("packageManager")
         .and_then(serde_json::Value::as_str)
         .and_then(DeclaredManager::parse))
+}
+
+fn read_manifest(manifest: &Path) -> Result<serde_json::Value> {
+    let text = std::fs::read_to_string(manifest).map_err(|error| Error::io(manifest, error))?;
+    serde_json::from_str(&text)
+        .map_err(|error| Error::config(format!("{}: {error}", manifest.display())))
+}
+
+/// Discovery accepts bare names and strips integrity suffixes for ownership.
+/// Only suggest a provider when the original field can also select its version.
+/// An unusable hint must never turn the read-only report into an install check.
+pub fn suggested_provider(projects: &[&DetectedProject]) -> Option<&'static str> {
+    let mut locks = projects.iter().filter(|p| p.native_lock.is_some());
+    let lock_owner = locks.next().map(|p| &*p.provider);
+    if locks.next().is_some() {
+        return None;
+    }
+    let value = read_manifest(&projects.first()?.manifest).ok()?;
+    let owner = match value.get("packageManager") {
+        Some(field) => {
+            let (manager, version) = field.as_str()?.split_once('@')?;
+            if !crate::version::resolver::exact_manager_version(version)
+                || lock_owner.is_some_and(|locked| locked != manager)
+            {
+                return None;
+            }
+            manager
+        }
+        None => lock_owner?,
+    };
+    projects.iter().find(|p| p.provider == owner)?;
+    super::provider_schema(owner).map(|schema| schema.id)
 }
 
 /// Yarn's two major lines take different flags for the same intent, and the

@@ -59,16 +59,20 @@ To turn it off for a provider permanently:
 auto = false                # only affects automatic runs; `osdk deps` still does it
 ```
 
-With no `[deps]` section, `osdk deps` only tells you what it found:
+With no `[deps]` section, `osdk deps` lists manifests and candidates without installing dependencies.
+For example, a `package.json` with `"packageManager": "pnpm@10.1.2"` and no conflicting lockfile produces this report.
 
 ```
 no `[deps]` section; found manifests osdk could manage:
   /path/to/project/package.json
     candidates: bun, npm, pnpm, yarn
-
-enable one in osdk.toml, for example:
-  [deps.bun]
+    enable in osdk.toml: [deps.pnpm]
 ```
+
+The report suggests a configuration only for an unambiguous owner. In a Node project, an exact
+`packageManager` declaration or a single native lockfile can establish ownership. An invalid declaration,
+ambiguous ownership or conflicting locks prompt a manual check and still exit successfully.
+After enabling the provider, use `osdk deps --dry-run --explain` to check the plan.
 
 ## Supported providers
 

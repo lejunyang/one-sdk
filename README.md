@@ -633,7 +633,8 @@ osdk deps --no-install-tools
 ```
 
 With no `[deps]` section, `osdk deps` only reports what it found and which
-providers could manage it. It installs nothing.
+providers could manage it. It suggests a configuration when the owner is clear.
+It installs nothing.
 
 Guide: [application dependencies](site/en/guide/project/deps.md)
 

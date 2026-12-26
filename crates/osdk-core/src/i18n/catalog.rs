@@ -2417,6 +2417,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "msg.deps_suggest_provider",
+        (
+            "enable in osdk.toml: [deps.{provider}]",
+            "在 osdk.toml 中启用 [deps.{provider}]",
+        ),
+    );
+    m.insert(
+        "msg.deps_check_owner",
+        (
+            "Check the manifest and native lockfiles before choosing a provider.",
+            "请核对清单和原生锁文件后再选择包管理器。",
+        ),
+    );
+    m.insert(
         "err.deps_unknown_manager",
         (
             "{path}#packageManager names an unsupported package manager",

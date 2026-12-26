@@ -3,6 +3,10 @@
 从项目原生 manifest/lockfile 兑现完整应用依赖闭包；与安装包管理器本身的 `install`
 分开。
 
+没有 `[deps]` 时只列清单和候选，能确认唯一提供者时才建议配置。Node 项目需有精确的
+`packageManager` 声明或唯一的原生锁文件。声明无效或锁有冲突时提示核对，仍成功退出。
+启用提供者后再用 `osdk deps --dry-run --explain` 验证计划。
+
 ```bash
 osdk deps [PROVIDER_OR_ROOTED_ID...] [OPTIONS]
 ```

@@ -240,6 +240,10 @@ fn validate_package_manager_name(manager: &str, source: &Path) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) fn exact_manager_version(version: &str) -> bool {
+    !version.contains('+') && semver::Version::parse(version).is_ok()
+}
+
 fn parse_package_manager_declaration_parts(
     manager: &str,
     version: &str,
@@ -248,7 +252,7 @@ fn parse_package_manager_declaration_parts(
     let manager = manager.trim();
     let version = version.trim();
     validate_package_manager_name(manager, &source)?;
-    if version.contains(['#', '+', '/', '\\']) || semver::Version::parse(version).is_err() {
+    if !exact_manager_version(version) {
         return Err(crate::t!(
             "err.package_manager_version_not_exact",
             path = source.display(),

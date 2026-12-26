@@ -362,7 +362,7 @@ fn collect(
                     if manager == tool {
                         // Validate only this tool's declaration. Another manager's
                         // integrity/URL semantics belong to that manager.
-                        if semver::Version::parse(version).is_err() || version.contains('+') {
+                        if !super::exact_manager_version(version) {
                             return Err(invalid(
                                 &path,
                                 "packageManager (expected exact semver without hash)",

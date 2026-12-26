@@ -14823,6 +14823,7 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
         .filter(|line| line.contains("candidates:"))
         .collect();
     assert_eq!(candidate_lines.len(), 1, "{stdout}");
+    assert!(!stdout.contains("[deps."), "{stdout}");
     assert!(
         candidate_lines[0]
             .trim()
@@ -14836,6 +14837,69 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
         !project.join("node_modules").exists(),
         "reporting must not install"
     );
+}
+
+#[test]
+fn deps_suggests_only_an_unambiguous_provider_without_a_declaration() {
+    for (manifest, locks, expected) in [
+        (r#"{"packageManager":"pnpm@10.1.2"}"#, &[][..], Some("pnpm")),
+        ("{}", &["package-lock.json"], Some("npm")),
+        (
+            r#"{"packageManager":"yarn@4.1.0"}"#,
+            &["yarn.lock"],
+            Some("yarn"),
+        ),
+        (r#"{"packageManager":"pnpm@10.1.2"}"#, &["yarn.lock"], None),
+        ("{}", &["pnpm-lock.yaml", "yarn.lock"], None),
+        (r#"{"packageManager":"pnpm"}"#, &[], None),
+        (r#"{"packageManager":"pnpm@latest"}"#, &[], None),
+        (
+            r#"{"packageManager":"https://private-marker@example.test"}"#,
+            &[],
+            None,
+        ),
+        (
+            r#"{"packageManager":"pnpm@10.1.2+private-marker"}"#,
+            &[],
+            None,
+        ),
+        (r#"{"packageManager":"cargo@1.2.3"}"#, &[], None),
+        (r#"{"packageManager":false}"#, &["pnpm-lock.yaml"], None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("package.json"), manifest).unwrap();
+        for lock in locks {
+            std::fs::write(root.join(lock), "").unwrap();
+        }
+        for args in [
+            &["deps", "--list", "--explain"][..],
+            &["--lang", "zh", "deps", "--dry-run"],
+            &["deps", "--no-install-tools"],
+        ] {
+            let out = run_isolated(root, args);
+            assert!(out.status.success(), "{out:?}");
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("bun, npm, pnpm, yarn"), "{text}");
+            assert!(!text.contains("private-marker"));
+            assert!(!String::from_utf8_lossy(&out.stderr).contains("private-marker"));
+            assert_eq!(
+                text.matches("[deps.").count(),
+                usize::from(expected.is_some()),
+                "{text}"
+            );
+            if let Some(owner) = expected {
+                assert!(text.contains(&format!("[deps.{owner}]")), "{text}");
+            } else if args.contains(&"zh") {
+                assert!(text.contains("核对清单"), "{text}");
+            } else {
+                assert!(text.contains("Check the manifest"), "{text}");
+            }
+        }
+        assert!(!root.join("node_modules").exists());
+        assert!(!root.join("osdk.toml").exists());
+        assert!(!root.join("osdk.lock").exists());
+    }
 }
 
 /// The frozen/non-frozen decision is osdk's, made by looking for the native

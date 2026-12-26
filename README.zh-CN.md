@@ -546,8 +546,8 @@ allow_build_from_source = true
 osdk deps --no-install-tools
 ```
 
-没有 `[deps]` 段时，`osdk deps` 只报告它找到了什么、可以用哪些 provider，不会动手
-安装。
+没有 `[deps]` 段时，`osdk deps` 只列出清单和候选 provider，能确定唯一归属时会给出
+配置建议，不会安装依赖。
 
 指南：[应用依赖](site/guide/project/deps.md)
 

@@ -55,16 +55,19 @@ osdk run build --dry-run    # --dry-run 本就不该有副作用
 auto = false                # 只影响自动触发；显式 `osdk deps` 照旧兑现它
 ```
 
-没有 `[deps]` 段时，`osdk deps` 只告诉你它找到了什么：
+没有 `[deps]` 段时，`osdk deps` 只列清单和候选项，不安装依赖。
+例如 `package.json` 声明了 `"packageManager": "pnpm@10.1.2"`，且没有冲突的锁文件，输出如下。
 
 ```
 no `[deps]` section; found manifests osdk could manage:
   /path/to/project/package.json
     candidates: bun, npm, pnpm, yarn
-
-enable one in osdk.toml, for example:
-  [deps.bun]
+    enable in osdk.toml: [deps.pnpm]
 ```
+
+只在能确定唯一提供者时才给配置建议。Node 项目可凭精确版本声明或唯一的原生锁文件确认归属。
+声明无效、归属不明或锁文件冲突时，命令提示核对清单和锁文件，仍成功退出。
+启用提供者后，用 `osdk deps --dry-run --explain` 检查实际计划。
 
 ## 支持的 provider
 
