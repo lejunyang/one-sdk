@@ -30,7 +30,9 @@ allow_build_from_source = false
 - provider 对象拒绝未知字段，拼写错误不会静默忽略。
 
 支持的 provider 包括 `npm`、`pnpm`、`yarn`、`bun`、`deno`、`go`、`cargo`、`uv`、
-`pip-requirements`。普通 requirements 文件不是完整 lock，不能与 `--frozen` 组合。
+`pip-requirements`。如果 Node 项目的 `packageManager` 指定了不支持的管理器，归属错误只标出文件和字段，不回显原值，也不生成配置建议。
+
+普通 requirements 文件不是完整 lock，不能与 `--frozen` 组合。
 Python `requirements.txt` 中由 `-r`、`-c` 引用的本地文件自动计入 freshness，不必在
 `sources` 中重复声明；`file:` URI、远程 URL、`${VAR}` 路径或标准输入（`-`）无法离线跟踪，判定为 stale，
 `--explain` 在 `tracked inputs incomplete` 说明原因。

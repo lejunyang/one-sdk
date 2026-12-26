@@ -175,6 +175,8 @@ higher:
 3. The sole eligible provider in the effective project configuration.
 
 Select the provider directly with `[deps.<provider>]`; manifests and lockfiles validate ownership.
+If `packageManager` names an unsupported manager, the ownership error identifies the file and field.
+It omits the raw value and makes no configuration suggestion.
 
 Two contradictions are refused rather than guessed: a declaration of `pnpm`
 next to nothing but a `yarn.lock`, and two lockfiles of the same ecosystem in one

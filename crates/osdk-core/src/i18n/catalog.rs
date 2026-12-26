@@ -2417,6 +2417,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.deps_unknown_manager",
+        (
+            "{path}#packageManager names an unsupported package manager",
+            "{path}#packageManager 指定了不支持的包管理器",
+        ),
+    );
+    m.insert(
         "err.package_manager_declaration_invalid",
         (
             "{path} packageManager must be `<manager>@<exact-version>`",

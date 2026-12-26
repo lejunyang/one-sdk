@@ -186,6 +186,20 @@ pub fn provider_schema(id: &str) -> Option<&'static DepsProviderSchema> {
     PROVIDERS.iter().copied().find(|schema| schema.id == id)
 }
 
+// Ownership discovery accepts arbitrary manifest strings. Only registered
+// providers of this ecosystem can safely appear in a suggested config key.
+fn owner_for_message(name: &str, ecosystem: Ecosystem, manifest: &Path) -> Result<&'static str> {
+    provider_schema(name)
+        .filter(|schema| schema.ecosystem == ecosystem)
+        .map(|schema| schema.id)
+        .ok_or_else(|| {
+            Error::config(crate::t!(
+                "err.deps_unknown_manager",
+                path = manifest.display()
+            ))
+        })
+}
+
 /// Build a `DetectedProject` for a provider that exists only in the project's
 /// config.
 ///
@@ -818,7 +832,7 @@ pub fn select_installer(
                         "{} declares `{}` but {} is owned by `{}`; \
                          update the declaration or the lockfile",
                         project.manifest.display(),
-                        declared.name,
+                        owner_for_message(&declared.name, project.ecosystem, &project.manifest)?,
                         lock.display(),
                         owner
                     )));
@@ -826,13 +840,12 @@ pub fn select_installer(
             }
         }
         if declared.name != project.provider {
+            let owner = owner_for_message(&declared.name, project.ecosystem, &project.manifest)?;
             return Err(Error::config(format!(
-                "{} declares package manager `{}`, so provider `{}` does not own it; \
-                 enable `[deps.{}]` instead",
+                "{} declares package manager `{owner}`, so provider `{}` does not own it; \
+                 enable `[deps.{owner}]` instead",
                 project.manifest.display(),
-                declared.name,
-                project.provider,
-                declared.name
+                project.provider
             )));
         }
         return Ok(InstallerChoice {

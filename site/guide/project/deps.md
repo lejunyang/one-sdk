@@ -154,6 +154,7 @@ osdk 还会传 `UV_PYTHON_DOWNLOADS=never`，确保用的是 osdk 选定的解�
 3. 本项目有效配置中唯一匹配的 provider。
 
 provider 直接由 `[deps.<provider>]` 选择，归属由清单和锁文件校验。
+如果 `packageManager` 指定了不支持的管理器，归属错误只标出文件和字段，不回显原值，也不据此生成配置建议。
 
 两处矛盾会被拒绝而不是猜测：声明了 `pnpm` 却只有 `yarn.lock`，或同一目录里
 同时存在两个生态相同的 lockfile。二者都会报出具体是哪两个，让你自己决定留哪个。

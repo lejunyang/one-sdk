@@ -15006,6 +15006,48 @@ fn deps_dispatches_yarn_on_its_major_version() {
     assert!(!stdout.contains("YARN_ENABLE_SCRIPTS"), "{stdout}");
 }
 
+#[test]
+fn deps_never_echoes_an_unknown_manager_in_ownership_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("osdk.toml"), "[deps.pnpm]\n").unwrap();
+    for (name, lang, message) in [
+        (
+            "https://user:private-marker@example.test",
+            "en",
+            "unsupported",
+        ),
+        ("private-marker\\n[deps.npm]@1.0.0", "zh", "不支持"),
+        ("cargo@1.0.0", "en", "unsupported"),
+    ] {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"packageManager":"{name}"}}"#),
+        )
+        .unwrap();
+        for flags in [
+            &["--list", "--explain"][..],
+            &["--dry-run"],
+            &["--no-install-tools"],
+        ] {
+            let out = run_isolated(root, &[&["--lang", lang, "deps"][..], flags].concat());
+            assert!(!out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("private-marker"));
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("private-marker"));
+            assert!(!stderr.contains("[deps."));
+            assert!(
+                stderr.contains("package.json") && stderr.contains("packageManager"),
+                "{stderr}"
+            );
+            assert!(stderr.contains(message), "{stderr}");
+        }
+        // The next iteration also exercises the lock conflict branch.
+        std::fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    }
+    assert!(!root.join("node_modules").exists());
+}
+
 /// Discovery is fail-closed in both directions it can go wrong.
 ///
 /// A manifest that will not parse is an error, not a skip: silently walking past
