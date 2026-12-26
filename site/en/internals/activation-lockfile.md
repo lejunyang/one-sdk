@@ -61,7 +61,14 @@ from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`.
 
 Active versions use the shared `resolve_active_config` / `resolve_selection` path. `settings.precedence.tool_order` ranks source kinds and selects the nearest declaration within each kind; `tool_conflicts` controls conflict checking. See [resolution](./resolution#configurable-declaration-precedence) for project extends, native files and global layers. Explicit versions and lock replay bypass this ordering.
 
-Activation, shims and `osdk where` share the installed-version matcher. Java
+Plain `osdk current` checks a managed runtime against its local version list
+after lock selection. It expands aliases for matching and displays the first
+installed asdf or pyenv choice in its original spelling. A tool can be installed
+without a launcher. Dynamic packages, `system`, unpinned LTS selectors and
+unreadable lists get no missing label. In `--sources --json`, managed selections
+always have `executable: null`, even when installed.
+
+Activation, shims, `osdk current` and `osdk where` share the installed-version matcher. Java
 and Python resolve their distribution or implementation identities first.
 Rust matches custom toolchain names verbatim, including names shaped like
 versions such as `1.98.0-local.1`. Numeric version fallback searches release

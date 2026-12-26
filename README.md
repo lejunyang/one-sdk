@@ -142,7 +142,7 @@ osdk use -g node@20
 # Pin a version for the current project.
 osdk use python@3.12
 
-# See what this directory will use.
+# Check the selected runtimes. [not installed] marks a missing version.
 osdk current
 
 # Enable automatic per-directory switching.

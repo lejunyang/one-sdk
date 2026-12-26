@@ -605,6 +605,7 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         "msg.no_matching_versions",
         ("(no matching versions)", "（没有匹配的版本）"),
     );
+    m.insert("label.not_installed", ("not installed", "未安装"));
     m.insert(
         "msg.no_active",
         (

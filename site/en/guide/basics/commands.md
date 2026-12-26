@@ -151,15 +151,17 @@ osdk reshim
 | --- | --- |
 | `list [TOOL]` | List local versions with completion markers; without a tool, include registered backends and inventory-backed dynamic tools found on disk, including GitHub, Cargo, and Go command tools |
 | `list-remote TOOL [FILTER]` | List stable remote versions; optional `FILTER` is a string prefix |
-| `current [TOOL]` | Show the raw request and discovery source for the current directory; the request need not be installed or remotely resolved. When several declarations compete, the losing ones are listed indented under the tool (`shadowed`/`ignored` with the reason); `current TOOL --sources --json` has the full structured record |
+| `current [TOOL]` | Show each selected version or selector and its source. If a managed runtime has no local match, its line ends in `[not installed]`. Indented lines explain competing declarations (`shadowed`/`ignored`). Use `current TOOL --sources --json` for structured source diagnostics. |
 | `where TOOL[@VERSION]` | With an explicit selector (including prefixes such as `21` or build-number-less `21.0.12`), select only from installed versions using the same matching rules as install and error when nothing matches, without reading the project selection; Rust `@latest` is an exception: it selects a registration with that exact name when present, otherwise it resolves the current selection like a bare `rust`; a bare tool resolves the active version (project ecosystem files, config, dynamic shim request), falling back to the last installed entry |
 | `reshim` | Regenerate shims for installed built-in and inventory-backed dynamic tools, and coordinate npm/npx routing |
 
-`current node` and `where node` answer different questions: the former shows the
-project selection (which need not be installed), while the latter prints an
-installed directory — a bare tool follows the active version, and an explicit
-`where node@<selector>` locates strictly among installed versions. Give a
-selector when a script needs a deterministic path. For Rust removal, use the
+If the project requests Node 20 and its lock selects a missing 20.11.1,
+`osdk current node` prints `node 20.11.1 (project …/osdk.toml) [not installed]`
+and exits successfully, even if another 20.x is installed. The check does not
+install anything. Dynamic packages such as `npm:prettier` get no such label.
+
+Use `where node` to locate the active install or `where node@<selector>` to
+look up a specific version in scripts. For Rust removal, use the
 actual toolchain name: without a registration named `latest`, `where` and
 `uninstall` apply different fallbacks to `rust@latest`.
 
