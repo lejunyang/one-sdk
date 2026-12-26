@@ -1711,7 +1711,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    use crate::config::{Config, Settings};
+    use crate::config::{Config, PrecedenceSettings, Settings, SourcePrecedence};
     use crate::dirs::Dirs;
     use crate::platform::Platform;
     use crate::process::CapturedOutput;
@@ -1735,6 +1735,11 @@ mod tests {
             config: Config {
                 settings: Settings {
                     offline,
+                    // Exercise the fixture sources regardless of GOENV or native Go settings.
+                    precedence: PrecedenceSettings {
+                        go: Some(SourcePrecedence::Osdk),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
                 sources: Default::default(),
@@ -1748,7 +1753,8 @@ mod tests {
                 excluded_tools: Default::default(),
                 ..Default::default()
             },
-            client: reqwest::Client::new(),
+            // Keep loopback requests off the caller's HTTP proxy.
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
             show_progress: false,
         }
     }
