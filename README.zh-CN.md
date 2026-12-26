@@ -526,11 +526,13 @@ osdk deps --frozen
 使用 `--no-install-tools` 前先安装或链接 Rust。独立 crate 已提交 `Cargo.lock` 时，
 首次运行 `osdk deps --frozen` 可以自动准备 Rust。
 
-npm 工作区成员在锁的归属上同理，但不会扩大安装范围：
-`osdk deps //packages/web:npm --frozen` 使用最近的、在祖先 `workspaces` 里声明了它的
-根锁（优先用 `npm-shrinkwrap.json`，其次用 `package-lock.json`），在成员目录执行
-`npm ci`，只安装这个成员的范围。成员自己带锁时
-用自己的锁；没被任何祖先 `workspaces` 声明的目录不借用祖先锁。搜索止于有效 `osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。同一次选中同一根下的多个成员时合并成一条 `npm ci`，只保留所选范围；成员共用根目录的 `node_modules`，换装另一个成员后先前成员会被判为过期，再次选中会重新安装。这些成员的 npm 设置（构建脚本、环境、源、工具版本（含 `.nvmrc` 等原生文件解析）与超时）必须一致；设置冲突会被拒绝，不会把某个成员的构建脚本权限套用到其他成员。
+`osdk deps //packages/web:npm --frozen` 遇到自带锁的 npm 成员时，在成员目录独立安装。
+同目录优先用 `npm-shrinkwrap.json`，其次用 `package-lock.json`。没有本地锁时，
+使用最近的、在 `workspaces` 里声明了它的祖先的根锁，搜索止于有效 `osdk.toml` 所在目录。
+
+共用根锁的成员可以合并安装，前提是 npm 设置一致。改选其他成员时，npm 可能清空上次安装。
+请先装共享工作区，再单独安装自带锁的成员。重装工作区前，把独立安装的产物移到别处，
+避免被 npm 清除。嵌套工作区的用法见[依赖指南](site/guide/project/deps.md)。
 
 默认不运行任何依赖的构建或生命周期脚本。需要时按 provider 显式打开，这一项需要你
 批准配置：

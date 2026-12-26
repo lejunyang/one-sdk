@@ -608,13 +608,17 @@ if the member directory still has its own lockfile. Install or link Rust first
 when using `--no-install-tools`. For a standalone crate with a committed
 `Cargo.lock`, `osdk deps --frozen` can prepare Rust on the first run.
 
-An npm workspace member behaves the same way for the lock, without widening the
-install: `osdk deps //packages/web:npm --frozen` uses the root
-`npm-shrinkwrap.json` or `package-lock.json` (in that order) of the nearest
-ancestor that lists it under `workspaces`,
-runs `npm ci` in the member directory, and installs only that member's scope. A
-member with its own lock keeps it, and a directory no ancestor lists under
-`workspaces` does not borrow the ancestor lock. The search stops at the directory holding the effective `osdk.toml`; when the root lock is above that directory, declare the member in the workspace root's configuration. Selecting several members of one root installs them together in a single `npm ci` and keeps only the selected range; because they share the root `node_modules`, installing a different member marks the previous one stale and selecting it again reinstalls. Members selected together must also agree on npm settings (build scripts, environment, sources, resolved tool versions such as a `.nvmrc` Node pin, and timeout); a mismatch is refused instead of running one member's build scripts for another.
+For npm, `osdk deps //packages/web:npm --frozen` uses the member’s own lock
+and installs locally when it has one. In each directory npm prefers
+`npm-shrinkwrap.json` over `package-lock.json`. Without a local lock, the member
+uses the lock of the nearest ancestor that lists it under `workspaces`, up to
+the effective `osdk.toml` directory.
+
+Members using the same root lock can share one install when their npm settings
+match. Installing another selection can clear the previous one. Install a member
+with its own lock separately, after the shared workspace. Before reinstalling
+the workspace, move any independent install aside so npm cannot clear it.
+See the [dependency guide](site/en/guide/project/deps.md) for nested workspaces.
 
 Build and lifecycle scripts are off by default. Turn them on per provider, which
 requires approving the config:

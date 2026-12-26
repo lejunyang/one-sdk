@@ -34,7 +34,11 @@ pub static NPM: DepsProviderSchema = DepsProviderSchema {
     // npm reads the shrinkwrap first, including when both files exist.
     native_locks: &["npm-shrinkwrap.json", "package-lock.json"],
     default_sources: &["package.json", "package-lock.json"],
-    default_outputs: &[NODE_MODULES],
+    // npm ci can leave the directory in place after clearing its contents.
+    default_outputs: &[
+        NODE_MODULES,
+        OutputSpec::OptionalOnceSeen("node_modules/.package-lock.json"),
+    ],
     // npm ships with node, so the runtime is the only tool to install.
     required_tools: &[RequiredTool {
         id: "node",

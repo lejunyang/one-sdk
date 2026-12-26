@@ -1408,6 +1408,118 @@ fn npm_shrinkwrap_takes_precedence_in_the_owner_and_its_members() {
 }
 
 #[test]
+fn npm_independent_members_are_isolated_from_shared_installs() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "osdk.toml", "[deps]\nroots=['apps/*']\n[deps.npm]\n");
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "apps/a/package.json", r#"{"name":"a"}"#);
+    write(root, "apps/a/package-lock.json", "{}");
+    write(root, "apps/b/package.json", r#"{"name":"b"}"#);
+    write(root, "apps/c/package.json", r#"{"name":"c"}"#);
+    write(root, "apps/c/npm-shrinkwrap.json", "{}");
+    let preview = |targets: &[&str]| {
+        let mut args = vec!["deps", "--frozen", "--dry-run", "--no-install-tools"];
+        args.extend(targets);
+        run(root, root, &args)
+    };
+    let a = "//apps/a:npm";
+    let b = "//apps/b:npm";
+    let both = preview(&[a, "//apps/c:npm"]);
+    assert!(both.status.success(), "{both:?}");
+    let text = String::from_utf8_lossy(&both.stdout);
+    assert_eq!(text.matches("--workspaces=false").count(), 2, "{text}");
+    assert!(!text.contains("--workspace="), "{text}");
+    write(root, "package-lock.json", "{}");
+    for overlapping in ["//:npm", b] {
+        for targets in [[a, overlapping], [overlapping, a]] {
+            let output = preview(&targets);
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("independent npm"),
+                "{output:?}"
+            );
+        }
+        let single = preview(&[overlapping]);
+        assert!(single.status.success(), "{single:?}");
+    }
+    write(root, "apps/a/node_modules/.package-lock.json", "{}");
+    for target in ["//:npm", b] {
+        let output = preview(&[target]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("node_modules"),
+            "{output:?}"
+        );
+    }
+    assert!(run(root, root, &["deps", "--list", "--all"])
+        .status
+        .success());
+    assert!(preview(&[a]).status.success());
+    assert!(!root.join("apps/a/osdk.lock").exists());
+    assert!(!root.join("state/cache/deps-install-locks").exists());
+    // The local config is also the ceiling, so parent detection cannot
+    // be used to decide whether npm needs an explicit local scope.
+    write(root, "apps/a/osdk.toml", "[deps.npm]\n");
+    let local = run(
+        root,
+        &root.join("apps/a"),
+        &["deps", "--dry-run", "--frozen"],
+    );
+    assert!(local.status.success(), "{local:?}");
+    assert!(
+        String::from_utf8_lossy(&local.stdout).contains("--workspaces=false"),
+        "{local:?}"
+    );
+}
+
+#[test]
+fn npm_nested_groups_keep_the_inner_installation_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(
+        root,
+        "osdk.toml",
+        "[deps]\nroots=['apps/*','apps/x/libs/*']\n[deps.npm]\n",
+    );
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "package-lock.json", "{}");
+    write(
+        root,
+        "apps/x/package.json",
+        r#"{"name":"x","workspaces":["libs/*"]}"#,
+    );
+    write(root, "apps/x/package-lock.json", "{}");
+    write(root, "apps/x/libs/u/package.json", r#"{"name":"u"}"#);
+    write(root, "apps/x/libs/v/package.json", r#"{"name":"v"}"#);
+    for (extra, include_root) in [("//apps/x:npm", true), ("//apps/x/libs/v:npm", false)] {
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                "//apps/x/libs/u:npm",
+                extra,
+                "--frozen",
+                "--dry-run",
+            ],
+        );
+        if include_root {
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("nested workspace"),
+                "{output:?}"
+            );
+        } else {
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+            assert!(text.contains("--workspace=../../libs/u"), "{text}");
+            assert!(text.contains("--workspace=../../libs/v"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

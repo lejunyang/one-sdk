@@ -681,6 +681,15 @@ fails the frozen check and names both the member directory and the searched
 workspace root; a non-frozen run downgrades to `npm install` and says a lockfile
 will be created or updated.
 
+A local project with no workspaces of its own passes `--workspaces=false` to
+prevent npm from switching to an ancestor. A nested root cannot install in full
+if npm would switch to its parent. Coordinated members then run from one member
+with relative filters. Even a filtered npm install can clear other members’
+`node_modules`. osdk rejects conflicting selections before scheduling, locks
+the root and independently locked members in path order, then checks for local
+receipts. The default outputs track `node_modules/.package-lock.json` once seen
+so an empty directory after a cleanup cannot count as fresh.
+
 The result is carried on the same `NativeLockOwner` channel Cargo uses, dispatched
 by provider. Freshness inputs are the member manifest, the root manifest and the
 root lock: the provider's default `package-lock.json` is dropped (the member

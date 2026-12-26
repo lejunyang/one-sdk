@@ -220,6 +220,14 @@ it took effect:
 - No lockfile → a plain install, plus a `warning:` line saying a lockfile will be
   created.
 
+Standalone projects and separately locked members with no workspaces of their
+own use `--workspaces=false`, keeping the install and receipt local. Install the
+shared workspace first and the independent member separately. npm can clear
+other members’ `node_modules`, so osdk rejects a combined selection. If an
+independent member has a local receipt, move its `node_modules` aside before
+reinstalling the workspace. For a nested workspace, select its members directly
+or remove the nested root from the outer workspace before installing it in full.
+
 An npm member without a local lock uses the root lock of the nearest ancestor
 that lists it under `workspaces`. Selecting one such member runs `npm ci` in its
 directory with `--workspace=.`. This selects the requested member even if the

@@ -442,15 +442,40 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
     for (index, item) in resolved.iter().enumerate() {
         if let Some(root) = npm_shared_root(item) {
             if root == item.project.root
-                && npm_install_policy(&item.plan, &root).has_workspace_filter()
-                && !deps::workspace::npm_members(&root)?.is_empty()
+                && !item.plan.args.iter().any(|arg| arg == "--workspaces=false")
             {
-                anyhow::bail!(
-                    "cannot guarantee the full npm install at {} with a workspace filter. Remove workspace/workspaces from the npm environment or .npmrc, or select individual members",
-                    root.display()
-                );
+                if deps::workspace::declaring_npm_workspace_root(
+                    &root,
+                    item.config.project_config.as_deref().and_then(Path::parent),
+                )?
+                .is_some()
+                {
+                    anyhow::bail!("npm would leave the nested workspace at {}. Select its members explicitly or remove it from the outer workspace", root.display());
+                }
+                if npm_install_policy(&item.plan, &root).has_workspace_filter() {
+                    anyhow::bail!(
+                        "cannot guarantee the full npm install at {} with a workspace filter. Remove workspace/workspaces from the npm environment or .npmrc, or select individual members",
+                        root.display()
+                    );
+                }
             }
             npm_groups.entry(root).or_default().push(index);
+        }
+    }
+    // Even a filtered npm ci cleans every declared member's node_modules.
+    // Reject collisions before any prerequisite runs or writes state.
+    for (root, indices) in &npm_groups {
+        let independent = independent_npm_members(root)?;
+        for member in &independent {
+            if npm_groups.contains_key(member) {
+                anyhow::bail!(
+                    "npm at {} can clear node_modules in the independent npm project {}. Install the shared workspace first, then the independent project separately",
+                    root.display(), member.display()
+                );
+            }
+        }
+        if options.force || indices.iter().any(|&i| !resolved[i].decision.is_fresh()) {
+            check_independent_npm_outputs(root, &independent)?;
         }
     }
     let multi_groups: BTreeMap<PathBuf, Vec<usize>> = npm_groups
@@ -631,15 +656,25 @@ async fn run_unit(
 
     let item = &resolved[first];
     let lock_root = install_lock_root(&item.project, item.native_lock.as_ref()).to_path_buf();
-    let state_path = state::state_path(&app.ctx.dirs.cache, &lock_root);
-    let lock_path = app
-        .ctx
-        .dirs
-        .cache
-        .join("deps-install-locks")
-        .join(state_path.file_name().unwrap())
-        .with_extension("lock");
-    let _installation_lock = osdk_core::lock::FileLock::acquire(&lock_path)?;
+    let independent = if shared_npm {
+        independent_npm_members(&lock_root)?
+    } else {
+        Vec::new()
+    };
+    // Take parent and child locks in path order. A competing independent
+    // install must finish before we recheck its receipt, or start after us.
+    let mut installation_locks = Vec::new();
+    for root in std::iter::once(&lock_root).chain(&independent) {
+        let state_path = state::state_path(&app.ctx.dirs.cache, root);
+        let lock_path = app
+            .ctx
+            .dirs
+            .cache
+            .join("deps-install-locks")
+            .join(state_path.file_name().unwrap())
+            .with_extension("lock");
+        installation_locks.push(osdk_core::lock::FileLock::acquire(&lock_path)?);
+    }
     if !options.force && !system_policy {
         let mut all_fresh = true;
         for &index in &indices {
@@ -670,6 +705,7 @@ async fn run_unit(
         }
     }
 
+    check_independent_npm_outputs(&lock_root, &independent)?;
     let item = &mut resolved[first];
     let tools = ensure_tools(app, item, options.no_install_tools).await?;
     let command = ProviderCommand::resolve(app, item, &tools)?;
@@ -761,6 +797,30 @@ fn npm_shared_root(item: &Resolved) -> Option<PathBuf> {
         return None;
     }
     item.native_lock.as_ref().map(|owner| owner.root.clone())
+}
+
+fn independent_npm_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut members = deps::workspace::npm_members(root)?;
+    members.retain(|member| {
+        deps::node::NPM
+            .native_locks
+            .iter()
+            .any(|name| member.join(name).is_file())
+    });
+    Ok(members)
+}
+
+fn check_independent_npm_outputs(root: &Path, members: &[PathBuf]) -> anyhow::Result<()> {
+    for member in members {
+        let modules = member.join("node_modules");
+        if modules.join(".package-lock.json").try_exists()? {
+            anyhow::bail!(
+                "npm at {} can clear the independent npm install in {}. Move that installation aside before reinstalling the shared workspace",
+                root.display(), modules.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The root whose shared install lock serializes this provider's installs.
@@ -881,7 +941,10 @@ fn same_execution(left: &RunPlan, right: &RunPlan) -> bool {
 fn npm_policy_args(plan: &RunPlan) -> impl Iterator<Item = &str> {
     plan.args.iter().map(String::as_str).filter(|arg| {
         !arg.starts_with("--workspace=")
-            && !matches!(*arg, "--workspaces=true" | "--include-workspace-root=false")
+            && !matches!(
+                *arg,
+                "--workspaces=true" | "--workspaces=false" | "--include-workspace-root=false"
+            )
     })
 }
 
@@ -896,16 +959,27 @@ fn unit_plan(resolved: &[Resolved], unit: &ExecutionUnit) -> anyhow::Result<RunP
         .as_ref()
         .expect("grouped npm items carry an ownership root")
         .root;
-    // A selection that includes the owner runs the owner's full command,
-    // regardless of operand order. Otherwise replace the single-member filter.
     if let Some(&index) = indices
         .iter()
         .find(|&&i| resolved[i].project.root == *owner_root)
     {
         return Ok(resolved[index].plan.clone());
     }
-    let mut plan = resolved[indices[0]].plan.clone();
-    plan.cwd = owner_root.clone();
+    let first = &resolved[indices[0]];
+    let mut plan = first.plan.clone();
+    let ceiling = first
+        .config
+        .project_config
+        .as_deref()
+        .and_then(Path::parent);
+    // npm in a nested root redirects to its parent. Start in a borrowing
+    // member and resolve the filters from that cwd instead.
+    let prefix = if deps::workspace::declaring_npm_workspace_root(owner_root, ceiling)?.is_some() {
+        "../".repeat(plan.cwd.strip_prefix(owner_root)?.components().count())
+    } else {
+        plan.cwd = owner_root.clone();
+        String::new()
+    };
     plan.args.retain(|arg| arg != "--workspace=.");
     for &index in indices {
         let member = &resolved[index].project.root;
@@ -917,7 +991,7 @@ fn unit_plan(resolved: &[Resolved], unit: &ExecutionUnit) -> anyhow::Result<RunP
             )
         })?;
         let relative = relative.to_string_lossy().replace('\\', "/");
-        plan.args.push(format!("--workspace={relative}"));
+        plan.args.push(format!("--workspace={prefix}{relative}"));
     }
     Ok(plan)
 }
@@ -1015,6 +1089,10 @@ fn plan_project(
                 ]
                 .map(String::from),
             );
+        } else if deps::workspace::npm_members(&project.root)?.is_empty() {
+            // npm otherwise climbs even above the config ceiling and ignores
+            // a local lock. --prefix=. would also relocate the global config.
+            plan.args.push("--workspaces=false".into());
         }
     }
     if let Some(owner) = &native_lock {

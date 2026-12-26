@@ -221,7 +221,7 @@ impl NativeLockOwner {
 
 /// Resolve the npm lock that governs the selected project.
 ///
-/// npm installs a workspace member from the lockfile of the nearest ancestor
+/// A member without a local lock uses the lockfile of the nearest ancestor
 /// whose `package.json` lists it under `workspaces`. That decision is static:
 /// it reads manifests and globs, so a `--dry-run` and a `--no-install-tools`
 /// run reach the same conclusion as a real install. Only *which lock is
@@ -248,7 +248,7 @@ pub fn npm_lock_owner(
     // another project's lock to cover an incomplete local one.
     let root = if project.native_lock.is_some() {
         project.root.clone()
-    } else if let Some(root) = declaring_npm_workspace_root(project, ceiling)? {
+    } else if let Some(root) = declaring_npm_workspace_root(&project.root, ceiling)? {
         root
     } else {
         // Not a declared member of any configured workspace: the project is
@@ -273,14 +273,14 @@ pub fn npm_lock_owner(
     Ok(owner)
 }
 
-/// The nearest ancestor that lists `project.root` under its `workspaces`.
+/// The nearest ancestor that lists `project` under its `workspaces`.
 ///
 /// Nearest wins and the walk stops at the first match, so a nested workspace
 /// cannot be overridden by an outer one. A manifest that exists but cannot be
 /// parsed is an error rather than "not a workspace": skipping it would silently
 /// attach the member to a grandparent lock.
-fn declaring_npm_workspace_root(
-    project: &DetectedProject,
+pub fn declaring_npm_workspace_root(
+    project: &Path,
     ceiling: Option<&Path>,
 ) -> Result<Option<PathBuf>> {
     let Some(ceiling) = ceiling else {
@@ -288,14 +288,17 @@ fn declaring_npm_workspace_root(
     };
     // A ceiling outside the member's ancestry would make the walk leave the
     // configured tree; refuse to search rather than borrow from a stranger.
-    if !project.root.starts_with(ceiling) {
+    if !project.starts_with(ceiling) {
         return Ok(None);
     }
-    for ancestor in project.root.ancestors().skip(1) {
+    for ancestor in project.ancestors().skip(1) {
         if !ancestor.starts_with(ceiling) {
             break;
         }
-        if npm_members(ancestor)?.contains(&project.root) {
+        if npm_members(ancestor)?
+            .iter()
+            .any(|member| member == project)
+        {
             return Ok(Some(ancestor.to_path_buf()));
         }
     }
