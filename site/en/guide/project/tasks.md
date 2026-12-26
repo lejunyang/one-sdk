@@ -731,6 +731,9 @@ the other's output.
 Naming a task that does not exist is therefore **not an error**; it is the case
 the field exists for. The cost is that a typo is silent, so `osdk task info`
 prints the field for when the ordering does not come out as intended.
+An alias in `wait_for` refers to the same task as `osdk run <alias>`, even
+inside a group. Changing the alias target invalidates the waiting task's
+freshness record.
 
 A task always runs after its `depends` prerequisites. For example, if `build`
 depends on `generate` and `generate` waits for `format`, scheduling both

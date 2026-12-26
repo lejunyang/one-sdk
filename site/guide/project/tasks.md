@@ -644,6 +644,8 @@ wait_for = ["migrate"]
 
 因此这里写一个不存在的任务名**不是错误**，正是这个字段存在的场景。代价是拼错
 不会被发现；`osdk task info` 会打印这个字段，顺序不对时可以查。
+`wait_for` 中的别名与 `osdk run <别名>` 指向同一任务，任务组内也一样。
+别名改指其他任务时，等待它的任务会重新执行。
 
 `depends` 指定的前置任务始终先执行。例如，`build` 依赖 `generate`，
 `generate` 又等 `format`。同时调度 `build` 和 `format` 时，执行顺序是

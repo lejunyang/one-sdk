@@ -208,6 +208,33 @@ fn shell_for(def: &TaskDef, set: &TaskSet) -> Result<Vec<String>> {
     Ok(default_shell())
 }
 
+/// Resolve waits while the complete alias map is available. The plan may
+/// omit the winning alias owner, or visit a shadowed declaration last.
+/// Keep the written names too: both the declaration and its effective
+/// targets contribute to the freshness key.
+fn planned_definition(set: &TaskSet, def: &TaskDef) -> String {
+    let resolved_wait_for: Vec<_> = def
+        .wait_for
+        .iter()
+        .filter_map(|name| set.resolve(name))
+        .collect();
+    if resolved_wait_for == def.wait_for {
+        return toml::to_string(def).unwrap_or_default();
+    }
+
+    #[derive(serde::Serialize)]
+    struct Resolved<'a> {
+        #[serde(flatten)]
+        task: &'a TaskDef,
+        resolved_wait_for: Vec<&'a str>,
+    }
+    toml::to_string(&Resolved {
+        task: def,
+        resolved_wait_for,
+    })
+    .unwrap_or_default()
+}
+
 /// Build the execution plan for `root`.
 ///
 /// Validation happens here, before any process starts: unknown references and
@@ -375,7 +402,7 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
             // Serializing the whole definition is what makes "I edited the
             // command" count as a change; comparing only input files would keep
             // serving a stale result after the task itself was rewritten.
-            definition: toml::to_string(def).unwrap_or_default(),
+            definition: planned_definition(set, def),
             name,
             tools: def.tools.clone(),
             dir: def.dir.clone().or_else(|| set.config.dir.clone()),
@@ -967,7 +994,7 @@ fn task_groups(task: &PlannedTask) -> impl Iterator<Item = &Vec<String>> {
         })
 }
 
-/// Plan is publicly constructible. Recover just the two ordering fields not
+/// Plan is publicly constructible. Recover only the ordering fields not
 /// stored separately on PlannedTask, once per execution with grouped waits.
 /// Commands and prerequisite names are already resolved for this platform.
 fn group_orders(plan: &Plan) -> GroupOrders {
@@ -985,6 +1012,7 @@ fn group_orders(plan: &Plan) -> GroupOrders {
     struct Hints {
         alias: Vec<String>,
         wait_for: Vec<String>,
+        resolved_wait_for: Option<Vec<String>>,
     }
     let mut set = TaskSet::default();
     let mut complete = true;
@@ -1010,7 +1038,7 @@ fn group_orders(plan: &Plan) -> GroupOrders {
             task.name.clone(),
             TaskDef {
                 depends: task.prerequisites.clone(),
-                wait_for: hints.wait_for,
+                wait_for: hints.resolved_wait_for.unwrap_or(hints.wait_for),
                 run: Some(super::RunSpec::Many(nested)),
                 ..TaskDef::default()
             },
@@ -1711,6 +1739,59 @@ all = { run = [{ tasks = [MEMBERS] }, "after"] }
             expected.push("after");
             assert_eq!(spawner.ran, expected, "{members}");
         }
+    }
+
+    #[test]
+    fn wait_for_uses_the_active_alias_even_when_the_previous_owner_is_planned_last() {
+        let set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt"] }
+z = { run = "z", alias = ["fmt"], wait_for = ["a"] }
+waiter = { run = "waiter", wait_for = ["fmt"] }
+direct = { run = "done", depends = ["waiter", "z", "a"] }
+group = { run = [{ tasks = ["waiter", "z", "a"] }, "done"] }
+unselected = { run = [{ tasks = ["waiter", "a"] }, "done"] }
+"#,
+        );
+        assert_eq!(set.resolve("fmt"), Some("z"));
+        let run = |root| {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            spawner.ran
+        };
+        assert_eq!(run("direct"), ["a", "z", "waiter", "done"]);
+        assert_eq!(run("group"), ["a", "z", "waiter", "done"]);
+        assert_eq!(run("unselected"), ["waiter", "a", "done"]);
+    }
+
+    #[test]
+    fn wait_for_alias_and_resolved_target_both_affect_freshness() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path(), "input", "stable");
+        let mut state = crate::tasks::freshness::FreshnessState::default();
+        let mut set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt"] }
+z = "z"
+waiter = { run = "waiter", wait_for = ["fmt"], sources = ["input"], freshness = "hash" }
+"#,
+        );
+        let mut skipped = |set: &TaskSet| {
+            let built = plan(set, "waiter").unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute_with_freshness(&built, temp.path(), &mut spawner, &mut Some(&mut state))
+                .unwrap()[0]
+                .skipped
+        };
+        assert!(!skipped(&set));
+        assert!(skipped(&set));
+        set.apply(toml::from_str(r#"z = { run = "z", alias = ["fmt"] }"#).unwrap())
+            .unwrap();
+        assert!(!skipped(&set), "alias now resolves to a different task");
+        assert!(skipped(&set));
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["z".into()];
+        assert!(!skipped(&set), "the written definition changed");
     }
 
     #[test]
