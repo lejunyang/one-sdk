@@ -354,8 +354,6 @@ async fn check_launchers(tool: &str, commands: [(&str, &str); 2]) {
         LinkMode::Auto,
         LinkMode::Copy,
         LinkMode::Hardlink,
-        // Wine rejects explicit extent cloning before it reaches the launcher.
-        #[cfg(unix)]
         LinkMode::Reflink,
         LinkMode::Symlink,
     ] {
