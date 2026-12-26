@@ -212,13 +212,23 @@ fn shell_for(def: &TaskDef, set: &TaskSet) -> Result<Vec<String>> {
 /// omit the winning alias owner, or visit a shadowed declaration last.
 /// Keep the written names too: both the declaration and its effective
 /// targets contribute to the freshness key.
-fn planned_definition(set: &TaskSet, def: &TaskDef) -> String {
+fn planned_definition(set: &TaskSet, name: &str, def: &TaskDef) -> String {
+    // A later layer may retire an alias even if the original task remains.
+    // Preserve any other aliases that are still owned by this task.
+    let active_alias: Vec<_> = def
+        .alias
+        .iter()
+        .map(String::as_str)
+        .filter(|alias| set.resolve(alias) == Some(name))
+        .collect();
+    let active_alias = (active_alias.len() != def.alias.len()).then_some(active_alias);
     let resolved_wait_for: Vec<_> = def
         .wait_for
         .iter()
         .filter_map(|name| set.resolve(name))
         .collect();
-    if resolved_wait_for == def.wait_for {
+    let resolved_wait_for = (resolved_wait_for != def.wait_for).then_some(resolved_wait_for);
+    if resolved_wait_for.is_none() && active_alias.is_none() {
         return toml::to_string(def).unwrap_or_default();
     }
 
@@ -226,10 +236,14 @@ fn planned_definition(set: &TaskSet, def: &TaskDef) -> String {
     struct Resolved<'a> {
         #[serde(flatten)]
         task: &'a TaskDef,
-        resolved_wait_for: Vec<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_wait_for: Option<Vec<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_alias: Option<Vec<&'a str>>,
     }
     toml::to_string(&Resolved {
         task: def,
+        active_alias,
         resolved_wait_for,
     })
     .unwrap_or_default()
@@ -402,7 +416,7 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
             // Serializing the whole definition is what makes "I edited the
             // command" count as a change; comparing only input files would keep
             // serving a stale result after the task itself was rewritten.
-            definition: planned_definition(set, def),
+            definition: planned_definition(set, &name, def),
             name,
             tools: def.tools.clone(),
             dir: def.dir.clone().or_else(|| set.config.dir.clone()),
@@ -1011,6 +1025,7 @@ fn group_orders(plan: &Plan) -> GroupOrders {
     #[serde(default)]
     struct Hints {
         alias: Vec<String>,
+        active_alias: Option<Vec<String>>,
         wait_for: Vec<String>,
         resolved_wait_for: Option<Vec<String>>,
     }
@@ -1026,7 +1041,7 @@ fn group_orders(plan: &Plan) -> GroupOrders {
             complete = false;
             break;
         }
-        for alias in hints.alias {
+        for alias in hints.active_alias.unwrap_or(hints.alias) {
             set.aliases.insert(alias, task.name.clone());
         }
         let nested = task_groups(task)
@@ -1763,6 +1778,42 @@ unselected = { run = [{ tasks = ["waiter", "a"] }, "done"] }
         assert_eq!(run("direct"), ["a", "z", "waiter", "done"]);
         assert_eq!(run("group"), ["a", "z", "waiter", "done"]);
         assert_eq!(run("unselected"), ["waiter", "a", "done"]);
+    }
+
+    #[test]
+    fn wait_for_does_not_revive_a_shadowed_alias_when_a_real_task_takes_its_name() {
+        let mut set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt", "other"] }
+z = { run = "z", alias = ["fmt"] }
+"#,
+        );
+        set.apply(
+            toml::from_str(
+                r#"
+z = "z"
+fmt = "fmt"
+waiter = { run = "waiter", wait_for = ["fmt", "missing"] }
+group = { run = [{ tasks = ["waiter", "a"] }] }
+included = { run = [{ tasks = ["waiter", "fmt", "a"] }] }
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set.resolve("fmt"), Some("fmt"));
+        assert_eq!(set.resolve("other"), Some("a"));
+        let run = |set: &TaskSet, name| {
+            let mut spawner = RecordingSpawner::default();
+            execute(&plan(set, name).unwrap(), Path::new("."), &mut spawner).unwrap();
+            spawner.ran
+        };
+        assert_eq!(run(&set, "group"), ["waiter", "a"]);
+        assert_eq!(run(&set, "included"), ["fmt", "waiter", "a"]);
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["fmt".into()];
+        assert_eq!(run(&set, "group"), ["waiter", "a"]);
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["other".into()];
+        assert_eq!(run(&set, "group"), ["a", "waiter"]);
     }
 
     #[test]

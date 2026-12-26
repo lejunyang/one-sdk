@@ -733,7 +733,8 @@ the field exists for. The cost is that a typo is silent, so `osdk task info`
 prints the field for when the ordering does not come out as intended.
 An alias in `wait_for` refers to the same task as `osdk run <alias>`, even
 inside a group. Changing the alias target invalidates the waiting task's
-freshness record.
+freshness record. If the new target is not scheduled, the previous target
+does not take its place.
 
 A task always runs after its `depends` prerequisites. For example, if `build`
 depends on `generate` and `generate` waits for `format`, scheduling both
