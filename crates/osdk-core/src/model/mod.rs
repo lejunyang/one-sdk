@@ -376,6 +376,7 @@ impl ModelStore {
                 .load_path(&destination)
                 .is_ok_and(|installed| installed.manifest.prune_eligible);
 
+        let _publication = self.cas.begin_publication()?;
         let temporary = snapshots.join(format!(".{snapshot}.tmp-{}", std::process::id()));
         if temporary.exists() {
             std::fs::remove_dir_all(&temporary).map_err(|error| Error::io(&temporary, error))?;

@@ -181,6 +181,7 @@ impl Cas {
         version: &str,
         mode: LinkMode,
     ) -> Result<MaterializeReport> {
+        let _publication = self.begin_publication()?;
         create_dir_all(install_dir)?;
         let mut manifest = Manifest::new(tool, version, mode.to_string());
         let mut files_written = 0usize;
@@ -465,6 +466,7 @@ mod tests {
 
         // store holds exactly 3 objects total: BINARY, same-doc, BINARY-v2
         let count = WalkDir::new(cas.root())
+            .min_depth(3)
             .into_iter()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_file())
@@ -669,6 +671,7 @@ mod tests {
         assert!(error.to_string().contains("refusing store GC"));
         assert_eq!(
             WalkDir::new(cas.root())
+                .min_depth(3)
                 .into_iter()
                 .filter_map(|entry| entry.ok())
                 .filter(|entry| entry.file_type().is_file())

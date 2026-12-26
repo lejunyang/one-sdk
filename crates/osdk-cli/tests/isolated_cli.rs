@@ -5567,6 +5567,84 @@ fn cache_env_lists_both_pnpm_store_variable_generations() {
 }
 
 #[test]
+fn store_gc_waits_for_publication_and_rescans_after_acquiring_the_lock() {
+    use osdk_core::store::{
+        manifest::{FileEntry, Manifest},
+        Cas,
+    };
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cas = Cas::new(root.join("store"));
+    let source = root.join("weights.bin");
+    std::fs::write(&source, b"new object").unwrap();
+    let (hash, _, _) = cas.ingest_preserve(&source).unwrap();
+    let lock = std::fs::File::create_new(cas.root().join(".osdk-gc.lock")).unwrap();
+
+    // Wait for real lock contention, not an arbitrary delay after spawning.
+    let wait_for_lock = |args: &[&str]| {
+        let mut child = isolated_command(root, root, &osdk())
+            .args(["--offline", "--yes", "-vv"])
+            .args(args)
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if line.contains("waiting for CAS lock") {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        if receiver.recv_timeout(ISOLATED_COMMAND_TIMEOUT).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no contention signal for {args:?}");
+        }
+        child
+    };
+    lock.lock_shared().unwrap();
+    let mut prune = wait_for_lock(&["prune"]);
+    assert!(cas.has_object(&hash));
+    let install = root.join("installs/demo/1");
+    std::fs::create_dir_all(&install).unwrap();
+    let mut manifest = Manifest::new("demo", "1", "copy");
+    manifest.files.push(FileEntry {
+        path: "weights.bin".into(),
+        hash: Some(hash.clone()),
+        mode: 0,
+        symlink: None,
+    });
+    manifest.save(&install).unwrap();
+    lock.unlock().unwrap();
+    assert!(prune.wait().unwrap().success());
+    assert!(cas.has_object(&hash));
+
+    // Exercise the real model and skill (ingest_tree) publication paths too.
+    let skill = root.join("demo");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: fixture\n---\n",
+    )
+    .unwrap();
+    for args in [
+        &["model", "import", "demo", "weights.bin"][..],
+        &["skills", "add", "./demo", "-a", "codex", "--no-lock"][..],
+    ] {
+        lock.lock().unwrap();
+        let mut publisher = wait_for_lock(args);
+        lock.unlock().unwrap();
+        assert!(publisher.wait().unwrap().success(), "{args:?}");
+    }
+}
+
+#[test]
 fn prune_preview_is_read_only_bounded_and_matches_confirmed_cleanup() {
     use osdk_core::store::{link::LinkMode, Cas};
 

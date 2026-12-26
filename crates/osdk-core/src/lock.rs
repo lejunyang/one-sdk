@@ -1,5 +1,5 @@
 //! Cross-process file locks via `fslock`, used to serialize installs of the same
-//! tool version and to guard store GC.
+//! tool version. Store GC uses a separate shared/exclusive lock in `store::gc`.
 
 use std::path::{Path, PathBuf};
 

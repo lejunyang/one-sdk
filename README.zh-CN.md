@@ -1114,7 +1114,7 @@ osdk --yes prune
 `osdk prune` 回收未引用的共享内容。请在 pip 安装结束后再运行 `cache clean`。
 
 先运行 `osdk prune --dry-run`，查看最多 20 个对象的哈希，以及所有候选对象的总数和逻辑大小。
-文件仍有其他硬链接时，实际释放的磁盘空间可能更少。
+文件仍有其他硬链接时，实际释放的磁盘空间可能更少。清理会等待本版 osdk 发布完对象。
 
 下载副本默认最多保留 2 GiB；更大的模型仍可安装，成功后清掉超预算下载副本。运行 `osdk config set --global download_cache.max_size_bytes 0` 可成功即删。使用 `osdk cache status --json` 查看、`osdk cache trim --dry-run` 预览和 `osdk cache trim` 回收。本地内容和快照记录完整时，下载副本已删也可离线重建模型。
 

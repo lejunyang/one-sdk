@@ -134,7 +134,9 @@ Roots may be absent on a fresh machine. Overlap checks resolve existing ancestor
 
 Only regular files at `<store>/<aa>/<bb>/<hash>` qualify. The hash must have 64 lowercase hex digits and start with `aabb`. GC skips links, temporary files (including `.tmp` and `.tmp-<pid>`) and paths outside this layout. It checks names and references without rehashing file contents.
 
-`osdk prune`, post-SDK-uninstall cleanup, and post-model-remove cleanup call this function directly. Uninstall removes the install tree before GC, and model removal does the same for its model tree. The current implementation has **no claim/lease mechanism and acquires no global GC lock**. Although the module comment in [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) mentions guarding store GC, no GC call site actually uses `FileLock`. It is therefore incorrect to claim that claim GC is globally serialized, or that GC is mutually exclusive with installation/publication of a different version or model.
+`osdk prune` and automatic GC after uninstall or snapshot removal take an exclusive lock on `<store>/.osdk-gc.lock` before scanning and hold it through deletion. SDK and skill tree ingestion and model publication share that lock from before the first object write until their manifests are visible. Model publication also holds it through the final rename and rollback. Multiple publishers can run together.
+
+The CAS lock comes last, after any project registry, download, version or snapshot locks. No asynchronous work runs under it. The OS releases it when the file closes. Keep the lock file in place so processes use the same file. Previews neither create nor acquire it and may see in-progress writes.
 
 Model sync registration and snapshot removal share `<data>/model-refs/registry.lock`.
 Project pruning considers only that project's retired keys. Fresh snapshot
@@ -149,7 +151,7 @@ Unuse with `--keep-snapshot` atomically records the kept snapshot keys in
 `.osdk-kept.json` under the model directory. Explicit `model remove` clears
 the record when it removes the directory.
 
-This leaves a real race window: another process can create a reference between GC's live-set scan and deletion, and an installer can create CAS objects before writing its manifest, allowing concurrent GC to regard those objects as unreachable. Per-version and per-snapshot locks do not close that global window. Production guidance should treat concurrent `prune`/removal and installation as uncoordinated operations.
+Coordination requires a filesystem with working file locks and processes using this protocol. Avoid concurrent changes by older versions or external writers. GC sees only the configured manifest roots. Independent installations with different data or install directories must use distinct stores.
 
 Both `prune --dry-run` and cleanup use `Cas::gc_candidates`. The preview sorts by hash and prints at most 20 hashes with file lengths. Totals include all candidates. Execution runs a fresh scan.
 

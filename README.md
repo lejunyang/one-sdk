@@ -1289,7 +1289,8 @@ running `cache clean`.
 
 Before pruning, run `osdk prune --dry-run` to see up to 20 object hashes and
 the total count and logical size of all candidates. Shared files can make
-the actual disk space recovered smaller.
+the actual disk space recovered smaller. Cleanup waits for concurrent
+publication by this version of osdk.
 
 Download copies default to a 2 GiB retention budget. Larger models still install; oversized copies are removed after success. Set `osdk config set --global download_cache.max_size_bytes 0` to retain none. Inspect with `osdk cache status --json`, preview with `osdk cache trim --dry-run`, and trim with `osdk cache trim`. Models with intact local content and snapshot records can be rebuilt offline after download copies are removed.
 

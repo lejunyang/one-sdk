@@ -122,7 +122,9 @@ uv 0.8.19 起在安装时持有 `<cache>/pkg/uv/.lock` 的共享锁。原生 `ca
 
 只有 `<store>/<aa>/<bb>/<hash>` 下的普通文件才可能被回收。文件名必须是 64 位小写十六进制哈希，前四位与两级目录名 `aabb` 一致。GC 跳过链接、临时文件（包括 `.tmp` 和 `.tmp-<pid>`）及其他路径。扫描核对文件名和引用，不重新计算文件内容的哈希。
 
-`osdk prune`、SDK `uninstall` 后和 `model remove` 后都会直接调用该函数。`uninstall` 先删除安装目录，之后才 GC；model remove 同理。当前实现**没有 claim/lease 机制，也没有获取全局 GC 锁**。尽管 [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 的模块注释提到 guard store GC，实际 GC 调用点没有使用 `FileLock`。因此不能宣称 claim GC 是全局串行的，也不能宣称 GC 与正在进行的不同版本安装/模型发布互斥。
+`osdk prune` 及卸载、删除快照后的自动回收在扫描前独占 `<store>/.osdk-gc.lock`，到删除结束才释放。SDK 和技能写入文件树、模型发布时，从首个对象写入前到清单可见为止持有共享锁。模型发布会持锁到重命名和回滚结束。多个发布者可以同时工作。
+
+有项目登记、下载、版本或快照锁时，最后才取 CAS 锁。持锁期间只做同步操作，文件关闭时释放。不要删除锁文件，以免其他进程锁住另一个文件。预览不会创建或获取锁，可能看到正在写入的内容。
 
 模型项目引用登记和快照删除共用 `<data>/model-refs/registry.lock`。项目 prune
 只在本项目的弃用快照中选候选。新物化的快照在 manifest 中写入 `prune_eligible`，
@@ -133,7 +135,7 @@ uv 0.8.19 起在安装时持有 `<cache>/pkg/uv/.lock` 的共享锁。原生 `ca
 用 `unuse --keep-snapshot` 保留的快照键原子写入同名模型目录内的 `.osdk-kept.json`。
 显式 `model remove` 删除目录时一并清除保留记录。
 
-这会留下实际竞争窗口：GC 的 live-set 扫描与删除之间，另一个进程可能新建引用；安装也可能先产生 CAS 对象、后写 manifest，此时并发 GC 可把尚未被 manifest 声明的对象视为不可达。per-version/per-snapshot 锁无法关闭这个全局窗口。生产文档和运维流程应把并发 `prune`/卸载与安装视为未协调操作。
+这套协调依赖文件系统支持文件锁，且所有参与进程遵循同一协议。避免与旧版或外部程序同时写入。GC 只能看到当前配置的清单目录。使用不同数据目录或安装目录的独立环境应各用各的存储目录。
 
 `prune --dry-run` 和实际回收都调用 `Cas::gc_candidates`。预览按哈希排序，最多打印 20 行对象哈希和长度，仅汇总时计入其余对象。执行时会重新扫描。
 

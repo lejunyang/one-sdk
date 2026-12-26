@@ -1,5 +1,6 @@
 //! Complete both the manifest scan and the candidate scan before unlinking
-//! anything. Neither scan is a lock against concurrent publication.
+//! anything. Publication holds a shared lock until its manifest is visible.
+//! Collection takes the exclusive lock before scanning, preview takes none.
 
 use std::collections::HashSet;
 use std::fs;
@@ -17,9 +18,82 @@ pub struct GcCandidate {
     pub bytes: u64,
 }
 
+// Always acquired last, after any registry, download, version or snapshot
+// lock. Keep this file in place: unlinking it would split concurrent lockers
+// across two inodes. Drop the handle at the end of the synchronous operation.
+const LOCK_FILE: &str = ".osdk-gc.lock";
+
+enum Access {
+    Publish,
+    Collect,
+}
+
+fn lock_store(root: &Path, access: Access) -> Result<fs::File> {
+    let failed = || Error::other("cannot lock CAS for publication or cleanup");
+    let path = root.join(LOCK_FILE);
+    match path.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || dirlink::is_link(&meta) => return Err(failed()),
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(failed()),
+        _ => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|_| failed())?;
+    let meta = file.metadata().map_err(|_| failed())?;
+    if !meta.is_file() || dirlink::is_link(&meta) {
+        return Err(failed());
+    }
+    let attempt = match access {
+        Access::Publish => file.try_lock_shared(),
+        Access::Collect => file.try_lock(),
+    };
+    match attempt {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            tracing::debug!("waiting for CAS lock");
+            match access {
+                Access::Publish => file.lock_shared(),
+                Access::Collect => file.lock(),
+            }
+            .map_err(|_| failed())?;
+        }
+        Err(fs::TryLockError::Error(_)) => return Err(failed()),
+    }
+    Ok(file)
+}
+
 impl Cas {
+    pub(crate) fn begin_publication(&self) -> Result<fs::File> {
+        super::create_dir_all(self.root())?;
+        // Existing installs may use an alias for the store. Publish through
+        // the same lock as its real path, but keep GC strict about roots.
+        let root = fs::canonicalize(self.root()).map_err(|error| Error::io(self.root(), error))?;
+        lock_store(&root, Access::Publish)
+    }
+
     /// Remove objects no manifest under any of the supplied roots references.
     pub fn gc_roots(&self, roots: &[&Path]) -> Result<(usize, u64)> {
+        let (store, exists) = real_root(self.root())?;
+        // Reject overlapping roots before creating lock metadata. Resolve the
+        // roots again under the lock: a first install can create a new tree.
+        validate_roots(&store, roots)?;
+        if !exists {
+            // Validate existing manifests just as a preview would, but never
+            // sweep a store created concurrently without holding its lock.
+            self.gc_candidates(roots)?;
+            return Ok((0, 0));
+        }
+        let _guard = lock_store(&store, Access::Collect)?;
         let objects = self.gc_candidates(roots)?;
         let mut bytes = 0;
         for object in &objects {
@@ -41,21 +115,10 @@ impl Cas {
     /// Inspect the same objects as `gc_roots` without changing any files.
     /// Execution always rescans rather than accepting a stale preview.
     pub fn gc_candidates(&self, roots: &[&Path]) -> Result<Vec<GcCandidate>> {
-        if roots.is_empty() {
-            return Err(Error::other("refusing store GC: no manifest roots"));
-        }
         let (store, exists) = real_root(&self.root)?;
         let mut live = HashSet::new();
-        for configured in roots {
-            let (root, present) = real_root(configured)?;
-            if store.starts_with(&root) || root.starts_with(&store) {
-                return Err(Error::other(
-                    "refusing store GC: store and manifest roots overlap",
-                ));
-            }
-            if present {
-                mark(&root, configured, &mut live)?;
-            }
+        for (root, configured) in validate_roots(&store, roots)? {
+            mark(&root, configured, &mut live)?;
         }
 
         let mut objects = Vec::new();
@@ -92,6 +155,25 @@ impl Cas {
         }
         Ok(objects)
     }
+}
+
+fn validate_roots<'a>(store: &Path, roots: &[&'a Path]) -> Result<Vec<(PathBuf, &'a Path)>> {
+    if roots.is_empty() {
+        return Err(Error::other("refusing store GC: no manifest roots"));
+    }
+    let mut present = Vec::new();
+    for &configured in roots {
+        let (root, exists) = real_root(configured)?;
+        if store.starts_with(&root) || root.starts_with(store) {
+            return Err(Error::other(
+                "refusing store GC: store and manifest roots overlap",
+            ));
+        }
+        if exists {
+            present.push((root, configured));
+        }
+    }
+    Ok(present)
 }
 
 fn lower_hex(name: &str, length: usize) -> bool {
@@ -233,4 +315,50 @@ fn mark(root: &Path, configured: &Path, live: &mut HashSet<String>) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publications_share_one_lock_across_store_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = Cas::new(temp.path().join("store"));
+        let alias = temp.path().join("alias");
+        let publication = cas.begin_publication().unwrap();
+        dirlink::create(cas.root(), &alias).unwrap();
+        let second = fs::File::open(alias.join(LOCK_FILE)).unwrap();
+        second.try_lock_shared().unwrap();
+        let other = Cas::new(&alias).begin_publication().unwrap();
+        drop(publication);
+        drop(second);
+        let probe = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(cas.root().join(LOCK_FILE))
+            .unwrap();
+        assert!(matches!(
+            probe.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(other);
+        probe.try_lock().unwrap();
+    }
+
+    #[test]
+    fn preview_never_creates_a_lock_and_gc_rejects_a_link_in_its_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = Cas::new(temp.path().join("store"));
+        let installs = temp.path().join("installs");
+        let lock = cas.root().join(LOCK_FILE);
+        fs::create_dir(cas.root()).unwrap();
+        assert!(cas.gc_candidates(&[&installs]).unwrap().is_empty());
+        assert!(!lock.exists());
+        fs::create_dir(&installs).unwrap();
+        dirlink::create(&installs, &lock).unwrap();
+        assert!(cas.gc(&installs).is_err());
+        assert!(cas.begin_publication().is_err());
+        assert!(dirlink::exists(&lock));
+    }
 }
