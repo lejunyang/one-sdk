@@ -101,6 +101,11 @@ that no empty progress line escapes, multiple transfer updates are visible,
 
 ## Failure semantics and caveats
 
+- An offline extraction failure retains the archive and reports its tool,
+  version and filename alongside the underlying error. The pipeline suggests
+  fetching another copy only when a source is available and no checksum or
+  attestation has already verified the bytes. A failed verification stops
+  before extraction and keeps its own diagnostic.
 - Each source candidate must complete download, checksum/attestation,
   extraction, and required-directory validation before it is accepted. Failure
   in those stages cleans up that attempt and advances to the next source. CAS

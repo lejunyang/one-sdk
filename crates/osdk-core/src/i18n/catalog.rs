@@ -2027,6 +2027,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.offline_archive_retry",
+        (
+            "Could not extract cached archive {name}. Offline mode kept the file and did not download it again. If damaged, retry online without --offline (OSDK_OFFLINE=false).",
+            "无法解压缓存归档 {name}。离线模式保留原文件，不会重新下载。如果归档损坏，联网后去掉 --offline 重试，必要时设置 OSDK_OFFLINE=false。",
+        ),
+    );
+    m.insert(
+        "err.offline_archive_check",
+        (
+            "Could not extract cached archive {name}. No replacement was downloaded. Check the archive, disk space and permissions.",
+            "无法解压缓存归档 {name}。未重新下载，请检查归档内容、磁盘空间和写入权限。",
+        ),
+    );
+    m.insert(
         "err.checksum_mismatch",
         (
             "checksum mismatch for {name}: expected {expected}, got {actual}",

@@ -310,7 +310,8 @@ async fn run_with_attestation_inner_at(
             Err(error) if ctx.offline => return Err(error),
             Err(error) => {
                 tracing::warn!(
-                    url = %cached_url,
+                    tool = %label,
+                    file = %plan.file_name,
                     error = %error,
                     "cached artifact failed validation; retrying candidate sources"
                 );
@@ -432,9 +433,10 @@ async fn prepare_archive_candidate(
     scratch: &Path,
     expected_checksum: Option<&Checksum>,
 ) -> Result<ArtifactVerification> {
+    let name = format!("{}@{} ({})", plan.tool, plan.version, plan.file_name);
     let verification = verify_artifact(
         archive_path,
-        &format!("{}@{} ({})", plan.tool, plan.version, plan.file_name),
+        &name,
         expected_checksum,
         &ArtifactVerifier {
             client: ctx.client,
@@ -449,11 +451,45 @@ async fn prepare_archive_candidate(
         let _ = std::fs::remove_dir_all(scratch);
     }
     create_dir_all(scratch)?;
-    extract::extract(archive_path, scratch, plan.kind, plan.strip_root)?;
+    if let Err(error) = extract::extract(archive_path, scratch, plan.kind, plan.strip_root) {
+        if !ctx.offline {
+            return Err(error);
+        }
+        // A replacement must have the same verified digest. Fetching those
+        // same bytes again would not resolve an extraction failure.
+        let can_refresh = !plan.urls.is_empty()
+            && expected_checksum.is_none()
+            && verification.authenticated_checksum.is_none();
+        return Err(offline_extraction_error(error, &name, can_refresh));
+    }
     if let Some(subdir) = plan.subdir.as_deref() {
         safe_subdir(scratch, subdir)?;
     }
     Ok(verification)
+}
+
+fn offline_extraction_error(error: Error, name: &str, can_refresh: bool) -> Error {
+    // Keep the failing path, I/O kind and original cause available to callers.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{source}\n{hint}")]
+    struct ExtractionFailure {
+        source: std::io::Error,
+        hint: String,
+    }
+
+    let hint = if can_refresh {
+        crate::t!("err.offline_archive_retry", name = name)
+    } else {
+        crate::t!("err.offline_archive_check", name = name)
+    };
+    match error {
+        Error::Io { path, source } => Error::io(
+            path,
+            std::io::Error::new(source.kind(), ExtractionFailure { source, hint }),
+        ),
+        Error::Other(message) => Error::other(format!("{message}\n{hint}")),
+        other => other,
+    }
 }
 
 fn discard_cached_artifact(path: &Path) {
@@ -1514,13 +1550,44 @@ mod tests {
         };
         let error = run(&plan, &strict).await.unwrap_err();
         assert!(error.to_string().contains("checksum required"));
+        assert!(!error.to_string().contains("--offline"));
 
         let permissive = PipelineCtx {
             require_checksums: false,
             ..strict
         };
         let error = run(&plan, &permissive).await.unwrap_err();
-        assert!(!error.to_string().contains("checksum required"));
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("fixture@2.0.0 (fixture.tgz)"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("--offline"), "{error}");
+
+        let expected = Checksum {
+            algo: HashAlgo::Sha256,
+            hex: "0".repeat(64),
+        };
+        write_cached_checksum(&archive, &expected);
+        let error = run(&plan, &permissive).await.unwrap_err();
+        assert!(matches!(error, Error::ChecksumMismatch { .. }), "{error:?}");
+        assert!(!error.to_string().contains("--offline"));
+        assert_eq!(read_cached_checksum(&archive), Some(expected));
+
+        // Re-fetching identical, digest-matching bytes will not repair the archive.
+        let checked = Checksum {
+            algo: HashAlgo::Sha256,
+            hex: verify::hash_file(&archive, HashAlgo::Sha256).unwrap(),
+        };
+        write_cached_checksum(&archive, &checked);
+        let error = run(&plan, &permissive).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("fixture@2.0.0 (fixture.tgz)"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("without --offline"));
+        assert_eq!(read_cached_checksum(&archive), Some(checked));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

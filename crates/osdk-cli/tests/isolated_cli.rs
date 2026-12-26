@@ -6289,6 +6289,44 @@ fn node_archive_name(version: &str) -> String {
 }
 
 #[test]
+fn offline_node_extraction_failure_names_the_archive_and_keeps_the_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let name = node_archive_name("22.11.0");
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    let archive = downloads.join(&name);
+    let source = downloads.join(format!("{name}.source-url"));
+    let url = b"https://example.test/archive?token=secret";
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(&source, url).unwrap();
+
+    for (bytes, lang, state, hint) in [
+        (&b""[..], "en", "did not download", "without --offline"),
+        (&[0x41; 300][..], "zh", "不会重新下载", "去掉 --offline"),
+    ] {
+        std::fs::write(&archive, bytes).unwrap();
+        let output = run_isolated(
+            root,
+            &["--lang", lang, "-v", "--offline", "install", "node@22.11.0"],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        let cause = if cfg!(windows) {
+            "zip open"
+        } else {
+            "failed to iterate over archive"
+        };
+        for detail in ["node@22.11.0", &name, state, hint, cause] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(!error.contains("secret"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), url);
+        assert!(!root.join("installs/node/22.11.0").exists());
+    }
+}
+
+#[test]
 fn node_cross_arch_lock_uses_target_platform_and_install_rejects_execution() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");
