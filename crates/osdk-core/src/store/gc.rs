@@ -123,7 +123,17 @@ fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
     while let Some(entry) = walk.next() {
         let entry = entry.map_err(scan_error)?;
         let name = entry.file_name();
-        if name != manifest::MANIFEST_FILE && name != MODEL_MANIFEST_FILE {
+        // SDKs and skills can ship arbitrary files named .osdk-model.json.
+        // Only <models>/<name>/snapshots/<key>/ owns snapshot metadata.
+        let model_manifest = name == MODEL_MANIFEST_FILE
+            && root.ends_with("models")
+            && entry.depth() == 4
+            && entry
+                .path()
+                .ancestors()
+                .nth(2)
+                .is_some_and(|path| path.ends_with("snapshots"));
+        if name != manifest::MANIFEST_FILE && !model_manifest {
             // A junction on Windows need not have a symlink file type.
             if entry.file_type().is_dir()
                 && dirlink::is_link(&entry.metadata().map_err(scan_error)?)

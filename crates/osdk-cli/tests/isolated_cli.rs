@@ -5710,11 +5710,18 @@ fn prune_keeps_objects_used_by_staged_skills() {
     std::fs::create_dir(&skill).unwrap();
     let file = skill.join("SKILL.md");
     std::fs::write(&file, "---\nname: demo\ndescription: example\n---\n").unwrap();
+    // This is skill content, even when it resembles a model snapshot path.
+    let docs = skill.join("snapshots/example");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join(".osdk-model.json"), b"example content").unwrap();
     let package = read_skill_dir(&skill).unwrap();
     stage(&dirs, "local:demo", &package, LinkMode::Copy).unwrap();
     let cas = Cas::new(dirs.store);
     let hash = hash_file(&file).unwrap();
     assert!(cas.has_object(&hash));
+    let preview = run_isolated(root, &["prune", "--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("0 object(s), 0 logical bytes"));
     let output = run_isolated(root, &["--yes", "prune"]);
     assert!(output.status.success(), "{output:?}");
     assert!(cas.has_object(&hash));

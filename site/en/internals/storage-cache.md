@@ -128,7 +128,7 @@ Both commands preserve alternate cache directories chosen by users, model-client
 
 ## GC, removal, and the concurrency caveat
 
-`Cas::gc_roots` scans SDK installations, model snapshots and staged skills for `.osdk-manifest.json` and `.osdk-model.json`. A malformed manifest, invalid hash, linked root or manifest, overlapping store and manifest roots, or traversal error stops the scan before deletion.
+`Cas::gc_roots` scans SDK installations, model snapshots and staged skills for `.osdk-manifest.json`. It also reads `models/<name>/snapshots/<key>/.osdk-model.json`. Files with that model filename elsewhere are ordinary payloads. A malformed manifest, invalid hash, linked root or manifest, overlapping store and manifest roots, or traversal error stops the scan before deletion.
 
 Only regular files at `<store>/<aa>/<bb>/<hash>` qualify. The hash must have 64 lowercase hex digits and start with `aabb`. GC skips links, temporary files (including `.tmp` and `.tmp-<pid>`) and paths outside this layout. It checks names and references without rehashing file contents.
 
