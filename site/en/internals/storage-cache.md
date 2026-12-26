@@ -65,6 +65,13 @@ object handle. The store root, both shard directories and the object must be
 free of symlinks and Windows reparse points. Without a trusted store, the
 file-only verifier still treats a link in place of a regular file as drift.
 
+The managed npm prefix refresh checks a linked `npmrc` against the same
+store and digest before replacing it with a regular file. It updates only
+that entry in the install record. On Windows, the writer stages the new
+file and moves the verified link aside under the defaults lock. The two
+renames leave a short gap for readers outside the lock. If publication fails,
+the writer tries to restore the link and keeps the backup if restoration fails.
+
 For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
 digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
 has no CAS object. In-place manifests can track the same file in `files`.

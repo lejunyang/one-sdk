@@ -171,9 +171,11 @@ identical. Tools that update themselves will keep reporting drift after every
 update — for those, `--force` reinstalls the version osdk has pinned, which is
 the point of pinning it.
 
-Managed npm prefix updates maintain the config file’s integrity record, avoiding
-false drift for legitimate refreshes. Existing npmrc edits and other damaged
-files remain detectable; missing old baselines are not rebuilt.
+Managed npm prefix updates refresh the integrity record only for a clean
+`npmrc`. When the installer linked it to the store, osdk checks the target
+and contents before replacing the link with a separate file. The shared
+object stays intact. Existing edits and other damaged files still appear in
+the report. Reinstall with `--force` to repair an incorrect older baseline.
 
 System npm/pnpm diagnosis uses its native global directory and restored environment, separately from packages in the osdk shared directory. npm prefix follows CLI, environment and effective npmrc settings; pnpm uses PNPM_HOME or an explicit global-dir. If the directory cannot be determined, diagnosis gives a prefix/global-dir query instead.
 
