@@ -291,6 +291,8 @@ pub async fn ranked_source_candidates_with_timeout(
                 out.extend(ordered);
                 return Ok(out);
             }
+            #[cfg(feature = "install")]
+            super::overrides::warn_if_unmatched(tool, pin);
         }
     }
 

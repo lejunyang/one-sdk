@@ -94,5 +94,9 @@ expose = ["make"]
 `override_env` 只控制对应缓存覆盖，不启用 system。显式版本、托管锁与 frozen 保持权威；
 外部路径不写安装 receipt 或可移植锁，也不由 uninstall/cache 删除。没有通用 OSDK_TOOL_VERSION。
 
+默认冲突策略 `prefer` 下，若 PATH 中先找到的 `java` 没有配套的 `javac`，不需要 Java 的项目仍可激活并执行其他工具。
+osdk 不会继续找后面的 JDK。用 `osdk current java` 排查，或将 `JAVA_HOME` 指向完整 JDK。
+显式 home、Java 及依赖 JDK 的工具仍会校验。
+
 用 [current TOOL --sources](../current/guide.md#完整来源诊断) 查看项目适用/存在/缺失来源和有效排序；
 默认不运行工具，严格 system 兼容性会标为待验证。`--probe` 显式允许探测，不安装缺失运行时。

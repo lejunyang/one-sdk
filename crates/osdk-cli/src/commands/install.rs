@@ -4,15 +4,8 @@ use super::*;
 
 /// Apply a one-shot `--source` override into the config for this run.
 pub(crate) fn apply_source_override(app: &mut App, tool: &str) {
-    if let Some(id) = app.source_override.clone() {
-        let entry = app
-            .ctx
-            .config
-            .sources
-            .per_tool
-            .entry(tool.to_string())
-            .or_default();
-        entry.pin = Some(id);
+    if let Some(id) = app.source_override.as_deref() {
+        osdk_core::source::overrides::apply(&mut app.ctx, tool, id);
     }
 }
 
@@ -556,7 +549,8 @@ fn exec_in_project_environment(app: &App, command: &[String]) -> Result<std::pro
         .split_first()
         .ok_or_else(|| anyhow!("exec requires a command"))?;
     let cwd = std::env::current_dir()?;
-    let delta = super::maintenance::project_environment(app, &cwd)?;
+    let delta =
+        super::maintenance::project_environment(app, &cwd, Some(&executable_basename(program)))?;
     // Built on the PATH from before any outer activation, so a shell that
     // activated in another directory cannot leak that directory's tools in.
     let env = osdk_core::activate::env_assignments(&delta, &osdk_core::execution::ambient_path())?;

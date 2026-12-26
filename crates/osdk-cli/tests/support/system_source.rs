@@ -259,6 +259,144 @@ fn system_source_home_precedes_path_and_python_prefix_is_verified() {
 
 #[cfg(unix)]
 #[test]
+fn unrelated_projects_activate_without_selecting_a_path_jre() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    configure(root, "['osdk', 'system']", "prefer");
+    let jre = root.join("jre/bin");
+    let jdk = root.join("jdk/bin");
+    for bin in [&jre, &jdk] {
+        write_executable(&bin.join("java"), "#!/bin/sh\necho called > java-called\n");
+    }
+    write_executable(&jdk.join("javac"), "#!/bin/sh\nexit 1\n");
+    let run = |args: &[&str], dirs: &[&Path]| {
+        let path = std::env::join_paths(dirs).unwrap();
+        let out = run_isolated_in_with_env(root, root, args, &[("PATH", path.to_str().unwrap())]);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    for (tool, version) in [("node", "22.3.0"), ("python", "3.12.2")] {
+        let install = root.join("installs").join(tool).join(version);
+        let bin = install.join("bin");
+        write_executable(
+            &bin.join(tool),
+            "#!/bin/sh\nprintf 'managed-%s\\n' \"$0\"\n",
+        );
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\n{tool}='{version}'\n"),
+        )
+        .unwrap();
+        let hook = run(&["hook-env", "--shell", "bash"], &[&jre]);
+        assert!(hook.contains(bin.to_str().unwrap()), "{hook}");
+        let current = run(&["current"], &[&jre]);
+        assert!(current.contains(&format!("{tool} {version}")), "{current}");
+        let output = run(&["--offline", "exec", "--", tool], &[&jre]);
+        assert!(output.contains(bin.to_str().unwrap()), "{output}");
+        let cases: [&[&Path]; 2] = [&[&jre], &[&jre, &jdk]];
+        for dirs in cases {
+            let env: serde_json::Value =
+                serde_json::from_str(&run(&["env", "-f", "json"], dirs)).unwrap();
+            assert!(env.get("JAVA_HOME").is_none(), "{env}");
+            let paths: Vec<_> = std::env::split_paths(env["PATH"].as_str().unwrap()).collect();
+            assert_eq!(paths[0], bin);
+            assert_eq!(&paths[1..], dirs);
+        }
+    }
+    let env: serde_json::Value =
+        serde_json::from_str(&run(&["env", "-f", "json"], &[&jdk, &jre])).unwrap();
+    assert_eq!(
+        env["JAVA_HOME"],
+        root.join("jdk").canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(!root.join("java-called").exists());
+}
+
+#[test]
+fn path_jre_cannot_satisfy_an_explicit_java_or_jvm_request() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    configure(root, "['system']", "prefer");
+    let home = root.join("jre");
+    let bin = home.join("bin");
+    let java = bin.join(format!("java{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(unix)]
+    write_executable(&java, "#!/bin/sh\nexit 0\n");
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&java, b"inert launcher").unwrap();
+    }
+    let path = [("PATH", bin.to_str().unwrap())];
+    let env = run_isolated_in_with_env(root, root, &["env", "-f", "json"], &path);
+    assert!(env.status.success(), "{env:?}");
+    let vars: serde_json::Value = serde_json::from_slice(&env.stdout).unwrap();
+    assert!(vars.get("JAVA_HOME").is_none(), "{vars}");
+
+    let diagnostics = run_isolated_in_with_env(
+        root,
+        root,
+        &["current", "java", "--sources", "--json"],
+        &path,
+    );
+    assert!(!diagnostics.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&diagnostics.stdout).unwrap();
+    assert_eq!(report["resolution_status"], "error");
+    assert!(report["selected"].is_null());
+
+    let reject = |args: &[&str], java_home: &str| {
+        let env = [("PATH", bin.to_str().unwrap()), ("JAVA_HOME", java_home)];
+        let out = run_isolated_in_with_env(root, root, args, &env);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("requires a JDK with javac"),
+            "{args:?}: {out:?}"
+        );
+    };
+    for args in [
+        &["current", "java"][..],
+        &["where", "java"],
+        &["--offline", "exec", "-t", "java", "--", "java"],
+        &["exec", "--", "java"],
+        &["exec", "--", "javac"],
+        &["exec", "--", "mvn"],
+    ] {
+        reject(args, "");
+    }
+    reject(&["env"], home.to_str().unwrap());
+    configure(root, "['system']", "error");
+    reject(&["current"], "");
+    configure(root, "['system']", "prefer");
+    let parent = root.join("parent");
+    let child = parent.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(parent.join(".tool-versions"), "jdk system\n").unwrap();
+    std::fs::write(child.join(".tool-versions"), "nodejs 22\n").unwrap();
+    let inherited = run_isolated_in_with_env(root, &child, &["env"], &path);
+    assert!(!inherited.status.success(), "{inherited:?}");
+    assert!(String::from_utf8_lossy(&inherited.stderr).contains("requires a JDK with javac"));
+
+    for declaration in [
+        "java='system'",
+        "kotlin='system'",
+        "jdk='system'",
+        "mvn='system'",
+        "compiler='java@system'",
+    ] {
+        std::fs::write(
+            root.join("osdk.toml"),
+            format!("[tools]\nnode='22'\n{declaration}\n"),
+        )
+        .unwrap();
+        reject(&["hook-env", "--shell", "bash"], "");
+        reject(&["current"], "");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn system_source_jdk_home_preserves_native_cache_and_companions() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();

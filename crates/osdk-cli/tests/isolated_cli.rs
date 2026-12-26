@@ -490,6 +490,93 @@ fn write_executable(path: &Path, contents: &str) {
 }
 
 #[test]
+fn directory_overrides_reject_files_before_creating_any_roots() {
+    let file = "settings file.toml";
+    for (key, path) in [
+        ("OSDK_DATA_DIR", file),
+        ("OSDK_CACHE_DIR", file),
+        ("OSDK_CONFIG_DIR", file),
+        ("OSDK_STORE_DIR", file),
+        ("OSDK_INSTALL_DIR", file),
+        ("OSDK_CONFIG_DIR", "settings file.toml/"),
+        ("OSDK_CONFIG_DIR", "settings file.toml/sub/dir"),
+    ] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join(file), b"untouched").unwrap();
+        let output = run_isolated_in_with_env(root, root, &["config", "path"], &[(key, path)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{key}: {stderr}");
+        assert!(
+            stderr.contains(key) && stderr.contains(path) && stderr.contains("not a directory"),
+            "{key}: {stderr}"
+        );
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), b"untouched");
+        for name in ["data", "cache", "config", "store", "installs"] {
+            assert!(!root.join(name).exists(), "{key}: created {name}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_overrides_respect_windows_parent_navigation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    std::fs::write(root.join("file"), b"keep").unwrap();
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &["config", "path"],
+        &[("OSDK_CONFIG_DIR", r"file\..\new\config")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root.join("new/config").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_overrides_follow_symlinks_and_preserve_lookup_errors() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    symlink("target", root.join("alias")).unwrap();
+    let target = root.join("target");
+    let run = |path: &str| {
+        run_isolated_in_with_env(root, root, &["cache", "dir"], &[("OSDK_CACHE_DIR", path)])
+    };
+
+    symlink("alias", &target).unwrap();
+    let output = run("alias");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("io error at alias"), "{stderr}");
+    assert!(!stderr.contains("not a directory"), "{stderr}");
+
+    std::fs::remove_file(&target).unwrap();
+    std::fs::write(&target, b"keep").unwrap();
+    for path in ["alias", "alias/"] {
+        let output = run(path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("OSDK_CACHE_DIR") && stderr.contains(path),
+            "{stderr}"
+        );
+    }
+
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    assert!(run("alias").status.success());
+    assert!(target.join("downloads").is_dir());
+}
+
+#[test]
 fn pkg_reports_invalid_keys_in_text_and_json() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -1714,6 +1801,203 @@ fn print_variable_command(name: &str) -> (String, Vec<String>, Vec<(&'static str
             vec!["-c".into(), format!("echo \"[${name}]\"")],
             vec![("PATH", "/usr/bin:/bin".into())],
         )
+    }
+}
+
+#[test]
+fn task_environment_restores_and_unsets_values_from_an_outer_activation() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let argv = |key| {
+        let (program, args, _) = print_variable_command(key);
+        std::iter::once(program)
+            .chain(args)
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let home = argv("JAVA_HOME");
+    let saved = argv("RESTORED");
+    let shell = if cfg!(windows) {
+        "echo shell=[%RESTORED%]"
+    } else {
+        "echo shell=[$RESTORED]"
+    };
+    let binary = osdk();
+    std::fs::write(
+        root.join("osdk.toml"),
+        format!(
+            r#"[tasks.show]
+run = [{{argv=[{home}]}}, {{argv=[{saved}]}}, "{shell}"]
+[tasks.override]
+env = {{ JAVA_HOME = 'task-home', RESTORED = 'task-value' }}
+run = [{{argv=[{home}]}}, {{argv=[{binary:?}, "--offline", "exec", "--no-deps", "--", {saved}]}}]
+"#,
+        ),
+    )
+    .unwrap();
+    let (_, _, host) = print_variable_command("JAVA_HOME");
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        ("OSDK_MANAGED_ENV", "JAVA_HOME,RESTORED"),
+        ("JAVA_HOME", "old-home"),
+        ("OSDK_ORIG_JAVA_HOME_PRESENT", "0"),
+        ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+        ("RESTORED", "old-value"),
+        ("OSDK_ORIG_RESTORED", "user-value"),
+        ("OSDK_ORIG_RESTORED_PRESENT", "1"),
+        ("OSDK_ORIG_RESTORED_SET", "1"),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    let run = |task| {
+        let out =
+            run_isolated_in_with_env(root, root, &["--offline", "run", "--no-deps", task], &vars);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let shown = run("show");
+    assert!(!shown.contains("old-home"), "{shown}");
+    assert!(shown.contains("shell=[user-value]"), "{shown}");
+    assert_eq!(shown.matches("[user-value]").count(), 2, "{shown}");
+    let overridden = run("override");
+    assert!(
+        overridden.contains("[task-home]") && overridden.contains("[task-value]"),
+        "{overridden}"
+    );
+}
+
+#[cfg(feature = "scripts")]
+#[test]
+fn task_environment_agrees_across_lua_readers_and_children() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    std::fs::write(root.join("osdk.toml"), r#"
+[tasks.check]
+env = { TASK_VALUE = 'from-task' }
+lua = '''
+local name = platform.windows and 'task_value' or 'TASK_VALUE'
+local home = platform.windows and 'Java_Home' or 'JAVA_HOME'
+for _, get in ipairs({env, osdk.env, os.getenv}) do
+  assert(get(home) == nil)
+  assert(get("RESTORED") == "user-value")
+  assert(get(name) == "from-task")
+  assert(get("GOPROXY") == "direct")
+  assert(get("OSDK_APPLIED_GOPROXY") == nil)
+  assert(get("OSDK_MANAGED_ENV") == "CARGO_HOME")
+  assert(get("OSDK_ORIG_JAVA_HOME_SET") == nil)
+  assert(get("OSDK_ORIG_CARGO_HOME") == "user-cargo")
+end
+local command = platform.windows and 'echo [%RESTORED%][%TASK_VALUE%]' or 'echo "[$RESTORED][$TASK_VALUE]"'
+assert(exec { command = command }.stdout:find("[user-value][from-task]", 1, true))
+local custom = { [name] = "custom" }
+assert(exec { command = command, env = custom }.stdout:find("[user-value][custom]", 1, true))
+'''
+"#).unwrap();
+    let (_, _, host) = print_variable_command("JAVA_HOME");
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        (
+            "OSDK_MANAGED_ENV",
+            "JAVA_HOME,RESTORED,TASK_VALUE,GOPROXY,CARGO_HOME",
+        ),
+        ("JAVA_HOME", "old-home"),
+        ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+        ("RESTORED", "old-value"),
+        ("OSDK_ORIG_RESTORED", "user-value"),
+        ("OSDK_ORIG_RESTORED_PRESENT", "1"),
+        ("TASK_VALUE", "old-task"),
+        ("GOPROXY", "direct"),
+        ("OSDK_APPLIED_GOPROXY", "off"),
+        ("CARGO_HOME", "old-cargo"),
+        ("OSDK_ORIG_CARGO_HOME", "user-cargo"),
+        ("OSDK_ORIG_CARGO_HOME_SET", "1"),
+        ("OSDK_ORIG_CARGO_HOME_PRESENT", "1"),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    let out = run_isolated_in_with_env(
+        root,
+        root,
+        &["--offline", "run", "--no-deps", "check"],
+        &vars,
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(feature = "scripts")]
+#[test]
+fn task_environment_lua_path_override_replaces_the_managed_prefix() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let custom = root.join("custom tools");
+    std::fs::create_dir(&custom).unwrap();
+    let tool = format!("fixture-tool{}", std::env::consts::EXE_SUFFIX);
+    #[cfg(unix)]
+    write_executable(&custom.join(&tool), "#!/bin/sh\nexit 0\n");
+    #[cfg(windows)]
+    std::fs::write(custom.join(&tool), "fixture").unwrap();
+
+    let install = root.join("installs").join("node").join("22.0.0");
+    let bin = if cfg!(windows) {
+        install.clone()
+    } else {
+        install.join("bin")
+    };
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    let (_, _, host) = print_variable_command("PATH");
+    let custom_path =
+        std::env::join_paths(std::iter::once(custom).chain(std::env::split_paths(&host[0].1)))
+            .unwrap();
+    let path_key = if cfg!(windows) { "Path" } else { "PATH" };
+    let ordinary_key = if cfg!(windows) { "OTHER" } else { "Path" };
+    let record = if cfg!(windows) {
+        "Osdk_Added_Path"
+    } else {
+        "OSDK_ADDED_PATH"
+    };
+    std::fs::write(
+        root.join("osdk.toml"),
+        format!(
+            r#"
+[tools]
+node = "22.0.0"
+[tasks.control]
+env = {{ {ordinary_key} = "ordinary" }}
+lua = '''
+assert(env("OSDK_ADDED_PATH") == env("EXPECTED_BIN"))
+assert(env("PATH"):find(env("EXPECTED_BIN"), 1, true) == 1)
+assert(which("{tool}") == nil)
+'''
+[tasks.custom]
+env = {{ {path_key} = {custom_path:?}, {record} = "stale" }}
+lua = '''
+local expected = env("EXPECTED_PATH")
+assert(env("PATH") == expected, env("PATH"))
+assert(os.getenv("{path_key}") == expected)
+assert(which("{tool}"))
+assert(env("OSDK_ADDED_PATH") == nil)
+assert(os.getenv("OSDK_ADDED_PATH_MATCH") == nil)
+local show = platform.windows and "echo [%PATH%] & if defined OSDK_ADDED_PATH echo leaked"
+  or 'echo "[$PATH]"; if test -n "$OSDK_ADDED_PATH"; then echo leaked; fi'
+local out = exec {{ command = show, check = true }}.stdout
+assert(out:find("[" .. expected .. "]", 1, true) and not out:find("leaked"), out)
+'''
+"#
+        ),
+    )
+    .unwrap();
+    let mut vars: Vec<_> = host.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    vars.extend([
+        ("OSDK_ADDED_PATH", "outer"),
+        ("OSDK_ADDED_PATH_MATCH", "1/1"),
+        ("EXPECTED_BIN", bin.to_str().unwrap()),
+        ("EXPECTED_PATH", custom_path.to_str().unwrap()),
+        ("OSDK_TRUSTED_CONFIG_PATHS", root.to_str().unwrap()),
+    ]);
+    for name in ["control", "custom"] {
+        let out =
+            run_isolated_in_with_env(root, root, &["--offline", "run", "--no-deps", name], &vars);
+        assert!(out.status.success(), "{name}: {out:?}");
     }
 }
 

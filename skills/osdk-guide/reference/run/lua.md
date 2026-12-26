@@ -65,7 +65,7 @@ Lua 指令、`run` / `sh` / `exec` 启动的子进程都受任务 `timeout` 约�
 | `args` | `osdk.args` | 已声明位置参数、option、flag 的名称到字符串值 |
 | `argv` | `osdk.argv` | 未消费参数，Lua 1-based 数组；参数边界原样保留 |
 | `platform` | `osdk.platform` | `{ os, windows, arch }` |
-| `env(name)` | `osdk.env(name)` | 先读任务环境，再读父进程环境；缺失返回 nil |
+| `env(name)` | `osdk.env(name)` | 与 `os.getenv` 同读任务环境。外层激活已撤下的变量取原值，未设置返回 nil |
 
 `args` 和 `argv` 接收命令行点名任务的实参。作为前置任务或任务组成员执行时，这两张表为空。
 
@@ -142,7 +142,7 @@ PATH、timeout 和进程树终止语义。
 - `move(src, dst)`：创建目标父目录后原生 rename；源/目标需在同一文件系统。
 - `remove(p)`：删除文件/符号链接/整棵目录；不存在返回 false。
 - `glob(pattern)`：pattern 相对任务 `dir`，返回排序后的绝对路径数组；拒绝绝对 pattern。
-- `which(program)` / `osdk.which(program)`：按任务 PATH 查可执行文件，缺失返回 nil。
+- `which(program)` / `osdk.which(program)`：按任务 PATH 查可执行文件，缺失返回 nil。任务自己的 `env.PATH` 会整体替换项目路径，在 Windows 上也可写成 `env.Path`。
 
 除 `join`、`parent`、`basename`、`extension` 这类纯词法函数外，相对路径统一从任务
 `dir` 解析。目录符号链接在 Windows 上受宿主权限限制。

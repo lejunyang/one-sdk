@@ -1015,7 +1015,9 @@ Guide: [Agent skills](site/en/guide/ai/skills.md)
 ## Scenario: control sources, offline use, and trust
 
 Let osdk rank available sources, pin a preferred mirror, add a trusted internal
-source, or override the source for one command. Cargo, Conda, isolated project npm
+source, or set a preference for one command with `--source ID`. When ranking
+tool sources, osdk warns if the ID matches none of the eligible candidates
+and continues with the usual ranking policy. Cargo, Conda, isolated project npm
 tools, and Go tools with an explicit pin or `--source` check the source before
 reusing an installed version. Switching sources
 installs from the selected source. A failed switch preserves the old installation.

@@ -17,6 +17,7 @@
 //! ├── downloads/  tmp/  remote/  sources/
 //! ```
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
@@ -400,12 +401,40 @@ impl Dirs {
 
     /// Create the core directory tree (idempotent).
     pub fn ensure(&self) -> Result<()> {
+        // Check all configurable roots before writing any of them. Follow
+        // symlinks and avoid a second filesystem call for existing directories.
+        let mut missing = Vec::new();
+        for (key, path) in [
+            (env_keys::DATA_DIR, &self.data),
+            (env_keys::CACHE_DIR, &self.cache),
+            (env_keys::CONFIG_DIR, &self.config),
+            (env_keys::STORE_DIR, &self.store),
+            (env_keys::INSTALL_DIR, &self.installs),
+        ] {
+            let is_dir = match path.metadata() {
+                Ok(meta) => meta.is_dir(),
+                #[cfg(windows)]
+                Err(e) if windows_file_in_path(path, &e) => false,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    missing.push(path);
+                    continue;
+                }
+                // A trailing separator on a file can fail the lookup itself.
+                Err(e) if e.kind() == ErrorKind::NotADirectory => false,
+                Err(e) => return Err(Error::io(path, e)),
+            };
+            if !is_dir {
+                return Err(Error::other(crate::t!(
+                    "err.directory_required",
+                    key = key,
+                    path = path.display()
+                )));
+            }
+        }
+        for path in missing {
+            create_dir_all(path)?;
+        }
         for d in [
-            &self.data,
-            &self.cache,
-            &self.config,
-            &self.store,
-            &self.installs,
             &self.models(),
             &self.shims(),
             &self.downloads(),
@@ -417,6 +446,32 @@ impl Dirs {
         }
         Ok(())
     }
+}
+
+// Windows can report an invalid name for `file\` or a missing parent for
+// `file\child`. Only diagnose a file after confirming it on disk. Resolve
+// Windows dot segments first so `file\..\new\dir` never probes `file`.
+#[cfg(windows)]
+fn windows_file_in_path(path: &Path, error: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND};
+
+    let skip_leaf = match error.raw_os_error().map(|code| code as u32) {
+        Some(ERROR_INVALID_NAME) => 0,
+        Some(ERROR_PATH_NOT_FOUND) => 1,
+        _ => return false,
+    };
+    let Ok(absolute) = std::path::absolute(path) else {
+        return false;
+    };
+    // Components drops the trailing separator without stripping a drive root.
+    for candidate in absolute.components().as_path().ancestors().skip(skip_leaf) {
+        match candidate.metadata() {
+            Ok(meta) => return !meta.is_dir(),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 const ENCODED_VERSION_PREFIX: &str = "~v1~";

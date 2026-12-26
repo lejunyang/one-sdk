@@ -7,6 +7,9 @@ osdk 读取两类 TOML，字段形状相同：
 
 优先级：CLI → `OSDK_*` 环境变量 → 项目配置 → 用户配置 → 内置默认。
 
+遇到 `not a directory` 时，检查报错中列出的 `OSDK_*_DIR` 和路径。例如，
+`OSDK_CONFIG_DIR` 应指向存放 `config.toml` 的目录。修正变量或清空它以恢复默认值，保留原文件。
+
 用 `osdk config list` 检查配置。字段类型或枚举值报错时，按路径定位，例如
 `settings.node.corepack`、`skills.web.agents`。数组下标从 0 开始，
 `sources.node.custom[1].kind` 指第二个自定义源的 `kind`。有 `extends` 时也要核对继承的文件。

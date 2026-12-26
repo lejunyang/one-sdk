@@ -19,7 +19,9 @@ The default layout is below. The data and cache roots are overridable, while sto
 - `<cache>/pkg`: native downstream package-manager and model-client caches.
 - `<cache>/npm/v1/cache` and `<data>/store/npm`: the cache/store shared by npm-backed isolated, project, and global npm tools; each real project or controlled install root still keeps its own native lock.
 
-`Dirs::ensure` creates the core tree during CLI initialization. Store and installs default to the same data volume so hardlinks work. `OSDK_STORE_DIR` may put the store on another volume, which can force materialization to fall back to reflink or copy.
+`Dirs::ensure` checks the five root paths before creating missing directories during CLI initialization. If a root points to a file, the check fails before any directories are created. Permission errors can still interrupt creation partway through.
+
+Store and installs default to the same data volume so hardlinks work. `OSDK_STORE_DIR` may put the store on another volume, which can force materialization to fall back to reflink or copy.
 Each dynamic root contains `.osdk-install.json` schema 1. Its nested `identity`
 contains `tool`, `version`, `platform`, `scope`, `material_options`,
 `dependencies`, `materials`, and canonical `b3-v2:` `install_id`. This identity

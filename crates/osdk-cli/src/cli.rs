@@ -41,7 +41,7 @@ pub struct GlobalArgs {
     #[arg(short = 'y', long, global = true)]
     pub yes: bool,
 
-    /// Force use of a specific source id for this invocation.
+    /// Prefer this source ID for this invocation. Other eligible sources may still be used.
     #[arg(long, global = true, value_name = "ID")]
     pub source: Option<String>,
 

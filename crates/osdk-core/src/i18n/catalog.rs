@@ -679,6 +679,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "log.source_override_unmatched",
+        (
+            "--source did not match any candidate for {tool}, so osdk will rank the available sources as usual.",
+            "--source 未匹配到 {tool} 的候选源，继续按原有策略排序。",
+        ),
+    );
+    m.insert(
         "msg.source_pinned",
         ("pinned {tool} to source {id}", "已将 {tool} 固定到源 {id}"),
     );
@@ -2069,6 +2076,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.directory_required",
+        (
+            "`{path}` is not a directory. Set `{key}` to a directory path.",
+            "`{path}` 不是目录。请将 `{key}` 设为目录路径。",
+        ),
+    );
+    m.insert(
         "err.untrusted_config",
         (
             "project config is not trusted: {path}\nthese keys need review because they affect what runs on this machine:{requirements}\nreview them, then run `osdk --yes trust {path}` (or set OSDK_TRUSTED_CONFIG_PATHS). Declaring which tools or packages to install needs no trust on its own, except `cargo:` entries, whose build runs package code.",
@@ -2925,8 +2939,8 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     m.insert(
         "help.flag.source",
         (
-            "Force use of a specific source id for this invocation",
-            "本次调用强制使用指定的源 id",
+            "Prefer this source ID for this invocation. Other eligible sources may still be used",
+            "本次调用优先使用指定的源 ID，仍可能使用其他符合条件的源",
         ),
     );
     m.insert(

@@ -50,12 +50,33 @@ use crate::platform::{Platform, PlatformFilter};
 /// Config key carrying a task's platform filter, shared with `[tools]`.
 pub const PLATFORM_FILTER_KEY: &str = "when";
 
-fn is_path_key(key: &str) -> bool {
+fn same_env_key(key: &str, other: &str) -> bool {
     if cfg!(windows) {
-        key.eq_ignore_ascii_case("PATH")
+        key.eq_ignore_ascii_case(other)
     } else {
-        key == "PATH"
+        key == other
     }
+}
+
+fn is_path_key(key: &str) -> bool {
+    same_env_key(key, "PATH")
+}
+
+fn env_value<'a, V>(vars: &'a BTreeMap<String, V>, key: &str) -> Option<&'a V> {
+    #[cfg(windows)]
+    return vars
+        .iter()
+        .find(|(k, _)| same_env_key(k, key))
+        .map(|(_, v)| v);
+    #[cfg(not(windows))]
+    vars.get(key)
+}
+
+#[cfg(feature = "scripts")]
+fn set_script_env(vars: &mut BTreeMap<String, String>, key: String, value: String) {
+    #[cfg(windows)]
+    vars.retain(|name, _| !same_env_key(name, &key));
+    vars.insert(key, value);
 }
 
 /// One entry of a `run` list.

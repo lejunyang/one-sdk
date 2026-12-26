@@ -100,6 +100,8 @@ Conda、HTTP 分别验证解释器和制品记录，并检查损坏状态及跨 
 `tool_order` 还接受 `system`，但必须明确列出；默认值和 `[]` 都禁用它。[系统工具参考](../guide/config/tool-selection#system-tools) 列出适配器、home 优先于 PATH、Windows 仅 `.exe` 的限制、探测及示例。外部工具是绝对执行目标，不伪装成托管版本或安装。显式 CLI 版本、托管锁重放及 frozen deps 保持权威；非 frozen deps 可使用未固定的外部工具，该策略下每次重新验证，不为外部路径写可移植 receipt。动态包工具的运行时 receipt 仍保持托管，不允许与 system 执行混用。
 
 
+只有在计算整个目录的环境或列出全部工具时，解析器才可能略过 PATH 上缺少 `javac` 的 Java。它先排除显式 home、Java 声明和严格冲突检查，再按已注册的工具名、别名、命令名和 `requires_external_jdk` 判断命令或目录是否需要 JDK。任务的间接声明（如 `compiler = "java@system"`）也会参与判断。其他发现和验证错误照常返回。
+
 ### 供其他执行器使用的 shim 解析
 
 CLI 的 `osdk which <命令> [--json]` 与 shim 共享 core 调度器；不启动 shim 子进程，普通 shim 参数保持原样。复用 shim 的归属识别、动态安装验证、全局命令路由、实际 launcher 和运行时路径决策。系统与原 PATH 回退只做无探针的选择，标记 `requires_verification`，因此不承诺原生版本兼容已经验证。托管 Node 的 PATH 冲突采用与实际执行共享的纯路径计划，查询以 override 列表代替生成缓存目录。

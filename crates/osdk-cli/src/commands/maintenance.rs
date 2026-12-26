@@ -297,17 +297,18 @@ pub fn hook_env(app: &App, shell: String) -> Result<()> {
     let cwd = std::env::current_dir()?;
     // Printed above a prompt, a bare "no installed python version matches"
     // names neither osdk nor the way out.
-    let (delta, missing) = project_environment_allowing_missing(app, &cwd).map_err(|error| {
-        let reason = error
-            .downcast_ref::<osdk_core::Error>()
-            .map(|error| error.localized())
-            .unwrap_or_else(|| format!("{error:#}"));
-        anyhow!(t!(
-            "err.hook_env_failed",
-            dir = cwd.display(),
-            error = reason
-        ))
-    })?;
+    let (delta, missing) =
+        project_environment_allowing_missing(app, &cwd, None).map_err(|error| {
+            let reason = error
+                .downcast_ref::<osdk_core::Error>()
+                .map(|error| error.localized())
+                .unwrap_or_else(|| format!("{error:#}"));
+            anyhow!(t!(
+                "err.hook_env_failed",
+                dir = cwd.display(),
+                error = reason
+            ))
+        })?;
     print!("{}", osdk_core::activate::render_hook_env(sh, &delta));
     // A missing pinned tool no longer blocks the rest of the directory; say
     // which one once per directory and set, not above every prompt.
@@ -354,8 +355,9 @@ pub fn hook_env(app: &App, shell: String) -> Result<()> {
 pub(crate) fn project_environment(
     app: &App,
     cwd: &std::path::Path,
+    command: Option<&str>,
 ) -> Result<osdk_core::activate::EnvDelta> {
-    let (delta, missing) = project_environment_allowing_missing(app, cwd)?;
+    let (delta, missing) = project_environment_allowing_missing(app, cwd, command)?;
     warn_missing_tools(cwd, &missing);
     Ok(delta)
 }
@@ -384,12 +386,13 @@ fn warn_missing_tools(cwd: &std::path::Path, missing: &[osdk_core::activate::Mis
 fn project_environment_allowing_missing(
     app: &App,
     cwd: &std::path::Path,
+    command: Option<&str>,
 ) -> Result<(
     osdk_core::activate::EnvDelta,
     Vec<osdk_core::activate::MissingTool>,
 )> {
     let (delta, missing) =
-        osdk_core::activate::compute_env_delta_allowing_missing(&app.ctx, &app.registry, cwd)?;
+        osdk_core::activate::compute_env_delta_for_command(&app.ctx, &app.registry, cwd, command)?;
     Ok((with_shared_layers(app, delta), missing))
 }
 
@@ -418,7 +421,7 @@ pub fn env(app: &App, format: crate::cli::EnvFormat) -> Result<()> {
     use crate::cli::EnvFormat;
     use osdk_core::activate::Shell;
     let cwd = std::env::current_dir()?;
-    let mut delta = project_environment(app, &cwd)?;
+    let mut delta = project_environment(app, &cwd, None)?;
     if delta.set_vars.contains_key("CARGO_HOME") {
         if let Some(home) =
             osdk_core::backend::cargo_package::user_cargo_home_override(&app.ctx, |key| {
@@ -493,7 +496,7 @@ pub(crate) fn task_environment(
     cwd: &std::path::Path,
     required: &[ToolRequest],
 ) -> Result<osdk_core::tasks::runner::TaskEnv> {
-    let (delta, missing) = project_environment_allowing_missing(app, cwd)?;
+    let (delta, missing) = project_environment_allowing_missing(app, cwd, None)?;
     if let Some(required) = first_required_missing(&missing, required) {
         return Err(anyhow!(t!(
             "err.no_installed_match",

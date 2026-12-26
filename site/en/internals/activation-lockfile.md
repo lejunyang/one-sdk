@@ -39,6 +39,8 @@ skipped entry does not affect the positions of restored entries. The displacemen
 record is replaced or cleared with its owning segment. When `osdk exec` and tasks rebuild a child's PATH, they
 pass along a record for the newly prepended segment. Descendants can then
 remove that segment while keeping entries already restored to inherited PATH.
+An explicit task `env` PATH replaces that path for shell, argv and Lua steps.
+Their children carry no insertion record for the outer or current project.
 
 Only entries actually displaced during Zsh activation get a displacement
 record. Manual deletions and later Zsh deduplication can produce the same
@@ -55,7 +57,10 @@ refresh withdraws it. Legacy sessions with just
 `OSDK_ADDED_PATH` use the first full match. Sessions carrying
 `OSDK_ORIGINAL_PATH*` still restore that snapshot once in the shell; native
 readers use it until the shell migrates. Other managed variables are restored
-from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`.
+from `OSDK_ORIG_<KEY>*` and `OSDK_MANAGED_ENV`. Before applying a task's
+`env`, the runner restores variables the current project no longer manages.
+It removes their records from the child environment so nested invocations
+cannot restore them again. Records for variables still managed remain intact.
 
 ## Resolution order and shim priority
 

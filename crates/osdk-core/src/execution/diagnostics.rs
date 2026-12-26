@@ -151,7 +151,7 @@ pub fn inspect(ctx: &Ctx, backend: &dyn Backend, cwd: &Path, probe: bool) -> Rep
                 "system is opt-in; omitted sources never enable it".into(),
             )
         } else if source == System {
-            match discover(ctx, backend.id(), cwd) {
+            match discover(ctx, backend.id(), cwd, SelectionScope::Active) {
                 Ok(Some(target)) => {
                     system_present = true;
                     locations.push(target.executable);

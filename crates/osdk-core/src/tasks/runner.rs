@@ -429,6 +429,31 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
     })
 }
 
+/// Restore only variables an outer hook owned and this directory no longer
+/// sets. Keep removals distinct from empty values and preserve native strings
+/// when passing a saved value to a child.
+#[derive(Clone, Default)]
+pub(super) struct RestoredEnv(BTreeMap<String, Option<std::ffi::OsString>>);
+
+impl RestoredEnv {
+    pub(super) fn apply(&self, child: &mut Command) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => child.env(key, value),
+                None => child.env_remove(key),
+            };
+        }
+    }
+
+    #[cfg(feature = "scripts")]
+    pub(super) fn read(&self, key: &str) -> Option<String> {
+        match super::env_value(&self.0, key) {
+            Some(value) => value.as_ref()?.to_str().map(str::to_owned),
+            None => std::env::var(key).ok(),
+        }
+    }
+}
+
 /// Environment handed to every task process.
 #[derive(Debug, Clone, Default)]
 pub struct TaskEnv {
@@ -439,16 +464,57 @@ pub struct TaskEnv {
 }
 
 impl TaskEnv {
+    // Reconstruct the hook's unset list against the final activation layers.
+    // Do this before task overrides so a nested osdk sees them as user values.
+    fn restored(&self) -> RestoredEnv {
+        let previous = std::env::var("OSDK_MANAGED_ENV").unwrap_or_default();
+        let mut kept = Vec::new();
+        let mut edits = BTreeMap::new();
+        for key in previous
+            .split(',')
+            .filter(|k| crate::activate::valid_env_name(k))
+        {
+            if super::env_value(&self.set_vars, key).is_some() {
+                kept.push(key);
+                continue;
+            }
+            edits.insert(key.into(), crate::execution::original_env(key));
+            for suffix in ["", "_SET", "_PRESENT"] {
+                edits.insert(format!("OSDK_ORIG_{key}{suffix}"), None);
+            }
+            if super::same_env_key(key, "GOPROXY") {
+                edits.insert(crate::execution::APPLIED_GOPROXY.into(), None);
+            }
+        }
+        if !edits.is_empty() {
+            let managed = (!kept.is_empty()).then(|| kept.join(",").into());
+            edits.insert("OSDK_MANAGED_ENV".into(), managed);
+        }
+        RestoredEnv(edits)
+    }
+
+    /// Shell, argv and Lua must agree on both the value and the part osdk
+    /// owns. A task-supplied PATH belongs entirely to the task.
     fn path(
         &self,
         ambient: &str,
-    ) -> std::result::Result<std::ffi::OsString, std::env::JoinPathsError> {
-        std::env::join_paths(
+        task: Option<&TaskDef>,
+    ) -> std::result::Result<(std::ffi::OsString, usize), std::env::JoinPathsError> {
+        if let Some((_, value)) = task.and_then(|def| {
+            def.env
+                .iter()
+                .rev()
+                .find(|(key, _)| super::is_path_key(key))
+        }) {
+            return Ok((value.into(), 0));
+        }
+        let path = std::env::join_paths(
             self.path_prepend
                 .iter()
                 .cloned()
                 .chain(std::env::split_paths(ambient)),
-        )
+        )?;
+        Ok((path, self.path_prepend.len()))
     }
 
     /// Apply this environment plus the task's own vars to a command.
@@ -463,24 +529,15 @@ impl TaskEnv {
         current_path: &str,
         root: &Path,
     ) {
+        self.restored().apply(command);
         for (key, value) in &self.set_vars {
             command.env(key, value);
         }
-        // Set even with nothing to prepend: `current_path` is the inherited
-        // PATH without an outer activation's entries, which the child would
-        // otherwise inherit.
-        let path = self.path(current_path);
-        if let Ok(path) = &path {
-            command.env("PATH", path);
-        }
-        for (key, value) in &task.env {
-            command.env(key, value);
-        }
-        let custom_path = task.env.keys().any(|key| super::is_path_key(key));
-        if custom_path {
-            crate::execution::clear_path_record(command);
-        } else if let Ok(path) = path {
-            crate::execution::apply_path_record(command, &path, self.path_prepend.len());
+        command.envs(&task.env);
+        // Even with no prefix, the ambient path excludes any outer activation.
+        if let Ok((path, prefix_len)) = self.path(current_path, Some(task)) {
+            command.env("PATH", &path);
+            crate::execution::apply_path_record(command, &path, prefix_len);
         }
         command.env(TASK_MARKER, "1");
         command.env(TASK_NAME_VAR, name);
@@ -607,17 +664,15 @@ impl Spawner for ProcessSpawner {
         let mut env: BTreeMap<String, String> = self.env.set_vars.clone();
         if let Some(def) = self.defs.get(task) {
             for (key, value) in &def.env {
-                env.insert(key.clone(), value.clone());
+                super::set_script_env(&mut env, key.clone(), value.clone());
             }
         }
         let arguments = self.arguments_for(task).cloned().unwrap_or_default();
         env.extend(arguments.env_vars());
-        if let Ok(path) = self.env.path(&self.base_path) {
-            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        if let Ok((path, prefix_len)) = self.env.path(&self.base_path, self.defs.get(task)) {
+            super::set_script_env(&mut env, "PATH".into(), path.to_string_lossy().into_owned());
             crate::execution::clear_mapped_path_record(&mut env);
-            if let Some(record) =
-                crate::execution::path_prefix_record(&path, self.env.path_prepend.len())
-            {
+            if let Some(record) = crate::execution::path_prefix_record(&path, prefix_len) {
                 env.extend(
                     record
                         .into_iter()
@@ -643,7 +698,7 @@ impl Spawner for ProcessSpawner {
             env,
             timeout: self.timeout,
         };
-        script::eval(source, &context)
+        script::eval_with_restored(source, &context, self.env.restored())
     }
 
     fn run_argv(&mut self, task: &str, argv: &[String], dir: &Path) -> Result<i32> {

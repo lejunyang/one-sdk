@@ -19,7 +19,9 @@ osdk 把持久安装状态、内容寻址对象和可丢弃缓存分开。目录
 - `<cache>/pkg`：下游包管理器与模型客户端的原生缓存。
 - `<cache>/npm/v1/cache` 与 `<data>/store/npm`：npm 驱动的隔离、项目与全局 npm 工具共享的 cache/store；每个真实项目或受控安装根仍保留自己的原生 lock。
 
-`Dirs::ensure` 在 CLI 初始化时建立核心目录。默认 store 与 installs 同在 data volume，便于 hardlink；`OSDK_STORE_DIR` 可把 store 移到其他卷，但这可能让物化回退到 reflink 或 copy。
+`Dirs::ensure` 在 CLI 初始化时先检查五个根路径，再创建缺少的目录。若某个根指向普通文件，检查就会停止，不会创建其他目录。创建阶段仍可能因权限等原因中途失败。
+
+默认 store 与 installs 同在 data volume，便于 hardlink；`OSDK_STORE_DIR` 可把 store 移到其他卷，但这可能让物化回退到 reflink 或 copy。
 每个动态根包含 `.osdk-install.json` schema 1；其嵌套 `identity` 包含 `tool`、`version`、
 `platform`、`scope`、`material_options`、`dependencies`、`materials` 与规范 `b3-v2:`
 `install_id`。复用、activation、shim 分发、`where`、uninstall 与 `reshim` 都由该身份驱动，

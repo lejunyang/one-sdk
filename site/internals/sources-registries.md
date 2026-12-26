@@ -22,7 +22,8 @@ osdk 有两套独立的网络选择机制，不能混为一谈：
 既有候选 endpoint 相同时不重复加入，避免同一主机被探测两次。`mode = "env"` 时该
 候选取代整个列表，缺失或不合法即报错。
 
-由于折叠发生在 pin 处理之前，显式 pin 与 `--source` 仍然优先；`env` 这个保留 id
+先合并环境镜像，再处理 pin 与 `--source`。因此在 `auto` 模式下，匹配的显式选择优先，
+而在 `env` 模式下，只有 `env` 能匹配。`env` 这个保留 id
 不会出现在任何 per-tool `custom` 列表里，所以 Go 的私有 module 收窄逻辑
 （`retain` 只保留 custom 与 pin 的 id）依然能把环境变量候选排除，私有 module path
 不会因为设了 `GOPROXY` 而发往公开 proxy。`refresh` 探测的集合与选择时一致，否则
@@ -31,7 +32,7 @@ osdk 有两套独立的网络选择机制，不能混为一谈：
 
 [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs) 的算法是：
 
-1. 显式 pin 或一次性 `--source` 命中时移到首位，其余 source 仍作为 fallback；当前一次性覆盖先按用户输入工具名写入，因此调用必须使用规范 backend ID，别名不会收到该覆盖；
+1. 显式 pin 或一次性 `--source` 匹配时移到首位，其余候选保留作回退。一次性覆盖按用户输入的工具名写入，须使用规范 backend ID。只有这次覆盖未匹配到后端筛选后的非空候选列表时才提示，解析和安装共用一次提示。
 2. offline 时不探测；有候选集合指纹匹配的缓存时复用其排序，否则使用 priority 顺序；
 3. `ordered` / `pinned` 策略也直接使用该顺序；
 4. `auto` 优先读取按工具缓存的 probe 结果；全部缓存结果都在 TTL 内才算有效。cache schema 2 同时校验候选集合指纹，因此 URL、顺序、priority、enabled、凭据转发或 header 变化后不会沿用旧结果；header 值只保存 hash；

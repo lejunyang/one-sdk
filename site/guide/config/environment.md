@@ -19,8 +19,9 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 | `OSDK_STORE_DIR` | 内容寻址存储 | `<data>/store` |
 | `OSDK_INSTALL_DIR` | SDK 安装目录 | `<data>/installs` |
 
-安装脚本会询问前三项并写进 shell 启动文件，通常不必手工设置。设成空值等于没有设置。派生目录与 CAS 见
-[目录与存储](./storage)。
+安装脚本会询问前三项并写进 shell 启动文件，通常不必手工设置。设成空值等于没有设置。
+osdk 会自动创建缺少的目录。如果路径指向普通文件，报错会指出路径和对应变量。
+例如，`OSDK_CONFIG_DIR` 应指向存放 `config.toml` 的目录。派生目录与 CAS 见[目录与存储](./storage)。
 
 ## 行为设置
 

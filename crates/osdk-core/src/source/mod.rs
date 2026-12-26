@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 pub mod env;
 pub use env::SourceMode;
+#[cfg(feature = "install")]
+pub mod overrides;
 pub mod select;
 
 /// A URL template with `{version}`, `{os}`, `{arch}`, `{file}`, `{ext}`
