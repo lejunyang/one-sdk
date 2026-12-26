@@ -16,6 +16,8 @@ use crate::store::Cas;
 use crate::version::{ToolRequest, ToolVersion, VersionInfo};
 
 pub mod android;
+#[cfg(feature = "install")]
+mod archive_command;
 pub mod bun;
 pub mod cargo_package;
 pub mod conda;

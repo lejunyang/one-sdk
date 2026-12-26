@@ -117,12 +117,7 @@ impl Backend for BunBackend {
             offline: ctx.config.settings.offline,
             require_checksums: ctx.config.settings.require_checksums,
         };
-        pipeline::run(&plan, &pctx).await?;
-        ensure_executable(
-            &ctx.dirs.install_path(self.id(), &tv.version),
-            ctx.platform.os,
-        );
-        Ok(())
+        super::archive_command::install_runtime(&plan, &pctx, ctx.platform.os, "bin/bun").await
     }
 
     fn bin_paths(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
@@ -169,26 +164,6 @@ fn exposed_bin_names(discovered: Vec<String>) -> Vec<String> {
         .collect::<std::collections::BTreeSet<_>>();
     names.extend(BunBackend.declared_bin_names());
     names.into_iter().collect()
-}
-
-fn ensure_executable(install_dir: &std::path::Path, os: Os) {
-    if os == Os::Windows {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = install_dir.join("bin/bun");
-        if let Ok(meta) = std::fs::metadata(&bin) {
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o755);
-            let _ = std::fs::set_permissions(&bin, perms);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = install_dir;
-    }
 }
 
 #[cfg(test)]

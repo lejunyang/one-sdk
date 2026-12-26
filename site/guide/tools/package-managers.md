@@ -50,6 +50,8 @@ pnpm 从完整 `pnpm` package 解析版本和安装 JavaScript distribution，�
 启动；它不会直接提取只含 SEA 二进制的 `@pnpm/<os>-<arch>` package。pnpm 9 的 `.cjs`
 入口和新版本的 `.mjs` 入口都支持。Bun 与 Deno 则直接以当前平台实际安装的 npm
 platform package 为准。
+在 Unix 上，如果 Bun 或 Deno 的包里缺少执行权限，osdk 只给本次安装的命令补权限。
+其他内容相同的文件保留原权限。
 
 npm 和 Yarn 的 launcher 调用 `PATH` 中的 Node。只要一次请求含 `npm`、`pnpm` 或
 `yarn` 而没有 Node，osdk 就自动加入 Node：先按项目规则选择版本，找不到时用

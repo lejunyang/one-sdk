@@ -123,7 +123,7 @@ fn unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<()> {
 /// Links are created only after every regular entry is written, so no file is
 /// ever written *through* a link the archive planted (the zip-slip variant tar
 /// extractors guard against), and each target is validated by
-/// [`zip_link_target`] to resolve inside the archive. `strip_root` matters
+/// [`archive_link_target`] to resolve inside the archive. `strip_root` matters
 /// because a link that stays inside the scratch directory can still climb out
 /// of the single top-level directory the install keeps.
 fn unpack_zip(archive: &Path, dest: &Path, strip_root: bool) -> Result<()> {
@@ -194,7 +194,7 @@ fn unpack_zip(archive: &Path, dest: &Path, strip_root: bool) -> Result<()> {
             Some(root) => relative.strip_prefix(root).unwrap_or(&relative),
             None => relative.as_path(),
         };
-        let resolved = zip_link_target(within, &target).ok_or_else(|| {
+        let resolved = archive_link_target(within, &target).ok_or_else(|| {
             Error::other(format!(
                 "zip symlink `{}` -> `{target}` points outside the archive",
                 relative.display()
@@ -277,7 +277,7 @@ pub fn zip_link_stubs(install_root: &Path, archive: &Path) -> Result<Vec<String>
 /// host), and any `..` after a name. The last rule is what keeps the check
 /// lexical: `a/b/..` is only `a/` if `b` is not itself a link, and once a name
 /// may be a link, climbing back out of it could leave the tree.
-fn zip_link_target(link: &Path, target: &str) -> Option<PathBuf> {
+pub(crate) fn archive_link_target(link: &Path, target: &str) -> Option<PathBuf> {
     if target.is_empty() || target.starts_with('/') || target.contains(['\\', ':', '\0']) {
         return None;
     }
@@ -655,11 +655,11 @@ mod tests {
     fn zip_link_targets_stay_inside_the_kept_root() {
         let link = Path::new("bin/sub/clang");
         assert_eq!(
-            zip_link_target(link, "clang-21"),
+            archive_link_target(link, "clang-21"),
             Some(PathBuf::from("clang-21"))
         );
         assert_eq!(
-            zip_link_target(link, "./../../lib/./x"),
+            archive_link_target(link, "./../../lib/./x"),
             Some(["..", "..", "lib", "x"].iter().collect())
         );
         for refused in [
@@ -673,10 +673,10 @@ mod tests {
             "a/../b",
             "nul\0byte",
         ] {
-            assert_eq!(zip_link_target(link, refused), None, "{refused:?}");
+            assert_eq!(archive_link_target(link, refused), None, "{refused:?}");
         }
         // A top-level link cannot climb at all.
-        assert_eq!(zip_link_target(Path::new("l"), "../x"), None);
+        assert_eq!(archive_link_target(Path::new("l"), "../x"), None);
     }
 
     /// A link may not be created through another link the archive planted,

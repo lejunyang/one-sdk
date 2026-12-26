@@ -2,7 +2,7 @@
 //! launchers belong to this install, even when the archive shipped the same name.
 
 use crate::error::{Error, Result};
-use crate::pipeline::{self, FinalizeFiles, InstallPlan, PipelineCtx};
+use crate::pipeline::{self, InstallPlan, PipelineCtx};
 use crate::store::dirlink;
 use crate::store::manifest::{FileEntry, Manifest};
 use std::io::Write;
@@ -23,7 +23,7 @@ fn check_directory(path: &Path) -> Result<()> {
 pub(super) async fn install(
     plan: &InstallPlan,
     ctx: &PipelineCtx<'_>,
-    finalize: FinalizeFiles,
+    finalize: fn(&Path, &mut Manifest) -> Result<()>,
 ) -> Result<PathBuf> {
     let root = ctx.dirs.install_path(&plan.tool, &plan.version);
     check_directory(root.parent().unwrap())?;

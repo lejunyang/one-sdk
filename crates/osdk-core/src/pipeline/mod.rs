@@ -223,7 +223,7 @@ pub(crate) async fn run_with_attestation_unfinalized_at(
     run_with_attestation_inner_at(plan, ctx, attestation, Some(locator), None).await
 }
 
-pub(crate) type FinalizeFiles = fn(&Path, &mut Manifest) -> Result<()>;
+type FinalizeFiles<'a> = &'a (dyn Fn(&Path, &mut Manifest) -> Result<()> + Sync);
 
 /// Generate backend-owned files under the fixed install lock, only on a
 /// fresh materialization and before publishing the receipt and marker.
@@ -231,9 +231,9 @@ pub(crate) type FinalizeFiles = fn(&Path, &mut Manifest) -> Result<()>;
 pub(crate) async fn run_with_finalizer(
     plan: &InstallPlan,
     ctx: &PipelineCtx<'_>,
-    finalize: FinalizeFiles,
+    finalize: impl Fn(&Path, &mut Manifest) -> Result<()> + Send + Sync,
 ) -> Result<PathBuf> {
-    run_with_attestation_inner_at(plan, ctx, None, None, Some(finalize)).await
+    run_with_attestation_inner_at(plan, ctx, None, None, Some(&finalize)).await
 }
 
 async fn run_with_attestation_inner_at(
@@ -241,7 +241,7 @@ async fn run_with_attestation_inner_at(
     ctx: &PipelineCtx<'_>,
     attestation: Option<&GithubAttestation>,
     locator: Option<&InstallLocator>,
-    finalize: Option<FinalizeFiles>,
+    finalize: Option<FinalizeFiles<'_>>,
 ) -> Result<PathBuf> {
     let install_dir = locator
         .map(|locator| locator.install_root().to_path_buf())

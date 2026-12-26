@@ -116,14 +116,7 @@ impl Backend for DenoBackend {
             offline: ctx.config.settings.offline,
             require_checksums: ctx.config.settings.require_checksums,
         };
-        pipeline::run(&plan, &pctx).await?;
-
-        // The extracted `deno` needs the executable bit (zip may not preserve it).
-        ensure_executable(
-            &ctx.dirs.install_path(self.id(), &tv.version),
-            ctx.platform.os,
-        );
-        Ok(())
+        super::archive_command::install_runtime(&plan, &pctx, ctx.platform.os, "deno").await
     }
 
     fn bin_paths(&self, ctx: &Ctx, tv: &ToolVersion) -> Result<Vec<PathBuf>> {
@@ -164,27 +157,6 @@ impl Backend for DenoBackend {
 
     fn idiomatic_files(&self) -> &[&str] {
         &[".dvmrc"]
-    }
-}
-
-/// Give the extracted `deno` binary the executable bit on Unix.
-fn ensure_executable(install_dir: &std::path::Path, os: Os) {
-    if os == Os::Windows {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = install_dir.join("deno");
-        if let Ok(meta) = std::fs::metadata(&bin) {
-            let mut perms = meta.permissions();
-            perms.set_mode(perms.mode() | 0o755);
-            let _ = std::fs::set_permissions(&bin, perms);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = install_dir;
     }
 }
 

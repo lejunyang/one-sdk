@@ -76,6 +76,9 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
    Each launcher replaces the directory entry with a private file, leaving
    shared bytes and permissions intact. Only the launcher entries change in
    the new manifest. Generation failure stops publication.
+   Bun and Deno use the same lock to add missing Unix permissions. The installer
+   checks a private copy against the recorded hash before replacing the command
+   and recording its new mode. It never changes permissions on the shared object.
 9. Write `.osdk-artifact.json`. Fixed tools record a digest of its bytes in the install manifest before writing `.osdk-complete` last.
 
 Before materialization, the pipeline rejects entries at the selected root
