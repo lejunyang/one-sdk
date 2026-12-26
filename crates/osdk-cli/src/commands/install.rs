@@ -549,7 +549,8 @@ fn exec_in_project_environment(app: &App, command: &[String]) -> Result<std::pro
         .split_first()
         .ok_or_else(|| anyhow!("exec requires a command"))?;
     let cwd = std::env::current_dir()?;
-    let delta = super::maintenance::project_environment(app, &cwd)?;
+    let delta =
+        super::maintenance::project_environment(app, &cwd, Some(&executable_basename(program)))?;
     // Built on the PATH from before any outer activation, so a shell that
     // activated in another directory cannot leak that directory's tools in.
     let env = osdk_core::activate::env_assignments(&delta, &osdk_core::execution::ambient_path())?;

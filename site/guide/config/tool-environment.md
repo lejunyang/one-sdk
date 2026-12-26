@@ -37,6 +37,9 @@
 
 显式设置的受支持 home 先于 PATH 搜索，必须为包含合格可执行文件的绝对目录；无效 home 报错，不静默回退到 PATH。osdk 会先还原自身激活时注入的值为原始环境，避免把托管安装误当系统工具。Java 配套命令来自同一规范化 JDK；显式 Python venv 在探测时必须与解释器的 `sys.prefix` 一致。
 
+启用 `system` 并使用默认的 `tool_conflicts = "prefer"` 时，如果 PATH 中先找到的 `java` 没有配套的 `javac`，纯 Node 或 Python 项目仍可使用 `hook-env`、`env`、`exec -- node` 和不带工具名的 `current`。osdk 不设置 `JAVA_HOME`，也不继续找 PATH 后面的 JDK。
+若显式设置了 `JAVA_HOME`，或项目声明了 Java 或依赖 JDK 的工具，上述命令选择系统 Java 时仍会检查 `java` 和 `javac` 是否来自同一 JDK。`osdk current java` 和 `osdk exec -- java` 也会做这项检查。
+
 版本验证执行 `java -version`、`go version`、`zig version`，其他适配器使用 `--version`。Node 要求 `vMAJOR.MINOR.PATCH`，Python 要求稳定版 `Python MAJOR.MINOR.PATCH`，Go 使用稳定版原生 banner，Java 使用受支持的数字版本。JS 管理器/Bun/Zig 要求稳定 semver；Deno 原生 banner 可识别。探测限制为三秒、每个输出流 8 KiB。不支持的预发布/自定义 banner、Java 8 下划线版本会验证失败；失败后不安装替代品。
 
 [来源诊断](./tool-selection#inspect-sources)默认**不执行工具**，显式 `--probe` 才允许探测。普通 `current` 跟随执行策略：`prefer` 不探测，`error` 可能为了检查兼容性而探测；来源诊断则明确延迟这一步，直到用户请求。

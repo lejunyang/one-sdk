@@ -391,6 +391,16 @@ pub fn compute_env_delta_allowing_missing(
     registry: &Registry,
     cwd: &std::path::Path,
 ) -> crate::Result<(EnvDelta, Vec<MissingTool>)> {
+    compute_env_delta_for_command(ctx, registry, cwd, None)
+}
+
+/// As above, keeping a directly invoked tool or companion required by exec.
+pub fn compute_env_delta_for_command(
+    ctx: &Ctx,
+    registry: &Registry,
+    cwd: &std::path::Path,
+    command: Option<&str>,
+) -> crate::Result<(EnvDelta, Vec<MissingTool>)> {
     let mut missing = Vec::new();
     let mut path_prepend = Vec::new();
     let mut system_paths = Vec::new();
@@ -416,7 +426,14 @@ pub fn compute_env_delta_allowing_missing(
         };
         if crate::execution::enabled(ctx) {
             if let Some(crate::execution::ExecutionTarget::System(system)) =
-                crate::execution::resolve(ctx, backend.as_ref(), cwd)?.target
+                crate::execution::resolve_for_directory(
+                    ctx,
+                    registry,
+                    backend.as_ref(),
+                    cwd,
+                    command,
+                )?
+                .target
             {
                 if system
                     .published_names(ctx)

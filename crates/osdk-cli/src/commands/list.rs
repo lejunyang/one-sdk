@@ -152,13 +152,23 @@ pub(crate) async fn android_api_levels(
 
 pub fn current(app: &App, tool: Option<String>) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let backends: Vec<_> = match tool {
-        Some(t) => vec![app.registry.get(&t)?],
+    let backends: Vec<_> = match &tool {
+        Some(t) => vec![app.registry.get(t)?],
         None => all_display_backends(app)?,
     };
     let mut any = false;
     for backend in backends {
-        let selection = osdk_core::execution::resolve(&app.ctx, backend.as_ref(), &cwd)?;
+        let selection = if tool.is_some() {
+            osdk_core::execution::resolve(&app.ctx, backend.as_ref(), &cwd)?
+        } else {
+            osdk_core::execution::resolve_for_directory(
+                &app.ctx,
+                &app.registry,
+                backend.as_ref(),
+                &cwd,
+                None,
+            )?
+        };
         let overridden = overridden_declarations(&selection.evidence);
         match selection.target {
             Some(osdk_core::execution::ExecutionTarget::System(system)) => println!(

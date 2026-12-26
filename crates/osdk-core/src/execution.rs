@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::backend::registry::Registry;
 use crate::backend::{Backend, Ctx};
 use crate::config::{ToolConflictPolicy, ToolSource};
 use crate::error::{Error, Result};
@@ -19,7 +20,7 @@ use crate::process::{
     CaptureLimits, CommandOutcome, CommandRunner, CommandSpec, SystemCommandRunner,
 };
 use crate::version::resolver::{ActiveVersion, SelectionEvidence};
-use crate::version::{VersionInfo, VersionSpec};
+use crate::version::{ToolRequest, VersionInfo, VersionSpec};
 
 #[derive(Debug, Clone)]
 pub enum ExecutionTarget {
@@ -535,7 +536,79 @@ fn on_ambient_path<T>(mut candidate: impl FnMut(&Path) -> Option<T>) -> Option<T
         .find_map(|dir| candidate(&dir))
 }
 
-fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
+enum SelectionScope<'a> {
+    Active,
+    Declared,
+    Directory {
+        registry: &'a Registry,
+        command: Option<&'a str>,
+    },
+}
+
+impl SelectionScope<'_> {
+    // Called only when PATH's first eligible java has no matching compiler.
+    // An explicit Java request or a JVM tool must still see that error.
+    fn may_skip_path_jre(&self, ctx: &Ctx, cwd: &Path) -> Result<bool> {
+        let Self::Directory { registry, command } = self else {
+            return Ok(false);
+        };
+        let needs_jdk = |tool: &str| tool == "java" || crate::shim::requires_external_jdk(tool);
+        // Like task tool resolution, a registered key takes precedence over
+        // its value. Only an unregistered key can name another tool by value.
+        for (key, spec) in &ctx.config.tools {
+            let backend = registry.get(key).ok().or_else(|| {
+                let request = ToolRequest::parse(spec).ok()?;
+                registry.get(&request.backend).ok()
+            });
+            if backend.is_some_and(|b| needs_jdk(b.id())) {
+                return Ok(false);
+            }
+        }
+        for backend in registry.all().iter().filter(|b| needs_jdk(b.id())) {
+            if command.is_some_and(|name| {
+                name == backend.id()
+                    || backend.aliases().contains(&name)
+                    || backend
+                        .declared_bin_names()
+                        .iter()
+                        .any(|bin| bin.eq_ignore_ascii_case(name))
+            }) {
+                return Ok(false);
+            }
+            // The merged config includes only the nearest .tool-versions.
+            // Ancestors can still select another tool under its id or alias.
+            let names = std::iter::once(backend.id()).chain(backend.aliases().iter().copied());
+            for name in names {
+                if name == "java" {
+                    continue; // The resolver already checked Java's own declaration.
+                }
+                let files = if name == backend.id() {
+                    backend.idiomatic_files()
+                } else {
+                    &[]
+                };
+                if crate::version::resolver::resolve_active_config_declared(
+                    name,
+                    cwd,
+                    &ctx.config,
+                    files,
+                )?
+                .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn discover(
+    ctx: &Ctx,
+    tool: &str,
+    cwd: &Path,
+    scope: SelectionScope<'_>,
+) -> Result<Option<SystemTarget>> {
     let Some((names, home)) = adapter(tool) else {
         return Ok(None);
     };
@@ -571,50 +644,51 @@ fn discover(ctx: &Ctx, tool: &str, cwd: &Path) -> Result<Option<SystemTarget>> {
     if chosen.is_none() {
         chosen = on_ambient_path(|dir| find_in(ctx, dir, names)).map(|path| (path, "PATH".into()));
     }
-    let _ = cwd;
-    chosen
-        .map(|(mut executable, origin)| {
-            let canonical =
-                dunce::canonicalize(&executable).map_err(|e| Error::io(&executable, e))?;
-            if tool == "java" {
-                let root = canonical
-                    .parent()
-                    .and_then(Path::parent)
-                    .ok_or_else(|| Error::config("system Java has no JDK home"))?;
-                if find_in(ctx, &root.join("bin"), &["javac"]).is_none() {
-                    return Err(Error::config("system Java requires a JDK with javac"));
-                }
-                if env.get("JAVA_HOME").is_some_and(|declared| {
-                    dunce::canonicalize(declared).ok().as_deref() != Some(root)
-                }) {
-                    return Err(Error::config(
-                        "JAVA_HOME and its java executable identify different JDK homes",
-                    ));
-                }
-                // Alternatives symlinks for java and javac may point at
-                // different JDKs. Bind all companions to java's actual home.
-                executable = canonical.clone();
-                env.insert(
-                    "JAVA_HOME".into(),
-                    root.to_str()
-                        .ok_or_else(|| Error::config("system tool home must be valid Unicode"))?
-                        .to_owned(),
-                );
+    let Some((mut executable, origin)) = chosen else {
+        return Ok(None);
+    };
+    let canonical = dunce::canonicalize(&executable).map_err(|e| Error::io(&executable, e))?;
+    if tool == "java" {
+        let root = canonical
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| Error::config("system Java has no JDK home"))?;
+        if find_in(ctx, &root.join("bin"), &["javac"]).is_none() {
+            if origin == "PATH" && scope.may_skip_path_jre(ctx, cwd)? {
+                return Ok(None);
             }
-            let identity = std::sync::Arc::new(
-                same_file::Handle::from_path(&executable).map_err(|e| Error::io(&executable, e))?,
-            );
-            Ok(SystemTarget {
-                tool: tool.into(),
-                executable,
-                origin,
-                version: None,
-                env,
-                canonical,
-                identity,
-            })
-        })
-        .transpose()
+            return Err(Error::config("system Java requires a JDK with javac"));
+        }
+        if env
+            .get("JAVA_HOME")
+            .is_some_and(|declared| dunce::canonicalize(declared).ok().as_deref() != Some(root))
+        {
+            return Err(Error::config(
+                "JAVA_HOME and its java executable identify different JDK homes",
+            ));
+        }
+        // Alternatives symlinks for java and javac may point at
+        // different JDKs. Bind all companions to java's actual home.
+        executable = canonical.clone();
+        env.insert(
+            "JAVA_HOME".into(),
+            root.to_str()
+                .ok_or_else(|| Error::config("system tool home must be valid Unicode"))?
+                .to_owned(),
+        );
+    }
+    let identity = std::sync::Arc::new(
+        same_file::Handle::from_path(&executable).map_err(|e| Error::io(&executable, e))?,
+    );
+    Ok(Some(SystemTarget {
+        tool: tool.into(),
+        executable,
+        origin,
+        version: None,
+        env,
+        canonical,
+        identity,
+    }))
 }
 
 pub const SHIM_HOST_FALLBACK_ENV: &str = "OSDK_SHIM_HOST_FALLBACK";
@@ -1263,7 +1337,7 @@ fn runtime_environment_inner(
     probe: bool,
 ) -> Result<RuntimeEnvironment> {
     let backend = registry.get(tool)?;
-    match resolve_inner(ctx, backend.as_ref(), cwd, probe, true)?.target {
+    match resolve_inner(ctx, backend.as_ref(), cwd, probe, SelectionScope::Active)?.target {
         Some(ExecutionTarget::System(mut target)) => {
             if probe {
                 let mut env = BTreeMap::new();
@@ -1365,7 +1439,7 @@ fn jdk_environment_inner(
 ) -> Result<Option<RuntimeEnvironment>> {
     if enabled(ctx) {
         let java = registry.get("java")?;
-        if resolve_inner(ctx, java.as_ref(), cwd, probe, true)?
+        if resolve_inner(ctx, java.as_ref(), cwd, probe, SelectionScope::Active)?
             .target
             .is_some()
         {
@@ -1376,18 +1450,36 @@ fn jdk_environment_inner(
 }
 
 pub fn resolve(ctx: &Ctx, backend: &dyn Backend, cwd: &Path) -> Result<Selection> {
-    resolve_inner(ctx, backend, cwd, true, true)
+    resolve_inner(ctx, backend, cwd, true, SelectionScope::Active)
+}
+
+/// Resolve one backend while enumerating the entire directory environment.
+/// A command, if supplied, is the executable basename passed to tool-less exec.
+pub fn resolve_for_directory(
+    ctx: &Ctx,
+    registry: &Registry,
+    backend: &dyn Backend,
+    cwd: &Path,
+    command: Option<&str>,
+) -> Result<Selection> {
+    resolve_inner(
+        ctx,
+        backend,
+        cwd,
+        true,
+        SelectionScope::Directory { registry, command },
+    )
 }
 
 /// [`resolve`] with a managed winner as declared, not narrowed to the lock:
 /// for gathering what to install or record.
 pub fn resolve_declared(ctx: &Ctx, backend: &dyn Backend, cwd: &Path) -> Result<Selection> {
-    resolve_inner(ctx, backend, cwd, true, false)
+    resolve_inner(ctx, backend, cwd, true, SelectionScope::Declared)
 }
 
 /// Ownership reconciliation must not run external executables.
 pub fn resolve_without_probes(ctx: &Ctx, backend: &dyn Backend, cwd: &Path) -> Result<Selection> {
-    resolve_inner(ctx, backend, cwd, false, true)
+    resolve_inner(ctx, backend, cwd, false, SelectionScope::Active)
 }
 
 fn resolve_inner(
@@ -1395,9 +1487,9 @@ fn resolve_inner(
     backend: &dyn Backend,
     cwd: &Path,
     probes: bool,
-    locked: bool,
+    scope: SelectionScope<'_>,
 ) -> Result<Selection> {
-    let resolve = if locked {
+    let resolve = if !matches!(scope, SelectionScope::Declared) {
         crate::version::resolver::resolve_selection
     } else {
         crate::version::resolver::resolve_selection_declared
@@ -1434,7 +1526,13 @@ fn resolve_inner(
         });
         return Ok(result);
     }
-    let Some(mut system) = discover(ctx, backend.id(), cwd)? else {
+    // A conflict check or a competing declaration always needs a real JDK.
+    let scope = if strict || result.target.is_some() {
+        SelectionScope::Active
+    } else {
+        scope
+    };
+    let Some(mut system) = discover(ctx, backend.id(), cwd, scope)? else {
         result.evidence.push(SelectionEvidence {
             tool: backend.id().into(),
             path: None,
