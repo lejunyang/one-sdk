@@ -6656,6 +6656,64 @@ fn node_archive_name(version: &str) -> String {
 }
 
 #[test]
+fn lock_preserves_artifact_while_a_fixed_install_is_publishing() {
+    use osdk_core::lock::FileLock;
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let lock = root.join("osdk.lock");
+    let node = root.join("installs/node");
+    let install = node.join("99.2.3");
+    let version_lock = node.join(".locks/99.2.3.lock");
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"99.2.3\"\n").unwrap();
+    let run = || run_isolated(root, &["--offline", "lock"]);
+
+    // Resolving a version with no installation must not create install locks.
+    let absent = run();
+    assert!(absent.status.success(), "{absent:?}");
+    assert!(!node.join(".locks").exists());
+    assert!(!std::fs::read_to_string(&lock)
+        .unwrap()
+        .contains(".artifact]"));
+    let pinned = format!(
+        r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "99.2.3"
+version = "99.2.3"
+[platforms.{platform}.tools.node.artifact]
+url = "http://127.0.0.1:1/fixture.zip"
+file_name = "fixture.zip"
+"#,
+        platform = platform_key()
+    );
+    std::fs::write(&lock, &pinned).unwrap();
+    let publisher = FileLock::acquire(&version_lock).unwrap();
+    std::fs::create_dir_all(&install).unwrap();
+    Manifest::new("node", "99.2.3", "auto")
+        .save(&install)
+        .unwrap();
+    let busy = run();
+    assert!(!busy.status.success(), "{busy:?}");
+    assert!(
+        String::from_utf8_lossy(&busy.stderr).contains("installation is in progress"),
+        "{busy:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), pinned);
+
+    // A leftover lock file alone is normal, including for old installs
+    // with no recorded receipt.
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    drop(publisher);
+    assert!(version_lock.is_file());
+    let complete = run();
+    assert!(complete.status.success(), "{complete:?}");
+    assert!(!std::fs::read_to_string(&lock)
+        .unwrap()
+        .contains(".artifact]"));
+}
+
+#[test]
 fn offline_node_archive_receipt_is_checked_before_lock_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

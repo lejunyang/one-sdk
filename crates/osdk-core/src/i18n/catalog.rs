@@ -2027,6 +2027,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.install_in_progress",
+        (
+            "Cannot record {tool}@{version} while installation is in progress. Retry after installation finishes.",
+            "{tool}@{version} 正在安装，暂时无法写入锁文件。请等安装完成后重试。",
+        ),
+    );
+    m.insert(
+        "err.invalid_install_lock",
+        (
+            "The version lock must be a regular file.",
+            "版本锁必须是普通文件。",
+        ),
+    );
+    m.insert(
         "err.receipt_mismatch",
         (
             "Cannot verify .osdk-artifact.json against the install manifest. Reinstall the affected tool with osdk install --force TOOL@VERSION and retry.",

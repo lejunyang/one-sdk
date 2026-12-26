@@ -247,6 +247,73 @@ pub fn checked_artifact_receipt_at(root: &Path) -> Result<Option<ArtifactReceipt
     Ok(checked(root)?.map(|checked| checked.receipt))
 }
 
+/// A fixed archive is installed under an exclusive per-version lock. Its
+/// first manifest publishes CAS references before the receipt is ready. A
+/// lockfile writer must not interpret this interval as a version-only install.
+pub fn checked_artifact_receipt(
+    dirs: &crate::dirs::Dirs,
+    tool: &str,
+    version: &str,
+) -> Result<Option<ArtifactReceipt>> {
+    use std::fs::TryLockError;
+
+    let path = super::install_lock_path(dirs, tool, version);
+    let busy = || {
+        Error::other(crate::t!(
+            "err.install_in_progress",
+            tool = tool,
+            version = version
+        ))
+    };
+    // Read only an existing lock. Taking a shared lock allows concurrent
+    // readers, and a nonblocking attempt cannot wait on our own installer.
+    let guard = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(Error::io(&path, error)),
+        Ok(meta) if !meta.is_file() => {
+            return Err(Error::other(crate::t!("err.invalid_install_lock")))
+        }
+        Ok(_) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            let file = options
+                .open(&path)
+                .map_err(|error| Error::io(&path, error))?;
+            if !file
+                .metadata()
+                .map_err(|error| Error::io(&path, error))?
+                .is_file()
+            {
+                return Err(Error::other(crate::t!("err.invalid_install_lock")));
+            }
+            match file.try_lock_shared() {
+                Ok(()) => Some(file),
+                Err(TryLockError::WouldBlock) => return Err(busy()),
+                Err(TryLockError::Error(error)) => return Err(Error::io(&path, error)),
+            }
+        }
+    };
+    let receipt = checked_artifact_receipt_at(&dirs.install_path(tool, version));
+    // The installer creates its permanent lock before touching the tree.
+    // If the very first install started during our read, discard that read.
+    if guard.is_none() && path.try_exists().map_err(|error| Error::io(&path, error))? {
+        return Err(busy());
+    }
+    receipt
+}
+
 pub(super) fn merge_artifact_evidence(
     root: &Path,
     evidence: Option<VerificationEvidence>,

@@ -82,6 +82,14 @@ pub(crate) fn installed_artifact_receipt(
     platform: Platform,
     version: &ToolVersion,
 ) -> Result<Option<osdk_core::pipeline::ArtifactReceipt>> {
+    if !version.backend.contains(':') {
+        return osdk_core::pipeline::checked_artifact_receipt(
+            dirs,
+            &version.backend,
+            &version.version,
+        )
+        .map_err(anyhow::Error::new);
+    }
     let checked = |root: &std::path::Path| {
         osdk_core::pipeline::checked_artifact_receipt_at(root).map_err(anyhow::Error::new)
     };

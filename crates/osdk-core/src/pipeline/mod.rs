@@ -19,7 +19,7 @@ pub mod extract;
 mod receipt;
 pub mod verify;
 use receipt::merge_artifact_evidence;
-pub use receipt::{checked_artifact_receipt_at, InstallRecord};
+pub use receipt::{checked_artifact_receipt, checked_artifact_receipt_at, InstallRecord};
 
 pub use extract::ArchiveKind;
 pub use verify::HashAlgo;
@@ -1178,6 +1178,21 @@ mod tests {
             _ => None,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn receipt_read_never_waits_on_its_own_install_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(&temp);
+        let path = install_lock_path(&dirs, "fixture", "1");
+        let read = || checked_artifact_receipt(&dirs, "fixture", "1");
+        let publisher = FileLock::acquire(&path).unwrap();
+        assert!(read().is_err());
+        drop(publisher);
+        assert_eq!(read().unwrap(), None);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(read().is_err());
     }
 
     #[tokio::test]
