@@ -3575,7 +3575,11 @@ fn model_import_rejects_conflicting_project_state_and_non_reproducible_views() {
 /// count as rebuilt.
 #[test]
 fn rebuilding_a_view_names_the_models_it_could_not_restore() {
-    let temporary = tempfile::tempdir().unwrap();
+    // Both names also appear in the error path. Only the model field counts.
+    let temporary = tempfile::Builder::new()
+        .prefix("baseline-addon-")
+        .tempdir()
+        .unwrap();
     let root = temporary.path();
     for name in ["base", "addon"] {
         let input = root.join(format!("{name}.safetensors"));
@@ -3611,9 +3615,13 @@ fn rebuilding_a_view_names_the_models_it_could_not_restore() {
     std::fs::remove_file(root.join("data/models/addon/current.json")).unwrap();
     let partial = rebuild();
     assert!(!partial.status.success());
-    let reasons = String::from_utf8_lossy(&partial.stderr).into_owned();
-    assert!(reasons.contains("addon"), "{reasons}");
-    assert!(!reasons.contains("base"), "{reasons}");
+    let reasons = String::from_utf8_lossy(&partial.stderr);
+    let missing: Vec<_> = reasons
+        .lines()
+        .filter_map(|line| line.strip_prefix("[comfyui/default] "))
+        .map(|entry| entry.split_once(": ").expect("model and reason").0)
+        .collect();
+    assert_eq!(missing, ["addon"], "{reasons}");
     assert!(view.join("base.safetensors").is_file());
 }
 
