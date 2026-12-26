@@ -82,6 +82,11 @@ match the installation. It reports discrepancies even if all recorded files
 are intact. It also checks those files, so both kinds of changes appear in
 the same report. Extra files such as runtime caches do not count as changes.
 
+If a file replaces a directory, its listed children are reported as missing.
+If the manifest lists the directory itself, it also shows a type change.
+Verification continues with the remaining files and installations. Permission
+errors when reading a listed file still stop verification.
+
 ```text
 osdk doctor --verify
 ```

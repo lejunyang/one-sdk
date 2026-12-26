@@ -18,7 +18,10 @@ osdk doctor --verify --tool node
 
 若 `.osdk-manifest.json` 的 `tool` 或 `version` 与安装不符，即使文件完好也会报告漂移。
 按报告中的安装名和版本运行 `osdk install --force <tool>@<version>` 重建，别用清单里的错误值。
-未登记的新增文件不计入变化。只运行 reshim 无法修复漂移。`symlink extracted as a plain file`
+目录被普通文件替换时，清单中的子文件会报缺失，已登记的目录会报类型变化。
+读取清单列出的文件时，权限不足等错误会中断校验。未登记的新增文件不计入变化。
+只运行 reshim 无法修复漂移。
+`symlink extracted as a plain file`
 是 osdk 0.0.9 及更早版本把 zip 符号链接解压成普通文件的遗留（需下载缓存中仍有原归档才能检出）；
 普通 `osdk install` 遇到这种安装也会自动重装。代理诊断会
 对凭据脱敏。实际 link mode 来自 `[settings].link_mode` 与当前文件系统能力。

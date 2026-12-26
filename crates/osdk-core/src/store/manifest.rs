@@ -130,8 +130,7 @@ pub enum DriftKind {
     Missing,
     /// The bytes on disk hash to something else.
     Modified { expected: String, actual: String },
-    /// A regular file was replaced by a link, or a link by a file. Worth
-    /// separating from `Modified`: a link can point outside the install.
+    /// A file, link or directory has been replaced with a different kind.
     KindChanged,
     /// The recorded symlink now points elsewhere.
     TargetChanged { expected: String, actual: String },
@@ -235,6 +234,8 @@ impl Manifest {
         tool: &str,
         mut drift: Vec<Drift>,
     ) -> Result<Vec<Drift>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
         for entry in &self.files {
             // A changed manifest must not change which files we ignore.
             if is_python_runtime_cache(tool, &entry.path) {
@@ -251,7 +252,9 @@ impl Manifest {
             }
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A file replacing a parent can yield either error depending
+                // on the platform. The recorded child is absent in both cases.
+                Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
                     drift.push(Drift {
                         path: entry.path.clone(),
                         kind: DriftKind::Missing,
@@ -302,8 +305,10 @@ impl Manifest {
                         });
                     }
                 }
-                // Directories carry neither a hash nor a target; existence is
-                // all the manifest claimed.
+                (None, None) if !metadata.is_dir() => drift.push(Drift {
+                    path: entry.path.clone(),
+                    kind: DriftKind::KindChanged,
+                }),
                 (None, None) => {}
             }
         }
@@ -446,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_parent_replaced_by_a_file_makes_its_children_missing() {
+        let (dir, manifest) = install_with(&[("lib/x.js", b"x"), ("other", b"original")]);
+        let lib = dir.path().join("lib");
+        std::fs::remove_file(lib.join("x.js")).unwrap();
+        std::fs::remove_dir(&lib).unwrap();
+        std::fs::write(lib, b"replacement").unwrap();
+        std::fs::write(dir.path().join("other"), b"changed").unwrap();
+
+        let drift = manifest.verify(dir.path()).unwrap();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        assert_eq!(drift[0].path, "lib/x.js");
+        assert_eq!(drift[0].kind, DriftKind::Missing);
+        assert!(matches!(drift[1].kind, DriftKind::Modified { .. }));
+    }
+
+    #[test]
     fn a_file_swapped_for_a_link_is_caught_as_a_kind_change() {
         // Reported separately from a content change because a link can point
         // outside the install entirely, which content hashing would follow.
@@ -502,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_entries_only_need_to_exist() {
+    fn directory_entries_must_still_be_directories() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("empty")).unwrap();
         let manifest = Manifest {

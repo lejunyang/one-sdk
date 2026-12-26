@@ -55,11 +55,30 @@ fn packages(prefix: &Path) -> Result<Vec<GlobalPackage>> {
     Ok(packages)
 }
 
-pub(super) fn doctor_node_globals(app: &App) -> Result<()> {
+pub(super) fn doctor_node_globals(app: &App, verify: bool) -> Result<()> {
     let shared = packages(&app.ctx.dirs.npm_global_prefix())?;
     let node = app.registry.get("node")?;
     for version in node.list_installed(&app.ctx)? {
-        for package in packages(&app.ctx.dirs.install_path("node", &version))? {
+        let prefix = app.ctx.dirs.install_path("node", &version);
+        // A file replacing lib or node_modules prevents enumeration. Report
+        // the broken root without blocking verification of this installation.
+        let local = match packages(&prefix) {
+            Ok(packages) => packages,
+            Err(error)
+                if verify
+                    && matches!(
+                        error.downcast_ref::<osdk_core::Error>(),
+                        Some(osdk_core::Error::Io { path, source })
+                            if source.kind() == std::io::ErrorKind::NotADirectory
+                                && path == &modules(&prefix)
+                    ) =>
+            {
+                println!("  {}: {error}", t!("label.warning"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for package in local {
             println!(
                 "  {}",
                 t!(

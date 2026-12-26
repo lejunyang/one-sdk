@@ -16010,6 +16010,60 @@ fn a_broken_manifest_inside_a_root_fails_closed() {
 }
 
 #[test]
+fn doctor_verifies_remaining_files_and_versions_after_a_directory_becomes_a_file() {
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    // Obstruct the version-local npm inventory as well as the manifest check.
+    let parent = if cfg!(windows) { "node_modules" } else { "lib" };
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        let root = temp.path().join("installs/node").join(version);
+        let dir = root.join(parent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.js"), b"original").unwrap();
+        std::fs::write(root.join("other"), b"original").unwrap();
+        Manifest::record_tree(&root, "node", version).unwrap();
+        std::fs::write(root.join(".osdk-complete"), b"").unwrap();
+        std::fs::write(root.join("other"), b"changed").unwrap();
+        if version == "2.0.0" {
+            std::fs::remove_file(dir.join("x.js")).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            std::fs::write(dir, b"replacement").unwrap();
+        }
+    }
+
+    let output = run_isolated(temp.path(), &["doctor", "--verify", "--tool", "node"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(&format!("{parent}: file type changed")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("{parent}/x.js: missing")),
+        "{report}"
+    );
+    assert_eq!(
+        report.matches("other: contents changed").count(),
+        3,
+        "{report}"
+    );
+    assert!(
+        report.contains("checked 3 install(s), 3 changed"),
+        "{report}"
+    );
+    // On Unix the version-local inventory fails with ENOTDIR. Only --verify
+    // downgrades that error to a warning to show the full drift report.
+    #[cfg(unix)]
+    {
+        assert!(report.contains("lib/node_modules"), "{report}");
+        let plain = run_isolated(temp.path(), &["doctor"]);
+        assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("lib/node_modules"));
+    }
+}
+
+#[test]
 fn doctor_verifies_manifest_identity_even_when_recorded_files_match() {
     use osdk_core::store::manifest::Manifest;
 
