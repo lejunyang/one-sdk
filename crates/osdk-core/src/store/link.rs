@@ -138,6 +138,11 @@ pub fn materialize(src: &Path, dst: &Path, mode: LinkMode) -> Result<LinkMode> {
         let _ = std::fs::remove_file(dst);
     }
 
+    materialize_new(src, dst, mode)
+}
+
+/// The caller has prepared the parent and cleared any previous entry.
+pub(super) fn materialize_new(src: &Path, dst: &Path, mode: LinkMode) -> Result<LinkMode> {
     match mode {
         LinkMode::Auto => {
             let same_fs = same_filesystem(src, dst);

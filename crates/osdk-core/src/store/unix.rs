@@ -8,7 +8,7 @@ use std::path::Path;
 
 use tempfile::{NamedTempFile, TempPath};
 
-use super::{hash_file, materialize, LinkMode};
+use super::{hash_file, link::materialize_new, LinkMode};
 use crate::error::{Error, Result};
 
 /// Both direct ingestion and preserved downloads must race on the same
@@ -69,9 +69,15 @@ pub(super) fn materialize_entry(
     expected: u32,
 ) -> Result<()> {
     if file_mode(object)? == expected {
-        // Links already carry these permissions. Even a redundant chmod on a
-        // symlink would touch the shared object's ctime.
-        return materialize(object, dst, mode).map(|_| ());
+        // A copy fallback would write through the old link if unlink failed.
+        // The tree walker has already created the containing directory.
+        match fs::remove_file(dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(dst, e)),
+        }
+        // Even a redundant chmod would touch the shared object's ctime.
+        return materialize_new(object, dst, mode).map(|_| ());
     }
 
     // Change permissions only through a private descriptor. In particular do

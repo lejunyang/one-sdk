@@ -193,3 +193,39 @@ fn conflicting_mode_replaces_a_stale_symlink_without_touching_its_target() {
     assert_eq!(mode(&outside), 0o600);
     assert_eq!(identity(&outside), before);
 }
+
+#[test]
+fn copy_never_writes_through_an_unremovable_destination() {
+    for symlink in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = Cas::new(temp.path().join("store"));
+        let scratch = temp.path().join("scratch");
+        let install = temp.path().join("install");
+        let outside = temp.path().join("outside");
+        fs::write(&outside, b"unrelated").unwrap();
+        fixture(&scratch.join("tool"), 0o755);
+        fs::create_dir(&install).unwrap();
+        let target = install.join("tool");
+        if symlink {
+            std::os::unix::fs::symlink(&outside, &target).unwrap();
+        } else {
+            fs::hard_link(&outside, &target).unwrap();
+        }
+        let permissions = mode(&outside);
+        fs::set_permissions(&install, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = cas.ingest_tree(&scratch, &install, "demo", "1", LinkMode::Copy);
+        fs::set_permissions(&install, fs::Permissions::from_mode(0o755)).unwrap();
+        // A privileged user might replace the directory entry successfully.
+        // In both cases the original inode must stay intact.
+        assert_eq!(fs::read(&outside).unwrap(), b"unrelated");
+        assert_eq!(mode(&outside), permissions);
+        if same_file::is_same_file(&outside, &target).unwrap() {
+            assert!(result.is_err());
+        }
+        fixture(&scratch.join("tool"), 0o755);
+        cas.ingest_tree(&scratch, &install, "demo", "1", LinkMode::Copy)
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"identical");
+        assert_eq!(fs::read(&outside).unwrap(), b"unrelated");
+    }
+}

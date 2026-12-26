@@ -82,7 +82,7 @@ osdk 不会自动选择或恢复备份目录。
 
 CAS 仍按文件内容的 BLAKE3 哈希寻址。在 Unix 上，`ingest_file` 优先移入解压好的文件，不覆盖同名对象。跨卷写入和 `ingest_preserve` 在目标分片目录中为每次写入单独创建临时文件。若其他发布者先写入，校验已有对象的哈希后才会复用。Windows 沿用原先的移动和复制方式。
 
-SDK 或技能文件需要的 Unix 权限与对象不同时，osdk 在安装目录中单独复制文件，通过打开的文件句柄设置权限，再移到目标位置。权限相同则沿用配置的链接方式。两种情况都不会通过符号链接或在共享文件上执行 chmod。
+SDK 或技能文件需要的 Unix 权限与对象不同时，osdk 在安装目录中单独复制文件，通过打开的文件句柄设置权限，再移到目标位置。权限相同则沿用配置的链接方式。旧目标无法移除时停止安装，避免复制时通过旧链接改写其他文件。两种情况都不会通过符号链接或在共享文件上执行 chmod。
 
 模型使用 [`ModelStore::publish`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/model/mod.rs#L174)：先按 snapshot identity 获取 `models/<name>/.locks/<snapshot>.lock`，验证文件大小与可选 SHA-256，再用保留下载源的 `ingest_preserve` 写 CAS，物化到 PID 临时 snapshot，写 CAS manifest、模型 manifest 和完成标记，rename 到最终 snapshot，最后以临时文件加 rename 更新 `current.json`。模型锁只串行化相同模型 snapshot，不是模型级或全局 store 锁；同一模型的不同 snapshot 可并发发布并在 `current.json` 上 last-writer-wins，而 model removal 没有取得对应的模型级锁，也可能与发布竞争。这些 rename 没有 fsync/durability 或跨平台替换原子性保证。
 
