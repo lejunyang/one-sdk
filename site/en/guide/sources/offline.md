@@ -16,7 +16,11 @@ osdk --offline model sync qwen
 - automatic source probes are skipped; `source test` and `--refresh-sources` on
   SDK-installing commands fail, `model sync` does not refresh, and commands that
   do not support the flag continue to ignore it;
-- a cache miss fails explicitly instead of going online;
+- a cache miss fails explicitly. When reinstalling a fixed archive tool such as
+  Node with `--force`, a missing or unextractable archive leaves the old
+  installation intact. If the cache uses a filename from your project lock,
+  run `osdk --offline install --force` in the project. Naming a tool bypasses
+  the lockfile.
 - for backends with a generic artifact receipt, a lock's artifact URL/checksum
   can support offline reinstall; bytes are reverified when the pipeline actually
   reinstalls with a checksum, while an existing complete GitHub installation is

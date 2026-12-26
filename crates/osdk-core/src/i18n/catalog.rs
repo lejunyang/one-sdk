@@ -2031,10 +2031,31 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.reinstall_target",
+        (
+            "Cannot replace a linked or non-directory install root.",
+            "安装目录是链接或非目录文件，无法替换。",
+        ),
+    );
+    m.insert(
+        "err.reinstall_restore",
+        (
+            "Could not restore installation ({error}). Previous installation retained at {path}.",
+            "恢复安装失败（{error}）。原安装保留在 {path}。",
+        ),
+    );
+    m.insert(
         "err.install_in_progress",
         (
             "Cannot record {tool}@{version} while installation is in progress. Retry after installation finishes.",
             "{tool}@{version} 正在安装，暂时无法写入锁文件。请等安装完成后重试。",
+        ),
+    );
+    m.insert(
+        "err.install_incomplete",
+        (
+            "Cannot confirm that {tool}@{version} finished installing (.osdk-complete). An interrupted replacement can leave the old version under .osdk-reinstall-*/previous. Check there before reinstalling.",
+            "无法确认 {tool}@{version} 已安装完成（.osdk-complete）。若重装中断，旧版本可能保留在 .osdk-reinstall-*/previous 中。请检查备份后再重装。",
         ),
     );
     m.insert(
@@ -2063,6 +2084,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "Archive contains a reserved install path: {name}",
             "归档包含安装程序保留的路径 {name}。",
+        ),
+    );
+    m.insert(
+        "err.node_archive_command",
+        (
+            "Cannot install node@{version}. The archive must provide a nonempty executable file at {command}.",
+            "无法安装 node@{version}。归档中的 {command} 必须是非空的可执行文件。",
         ),
     );
     m.insert(

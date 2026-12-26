@@ -18,6 +18,8 @@ use crate::version::ToolVersion;
 pub mod download;
 pub mod extract;
 mod receipt;
+mod reinstall;
+pub use reinstall::reinstall_fixed;
 pub mod verify;
 use receipt::merge_artifact_evidence;
 pub use receipt::{checked_artifact_receipt, checked_artifact_receipt_at, InstallRecord};
@@ -221,7 +223,7 @@ pub(crate) async fn run_with_attestation_unfinalized_at(
     run_with_attestation_inner_at(plan, ctx, attestation, Some(locator), None).await
 }
 
-pub(crate) type FinalizeFiles = fn(&Path, &mut Manifest) -> Result<()>;
+type FinalizeFiles<'a> = &'a (dyn Fn(&Path, &mut Manifest) -> Result<()> + Sync);
 
 /// Generate backend-owned files under the fixed install lock, only on a
 /// fresh materialization and before publishing the receipt and marker.
@@ -229,9 +231,9 @@ pub(crate) type FinalizeFiles = fn(&Path, &mut Manifest) -> Result<()>;
 pub(crate) async fn run_with_finalizer(
     plan: &InstallPlan,
     ctx: &PipelineCtx<'_>,
-    finalize: FinalizeFiles,
+    finalize: impl Fn(&Path, &mut Manifest) -> Result<()> + Send + Sync,
 ) -> Result<PathBuf> {
-    run_with_attestation_inner_at(plan, ctx, None, None, Some(finalize)).await
+    run_with_attestation_inner_at(plan, ctx, None, None, Some(&finalize)).await
 }
 
 async fn run_with_attestation_inner_at(
@@ -239,7 +241,7 @@ async fn run_with_attestation_inner_at(
     ctx: &PipelineCtx<'_>,
     attestation: Option<&GithubAttestation>,
     locator: Option<&InstallLocator>,
-    finalize: Option<FinalizeFiles>,
+    finalize: Option<FinalizeFiles<'_>>,
 ) -> Result<PathBuf> {
     let install_dir = locator
         .map(|locator| locator.install_root().to_path_buf())
@@ -254,7 +256,7 @@ async fn run_with_attestation_inner_at(
     // Fixed backends acquire the traditional tool/version lock here. Dynamic
     // callers hold their locator lock across backend-specific post-processing
     // and manifest publication, so reacquiring it here would self-deadlock.
-    let _lock = if locator.is_none() {
+    let version_lock = if locator.is_none() {
         Some(FileLock::acquire(install_lock_path(
             ctx.dirs,
             &plan.tool,
@@ -264,8 +266,13 @@ async fn run_with_attestation_inner_at(
         None
     };
 
+    let forced = locator.is_none() && reinstall::requested(&install_dir);
+    if forced {
+        reinstall::check_target(&install_dir)?;
+    }
+    let complete = install_dir.join(COMPLETE_MARKER).exists();
     // Idempotency: already installed and marked complete.
-    if install_dir.join(COMPLETE_MARKER).exists() {
+    if complete && !forced {
         if let Some(attestation) = attestation {
             let evidence = crate::verification::verify_github_attestation(
                 ctx.client,
@@ -280,7 +287,7 @@ async fn run_with_attestation_inner_at(
         return Ok(install_dir);
     }
     // Stale/partial dir from a previous failed run: clean it.
-    if install_dir.exists() {
+    if !complete && install_dir.exists() {
         let _ = std::fs::remove_dir_all(&install_dir);
     }
 
@@ -406,13 +413,31 @@ async fn run_with_attestation_inner_at(
     };
 
     // 2. Ingest into CAS + materialize into the install dir.
-    let report = ctx.cas.ingest_tree(
-        &materialize_root,
-        &install_dir,
-        &plan.tool,
-        &plan.version,
-        ctx.link_mode,
-    )?;
+    let report = if forced && complete {
+        let stage = reinstall::stage(&install_dir)?;
+        let report = ctx.cas.ingest_tree(
+            &materialize_root,
+            &stage.path().join("next"),
+            &plan.tool,
+            &plan.version,
+            ctx.link_mode,
+        )?;
+        reinstall::publish(
+            &install_dir,
+            stage,
+            version_lock.expect("fixed install lock"),
+            ctx.cas,
+        )?;
+        report
+    } else {
+        ctx.cas.ingest_tree(
+            &materialize_root,
+            &install_dir,
+            &plan.tool,
+            &plan.version,
+            ctx.link_mode,
+        )?
+    };
     let _ = std::fs::remove_dir_all(&scratch);
 
     // 3. Finalize.
@@ -436,8 +461,10 @@ async fn run_with_attestation_inner_at(
             }
         }
         receipt::publish(&install_dir, manifest, &receipt)?;
-        std::fs::write(install_dir.join(COMPLETE_MARKER), b"")
-            .map_err(|e| Error::io(install_dir.join(COMPLETE_MARKER), e))?;
+        if !(forced && complete) {
+            std::fs::write(install_dir.join(COMPLETE_MARKER), b"")
+                .map_err(|e| Error::io(install_dir.join(COMPLETE_MARKER), e))?;
+        }
     } else {
         write_artifact_receipt(&install_dir, &receipt)?;
     }

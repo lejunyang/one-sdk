@@ -237,6 +237,9 @@ osdk 用 `.osdk-install.json` schema 1 记录该身份，并把每个
 复用、activation、shim、`where`、`uninstall` 与 `reshim` 都只选择配置精确匹配的身份。旧
 `.osdk-tool.json` 只用于识别遗留状态，绝不会被复用或执行。
 
+如果 GitHub 发布包里同时有 `bin/tool.exe` 和 `dist/tool.exe`，可用 `-o bin=bin/tool.exe` 选择前者，
+或用 `-o bin=dist/tool.exe -o rename=mytool.exe` 为后者指定不同的命令名。
+
 指南：[项目工具链](site/guide/config/files.md) ·
 [锁文件与环境复现](site/guide/project/lockfiles.md)
 
@@ -637,7 +640,10 @@ osdk node migrate-packages --from 20.19.0 --to 22.17.0
 osdk node migrate-packages --from 20.19.0 --to 22.17.0 --apply
 ```
 
-安装失败且回滚成功时，目标版本会保留原有的全局 npm 包，包括本地链接和从本地 tarball 安装的包。
+Node 归档必须包含非空的命令文件。Windows 上是 `node.exe`，Unix 上是当前用户有权执行的 `bin/node`。
+离线安装也会检查。
+
+迁移失败且回滚成功时，目标版本会保留原有的全局 npm 包，包括本地链接和从本地 tarball 安装的包。
 如果回滚也失败，请查看错误消息里的备份路径。
 
 ### Python
@@ -1135,8 +1141,11 @@ osdk install --force node@20.11.1
 `doctor --verify` 会核对安装清单中的工具名和版本，再重新哈希清单列出的文件。
 工具自更新、手工改动或备份恢复不完整造成的差异都会列出来。
 如果清单记录的下载回执有改动或已丢失，`osdk lock` 会停止写入，保留原锁文件。
+在 Unix 上，两个 SDK 版本解压出的文件即使内容相同，安装时也能保留各自的权限。
 使用符号链接安装时，请沿用原 store 的绝对路径，方便核对链接和文件内容。
-普通 `install` 会跳过已有安装，可用 `--force` 重装受影响的版本。只有开启 `--verify` 才会逐个读取文件，不影响普通诊断和工具启动。
+普通 `install` 会跳过已有安装，可用 `--force` 重装受影响的版本。
+重装 Node 这类归档工具时，如果缺少下载包或校验、解包失败，原安装仍可用。
+只有开启 `--verify` 才会逐个读取文件，不影响普通诊断和工具启动。
 
 动态工具按每个安装身份的实际目录校验。新安装的 PyPI 工具会记录完整性基线；旧安装需用 `--force` 重装后建立基线。Python 字节码缓存不参与校验。
 

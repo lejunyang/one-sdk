@@ -54,6 +54,9 @@ it with managed Node; it does not directly extract the SEA-only
 `@pnpm/<os>-<arch>` package. Both pnpm 9's `.cjs` entry points and newer `.mjs`
 entry points are supported. Bun and Deno resolve directly against the npm
 platform package installed for the current target.
+On Unix, if the Bun or Deno package lacks execute permissions, osdk grants
+them only to that installation's command. Other files with identical
+contents keep their permissions.
 
 npm and Yarn launchers use Node from `PATH`. Whenever a request contains npm,
 pnpm, or Yarn but not Node, osdk adds Node automatically: it first follows

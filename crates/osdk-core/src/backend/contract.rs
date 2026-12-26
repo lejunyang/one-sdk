@@ -329,6 +329,110 @@ async fn real_rust_backend_uses_isolated_fake_rustup() {
     assert!(!ctx.dirs.install_path("rust", "stable").exists());
 }
 
+fn locked_shared_archive(
+    ctx: &Ctx,
+    tool: &str,
+    paths: impl IntoIterator<Item = String>,
+    original: &[u8],
+) -> (PathBuf, ToolVersion) {
+    let archive = pipeline::artifact_cache_path(&ctx.dirs, tool, "1.0.0", "tool.tgz").unwrap();
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    for path in paths {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(original.len() as u64);
+        header.set_cksum();
+        builder.append_data(&mut header, path, original).unwrap();
+    }
+    std::fs::write(&archive, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+    let checksum = pipeline::verify::hash_file(&archive, HashAlgo::Sha256).unwrap();
+    let mut tv = ToolVersion::new(tool, "1.0.0");
+    tv.options.extend([
+        (
+            pipeline::LOCKED_ARTIFACT_URL_OPTION.into(),
+            "https://example.test/tool.tgz".into(),
+        ),
+        (
+            pipeline::LOCKED_ARTIFACT_FILE_OPTION.into(),
+            "tool.tgz".into(),
+        ),
+        (
+            pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION.into(),
+            format!("sha256:{checksum}"),
+        ),
+    ]);
+    (archive, tv)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bun_executable_does_not_change_shared_permissions() {
+    check_executable("bun", "bin/bun").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deno_executable_does_not_change_shared_permissions() {
+    check_executable("deno", "deno").await;
+}
+
+#[cfg(unix)]
+async fn check_executable(tool: &str, command: &str) {
+    use crate::store::{link::LinkMode, manifest::Manifest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bytes = b"fixture payload";
+    let hash = blake3::hash(bytes).to_hex().to_string();
+    for mode in [
+        LinkMode::Auto,
+        LinkMode::Hardlink,
+        LinkMode::Symlink,
+        LinkMode::Copy,
+        LinkMode::Reflink,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = context(temp.path());
+        ctx.config.settings.link_mode = mode;
+        let paths = [command, "doc/shared"].map(|path| format!("package/{path}"));
+        let (_, version) = locked_shared_archive(&ctx, tool, paths, bytes);
+        let backend = crate::backend::registry::Registry::new().get(tool).unwrap();
+        let install = InstallCtx { ctx: &ctx };
+        backend.install(&install, &version).await.unwrap();
+        let root = ctx.dirs.install_path(tool, "1.0.0");
+        let executable = root.join(command);
+        for (path, expected) in [
+            (ctx.cas.object_path(&hash), 0o644),
+            (root.join("doc/shared"), 0o644),
+            (executable.clone(), 0o755),
+        ] {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                path.metadata().unwrap().permissions().mode() & 0o777,
+                expected,
+                "{tool} {mode} {path:?}"
+            );
+        }
+        let manifest = Manifest::load(&root).unwrap();
+        let entry = manifest
+            .files
+            .iter()
+            .find(|entry| entry.path == command)
+            .unwrap();
+        assert_eq!(entry.mode & 0o777, 0o755);
+        assert_eq!(entry.hash.as_ref(), Some(&hash));
+        assert!(entry.symlink.is_none());
+        assert!(!executable.is_symlink());
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        backend.install(&install, &version).await.unwrap();
+        assert_eq!(
+            executable.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
 #[tokio::test]
 async fn standalone_npm_launchers_leave_shared_files_intact() {
     check_launchers("npm", [("npm", "npm-cli.js"), ("npx", "npx-cli.js")]).await;
@@ -360,29 +464,16 @@ async fn check_launchers(tool: &str, commands: [(&str, &str); 2]) {
         let temp = tempfile::tempdir().unwrap();
         let mut ctx = context(temp.path());
         ctx.config.settings.link_mode = mode;
-        let archive = pipeline::artifact_cache_path(&ctx.dirs, tool, "1.0.0", "tool.tgz").unwrap();
-        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let mut builder = tar::Builder::new(encoder);
         let mut paths = std::collections::BTreeSet::from(["package/doc/shared".to_owned()]);
         for (name, script) in commands {
             paths.insert(format!("package/bin/{name}{suffix}"));
             paths.insert(format!("package/bin/{script}"));
         }
-        for path in paths {
-            let mut header = tar::Header::new_gnu();
-            header.set_mode(0o644);
-            header.set_size(original.len() as u64);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, path, original.as_slice())
-                .unwrap();
-        }
-        std::fs::write(&archive, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+        let (_archive, tv) = locked_shared_archive(&ctx, tool, paths, original);
         #[cfg(windows)]
         if mode == LinkMode::Symlink {
             if let Err(error) =
-                std::os::windows::fs::symlink_file(&archive, temp.path().join("probe"))
+                std::os::windows::fs::symlink_file(&_archive, temp.path().join("probe"))
             {
                 if error.raw_os_error() == Some(1314) {
                     continue;
@@ -390,22 +481,6 @@ async fn check_launchers(tool: &str, commands: [(&str, &str); 2]) {
                 panic!("{error}");
             }
         }
-        let checksum = pipeline::verify::hash_file(&archive, HashAlgo::Sha256).unwrap();
-        let mut tv = ToolVersion::new(tool, "1.0.0");
-        tv.options.extend([
-            (
-                pipeline::LOCKED_ARTIFACT_URL_OPTION.into(),
-                "https://example.test/tool.tgz".into(),
-            ),
-            (
-                pipeline::LOCKED_ARTIFACT_FILE_OPTION.into(),
-                "tool.tgz".into(),
-            ),
-            (
-                pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION.into(),
-                format!("sha256:{checksum}"),
-            ),
-        ]);
         let backend = crate::backend::registry::Registry::new().get(tool).unwrap();
         let install = InstallCtx { ctx: &ctx };
         backend.install(&install, &tv).await.unwrap();

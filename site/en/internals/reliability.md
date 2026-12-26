@@ -64,7 +64,9 @@ developer tool implementation](./go-tools).
 
 [`store/mod.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/mod.rs) names objects by their BLAKE3 content hash. A new object is renamed into place when possible; the cross-filesystem path copies to a temporary object and then renames, keeping ordinary readers from seeing a partial CAS object. If another publisher has already won the race, the winner is retained and temporary state is removed. Materialization defaults to `auto`: hardlink, reflink, then copy on the same filesystem; reflink then copy across filesystems. Symlinking into the store is explicit opt-in only. See [`store/link.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/link.rs).
 
-Boundary: concurrent CAS publication relies on atomic rename and checking whether the destination exists; there is no per-object lock, and temporary-name uniqueness is primarily the process ID. An extreme same-process race ingesting the same new hash should not be described as a strict transaction. GC scans installation, model and staged skill manifests and refuses to continue when a manifest is corrupt, avoiding silent deletion of referenced objects. GC holds the store lock exclusively while scanning and deleting. Publishers hold it in shared mode until their manifests are visible.
+Unix publishers use independent temporary files for copies and publish with `persist_noclobber`. A competing writer cannot replace a complete object. On some filesystems a link and an unlink are separate steps, so an interruption can leave an extra temporary name. Windows retains the original temporary names. On Unix, only repair of a damaged object takes a lock on that file.
+
+GC scans installation, model and staged skill manifests and refuses to continue when a manifest is corrupt, avoiding silent deletion of referenced objects. GC holds the store lock exclusively while scanning and deleting. Publishers hold it in shared mode until their manifests are visible.
 
 ## Model snapshots
 

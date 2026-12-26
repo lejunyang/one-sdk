@@ -38,12 +38,16 @@ sibling stage，其中包含私有 `home`、`cargo-home`、`target` 与 `tmp` �
 归档型 backend 进入 [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs#L129)，顺序是：
 
 1. 固定 backend 获取 `installs/<tool>/.locks/<version>.lock` 的阻塞式独占进程锁；动态 backend 获取身份限定 lock，并持有到 backend-specific 收尾结束。
-2. 在锁内检查 `.osdk-complete`；已完成安装直接复用，必要时仍重新验证 attestation 并合并 receipt evidence。
+2. 在锁内检查 `.osdk-complete`。通常复用完整安装，必要时重新验证 attestation 并合并证据。固定工具用 `--force` 重装时保留旧目录，准备新归档，在版本锁内完成[替换或回滚](./installation)。
 3. 删除同版本残留的不完整安装目录。
 4. 复用或下载 `<cache>/downloads/...` 归档，验证 checksum/attestation。
 5. 解压到 `<cache>/tmp/...-<pid>`。
 6. 将普通文件写入 CAS，再物化安装树并写 `.osdk-manifest.json`。
-7. 写 artifact receipt，最后写 `.osdk-complete`。
+7. 固定工具新建安装树后，先执行后端提供的收尾步骤，再写下载回执，最后写 `.osdk-complete`。
+
+Node 的锁定归档和普通下载共用这一步。在设置 npm 或 Corepack 前，后端按宿主平台检查
+命令路径、文件长度和执行条件。Unix 会核对当前用户对该路径的执行权限。
+失败时丢弃本次安装树。检查不会运行程序，也不验证二进制格式。
 
 锁覆盖下载、验证、解压、CAS 写入、物化和完成标记。固定 backend 串行化**相同 tool/version**；动态 backend 只串行化相同完整安装身份，因此兄弟身份可以独立执行。锁由 [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 持有至函数返回并在 drop 时释放。委托给外部管理器的 backend 不一定经过这条共享归档管线，不能把该锁描述为所有 backend 的无条件保证。
 
@@ -62,6 +66,10 @@ store 根目录、两级分片和对象本身都不能是链接或 Windows 重�
 换入新文件。两次重命名之间，未持锁的读者可能短暂看不到文件。如果换入失败，osdk 会尝试
 恢复链接。恢复也失败时保留备份。
 
+安装进程被强制终止时，系统会释放版本锁，旧目录未必已恢复。若固定工具既有版本锁文件，
+又登记了回执摘要，写锁前还要求 `.osdk-complete` 为普通文件，拒绝链接或无法确认类型的标记。
+osdk 不会自动选择或恢复备份目录。
+
 固定归档的可选字段 `artifact_receipt_hash` 保存 `.osdk-artifact.json` 原始字节的 BLAKE3 摘要。
 回执由安装程序生成，不占用 CAS 对象。原地记录的安装可以通过 `files` 登记同一文件。
 校验和写锁沿用各自的记录。没有记录时不会从当前回执补写摘要。
@@ -73,7 +81,13 @@ store 根目录、两级分片和对象本身都不能是链接或 Windows 重�
 
 ## CAS 写入与物化
 
-每个普通文件以 BLAKE3 内容 hash 定位到两级 fan-out 路径。SDK 的 `ingest_file` 优先把解压源 rename 到最终对象；跨文件系统时复制到 `.tmp` 后 rename。并发 ingest 依靠最终对象存在性与 rename 竞争，但没有每对象锁。一个细节是 SDK 路径的共享临时名是 `<hash>.tmp`，失败的最终 rename 被忽略；如果最终对象仍不存在，当前实现仍会继续物化并在稍后报缺失/IO 错误，而不是在 ingest 点给出专门的竞争错误。
+CAS 仍按文件内容的 BLAKE3 哈希寻址。在 Unix 上，`ingest_file` 优先移入解压好的文件，不覆盖同名对象。跨卷写入和 `ingest_preserve` 在目标分片目录中为每次写入单独创建临时文件。若其他发布者先写入，校验已有对象的哈希后才会复用。Windows 沿用原先的移动和复制方式。
+
+`Cas::ingest_tree` 读取 SDK 解压文件或技能暂存文件的 Unix 权限。技能包只记录路径和内容，暂存时新建文件，不复制源文件的权限。
+
+入库时文件权限与对象不同时，osdk 在安装目录中单独复制文件，通过打开的文件句柄设置权限，再移到目标位置。权限相同则沿用配置的链接方式。旧目标无法移除时停止安装，避免复制时通过旧链接改写其他文件。两种情况都不会通过符号链接或在共享文件上执行 chmod。
+
+在 Unix 上，入库时发现已有对象损坏，会锁住损坏的文件，重新核对文件身份和内容，校验替换副本后再换入。为保留已有符号链接的访问方式，副本沿用原对象的普通权限位。若所有者或所属组会变化，或旧权限比新来源授予更多读写权限，则停止修复。指向已损坏文件的硬链接仍需重装对应版本。
 
 模型使用 [`ModelStore::publish`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/model/mod.rs#L174)：先按 snapshot identity 获取 `models/<name>/.locks/<snapshot>.lock`，验证文件大小与可选 SHA-256，再用保留下载源的 `ingest_preserve` 写 CAS，物化到 PID 临时 snapshot，写 CAS manifest、模型 manifest 和完成标记，rename 到最终 snapshot，最后以临时文件加 rename 更新 `current.json`。模型锁只串行化相同模型 snapshot，不是模型级或全局 store 锁；同一模型的不同 snapshot 可并发发布并在 `current.json` 上 last-writer-wins，而 model removal 没有取得对应的模型级锁，也可能与发布竞争。这些 rename 没有 fsync/durability 或跨平台替换原子性保证。
 

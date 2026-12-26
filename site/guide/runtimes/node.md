@@ -17,6 +17,10 @@ osdk lock node@20 -o arch=arm64
 | `arch` | `x64`、`arm64`、`x86`、`arm` | 选择目标 Node artifact；默认 host 架构 |
 | `corepack` | `true|1|yes|on` 或 `false|0|no|off` | 是否用目标 Node 自带的 Corepack 执行 `enable --install-directory <node-bin>` |
 
+从归档安装 Node 时，Windows 要求根目录有非空的 `node.exe`，Unix 要求 `bin/node` 非空且当前用户有执行权限。
+从锁文件或缓存安装时也会检查。检查不会启动 Node，失败时不会把本次安装标为完成。
+直接复用已有安装时跳过这项检查。
+
 `corepack` 未显式传入时取 `[settings.node].corepack`，默认 `false`。启用失败会删除
 本次安装，不留下完成标记。Node 的 shim 只负责 `node` 和 `corepack`；npm/npx 由
 独立 npm backend 或相应 Node 安装的路由 shim 协调。执行环境还会在用户未设置时

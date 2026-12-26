@@ -18,7 +18,11 @@ pub mod dirlink;
 mod gc;
 pub mod link;
 pub mod manifest;
+#[cfg(all(test, unix))]
+mod modes_test;
 mod object_link;
+#[cfg(unix)]
+mod unix;
 
 pub use gc::GcCandidate;
 use link::{materialize, LinkMode};
@@ -56,33 +60,28 @@ impl Cas {
         self.object_path(hash).exists()
     }
 
-    /// Ingest a file's bytes into the store, returning its hash. If an object
-    /// with the same content already exists, the source is not duplicated.
-    /// Returns `(hash, is_new)`.
-    /// Confirm an existing object still holds the content its name promises,
-    /// discarding it if not.
-    ///
-    /// Installs are hardlinked to these objects, so editing an installed file
-    /// rewrites the object itself and every other install that shares it. The
-    /// name alone therefore cannot be trusted: a reinstall would link the
-    /// damaged bytes straight back and report success without repairing
-    /// anything. Dropping the object instead lets the normal ingest path refill
-    /// it from the extracted archive.
-    ///
-    /// Returns whether a usable object is present afterwards.
-    fn object_is_intact(&self, hash: &str) -> Result<bool> {
+    /// A hardlinked install can edit the stored bytes in place. Verify them
+    /// before reuse. None means the caller must publish a new object. Some
+    /// carries the same is_new flag as ingest (true for a repaired object).
+    fn reuse_or_repair(&self, hash: &str, _source: &Path) -> Result<Option<bool>> {
         let obj = self.object_path(hash);
         if !obj.exists() {
-            return Ok(false);
+            return Ok(None);
         }
         if hash_file(&obj)?.eq_ignore_ascii_case(hash) {
-            return Ok(true);
+            return Ok(Some(false));
         }
-        // A hardlinked install still points at this inode, so removing the
-        // store's own name for it is what lets a fresh copy take its place.
-        let _ = std::fs::remove_file(&obj);
-        Ok(false)
+        #[cfg(unix)]
+        {
+            unix::repair(_source, &obj, hash).map(Some)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&obj);
+            Ok(None)
+        }
     }
+
     fn ingest_file(&self, src: &Path) -> Result<(String, bool, u64)> {
         let hash = hash_file(src)?;
         let obj = self.object_path(&hash);
@@ -90,25 +89,31 @@ impl Cas {
         if let Ok(m) = std::fs::metadata(src) {
             size = m.len();
         }
-        if self.object_is_intact(&hash)? {
-            return Ok((hash, false, size));
+        if let Some(repaired) = self.reuse_or_repair(&hash, src)? {
+            return Ok((hash, repaired, size));
         }
         if let Some(parent) = obj.parent() {
             create_dir_all(parent)?;
         }
-        // Move into place when possible (same fs), else copy. Use a temp name
-        // then atomic rename so concurrent ingests don't see partial objects.
-        let tmp = obj.with_extension("tmp");
-        match std::fs::rename(src, &obj) {
-            Ok(()) => {}
-            Err(_) => {
-                std::fs::copy(src, &tmp).map_err(|e| Error::io(&tmp, e))?;
-                // ignore error if another process won the race
-                let _ = std::fs::rename(&tmp, &obj);
-                let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        let published = unix::publish(src, &obj, &hash, false)?;
+        #[cfg(not(unix))]
+        let published = {
+            // Move into place when possible (same fs), else copy. Use a temp name
+            // then atomic rename so concurrent ingests don't see partial objects.
+            let tmp = obj.with_extension("tmp");
+            match std::fs::rename(src, &obj) {
+                Ok(()) => {}
+                Err(_) => {
+                    std::fs::copy(src, &tmp).map_err(|e| Error::io(&tmp, e))?;
+                    // ignore error if another process won the race
+                    let _ = std::fs::rename(&tmp, &obj);
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
-        }
-        Ok((hash, true, size))
+            true
+        };
+        Ok((hash, published, size))
     }
 
     /// Ingest one file and return its content hash, whether the object was new,
@@ -124,23 +129,31 @@ impl Cas {
         let size = std::fs::metadata(src)
             .map_err(|error| Error::io(src, error))?
             .len();
-        if self.object_is_intact(&hash)? {
-            return Ok((hash, false, size));
+        if let Some(repaired) = self.reuse_or_repair(&hash, src)? {
+            return Ok((hash, repaired, size));
         }
         if let Some(parent) = object.parent() {
             create_dir_all(parent)?;
         }
-        let temporary = object.with_extension(format!("tmp-{}", std::process::id()));
-        std::fs::copy(src, &temporary).map_err(|error| Error::io(&temporary, error))?;
-        match std::fs::rename(&temporary, &object) {
-            Ok(()) => Ok((hash, true, size)),
-            Err(_) if object.exists() => {
-                let _ = std::fs::remove_file(&temporary);
-                Ok((hash, false, size))
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&temporary);
-                Err(Error::io(&object, error))
+        #[cfg(unix)]
+        {
+            let published = unix::publish(src, &object, &hash, true)?;
+            Ok((hash, published, size))
+        }
+        #[cfg(not(unix))]
+        {
+            let temporary = object.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::copy(src, &temporary).map_err(|error| Error::io(&temporary, error))?;
+            match std::fs::rename(&temporary, &object) {
+                Ok(()) => Ok((hash, true, size)),
+                Err(_) if object.exists() => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Ok((hash, false, size))
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    Err(Error::io(&object, error))
+                }
             }
         }
     }
@@ -214,15 +227,20 @@ impl Cas {
                     symlink: Some(rel_to_slash(&target)),
                 });
             } else if ft.is_file() {
-                let mode_bits = file_mode(path);
+                #[cfg(unix)]
+                let mode_bits = unix::file_mode(path)?;
+                #[cfg(not(unix))]
+                let mode_bits = 0;
                 let (hash, is_new, size) = self.ingest_file(path)?;
                 if is_new {
                     objects_new += 1;
                     bytes_ingested += size;
                 }
                 let obj = self.object_path(&hash);
+                #[cfg(unix)]
+                unix::materialize_entry(&obj, &dst, mode, mode_bits)?;
+                #[cfg(not(unix))]
                 materialize(&obj, &dst, mode)?;
-                apply_mode(&dst, mode_bits);
                 files_written += 1;
                 manifest.files.push(FileEntry {
                     path: rel_str,
@@ -270,30 +288,6 @@ fn rel_to_slash(p: &Path) -> String {
         .collect::<Vec<_>>()
         .join("/")
 }
-
-#[cfg(unix)]
-fn file_mode(path: &Path) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.permissions().mode())
-        .unwrap_or(0o644)
-}
-
-#[cfg(not(unix))]
-fn file_mode(_path: &Path) -> u32 {
-    0
-}
-
-#[cfg(unix)]
-fn apply_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    if mode != 0 {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-    }
-}
-
-#[cfg(not(unix))]
-fn apply_mode(_path: &Path, _mode: u32) {}
 
 #[cfg(unix)]
 fn recreate_symlink(_source_link: &Path, target: &Path, dst: &Path) -> Result<()> {

@@ -42,12 +42,18 @@ caches are shared under `<cache>/pkg/go-mod` and `<cache>/pkg/go-build`.
 Archive backends enter [`pipeline::run_with_attestation`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/pipeline/mod.rs#L129) in this order:
 
 1. Fixed backends acquire a blocking exclusive process lock at `installs/<tool>/.locks/<version>.lock`. Dynamic backends acquire an identity-qualified lock and keep it through backend-specific finalization.
-2. Under the lock, check `.osdk-complete`. A complete install is reused, although requested attestation is still reverified and receipt evidence merged.
+2. Check `.osdk-complete` under the lock. Normally osdk reuses a complete install, reverifying requested attestations and merging evidence. With `--force`, fixed tools keep the previous directory during preparation and hold the version lock through [replacement or rollback](./installation).
 3. Remove a stale partial directory for that version.
 4. Reuse or download the `<cache>/downloads/...` archive and verify checksum/attestation.
 5. Extract under `<cache>/tmp/...-<pid>`.
 6. Ingest regular files into CAS, materialize the install tree, and write `.osdk-manifest.json`.
-7. Write the artifact receipt, then write `.osdk-complete` last.
+7. Run the backend finalizer for a newly materialized fixed tool, then write the artifact receipt and `.osdk-complete` last.
+
+Node uses the same finalizer for a locked archive and a normal download.
+It checks the host command path, file length and platform execution rules
+before npm or Corepack setup. On Unix, this includes checking the current
+user's execute permission on that path. Failure discards the candidate. This check
+does not run the binary or verify its format.
 
 The lock covers download, verification, extraction, CAS writes, materialization, and the complete marker. Fixed backends serialize the same **tool/version**; dynamic backends serialize only the same full install identity, so sibling identities can proceed independently. [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) is held until the function returns and released on drop. Delegate backends that invoke an upstream manager do not necessarily enter this shared archive pipeline, so this lock is not an unconditional guarantee for every backend.
 
@@ -72,6 +78,12 @@ file and moves the verified link aside under the defaults lock. The two
 renames leave a short gap for readers outside the lock. If publication fails,
 the writer tries to restore the link and keeps the backup if restoration fails.
 
+Killing the installer releases its lock without guaranteeing restoration
+of the previous directory. A fixed install with both a version lock file and
+a recorded receipt digest must also have a regular `.osdk-complete` file.
+A link or an unverifiable marker stops lock publication. No backup is
+automatically selected or restored.
+
 For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
 digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
 has no CAS object. In-place manifests can track the same file in `files`.
@@ -87,7 +99,13 @@ check creates no files or directories for uninstalled versions.
 
 ## CAS writes and materialization
 
-Each regular file is addressed by its BLAKE3 content hash under a two-level fan-out path. SDK `ingest_file` first tries to rename the extracted source to the final object. Across filesystems it copies to `.tmp` and then renames. Concurrent ingests rely on final-object existence and rename races rather than per-object locks. One implementation detail is that the SDK path shares the `<hash>.tmp` name: a failed final rename is ignored, and if no winner actually produced the object, the code proceeds until materialization reports a missing object or I/O failure rather than returning a dedicated ingest-race error.
+The CAS key remains the BLAKE3 hash of the bytes. On Unix, `ingest_file` tries to move a complete extracted file into place without replacing an existing object. Cross-volume ingestion and `ingest_preserve` use a unique temporary file in the destination shard. If a concurrent publisher wins, the loser verifies the winning object's hash before reusing it. Windows retains its existing rename and copy behavior.
+
+`Cas::ingest_tree` reads Unix modes from extracted SDK files or staged skill files. Skill packages record only paths and contents. Staging creates new files without copying source permissions.
+
+When the incoming file and the stored object have different modes, osdk copies the object into a private file in the destination directory, sets permissions through its open handle and renames it into place. Matching modes follow the configured link policy. If an old destination cannot be unlinked, tree installation stops before a copy could write through that link. Neither case calls chmod on a shared inode or through a symlink.
+
+When ingestion finds a damaged Unix object, it locks that inode, rechecks its identity and bytes, and verifies a private replacement. The replacement retains the old ordinary permission bits for existing symlinks. Repair stops if ownership would change or the old mode would grant more read or write access than the fresh source allows. Hardlinks to the damaged inode require reinstalling the affected versions.
 
 Models use [`ModelStore::publish`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/model/mod.rs#L174). It acquires `models/<name>/.locks/<snapshot>.lock`, verifies size and optional SHA-256, uses `ingest_preserve` so downloaded sources remain intact, materializes into a PID-scoped temporary snapshot, writes both CAS and model manifests plus a completion marker, renames into the final snapshot, and updates `current.json` through a temporary file plus rename. This lock serializes one model snapshot, not a model-wide or global store operation. Different snapshots of one model can publish concurrently and race with last-writer-wins behavior on `current.json`; model removal takes no corresponding model-wide lock and can also race with publication. These renames have no fsync/durability or portable replace-atomicity guarantee.
 

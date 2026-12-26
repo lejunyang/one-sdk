@@ -267,6 +267,9 @@ Reuse, activation, shims, `where`, `uninstall`, and `reshim` all select the exac
 configured identity. Older `.osdk-tool.json` manifests are detected only as
 legacy state and are never reused or executed.
 
+When a GitHub release archive has both `bin/tool.exe` and `dist/tool.exe`, select the first
+with `-o bin=bin/tool.exe` or give the second a distinct name with `-o bin=dist/tool.exe -o rename=mytool.exe`.
+
 Guides: [Project toolchains](site/en/guide/config/files.md) ·
 [Lockfiles and repeatable environments](site/en/guide/project/lockfiles.md)
 
@@ -738,7 +741,10 @@ osdk node migrate-packages --from 20.19.0 --to 22.17.0
 osdk node migrate-packages --from 20.19.0 --to 22.17.0 --apply
 ```
 
-If installation fails and rollback succeeds, the target keeps its original global
+Node archives must include a nonempty `node.exe` on Windows or a nonempty
+`bin/node` that the current user can execute on Unix. Offline installs follow the same rule.
+
+If package migration fails and rollback succeeds, the target keeps its original global
 npm packages, including local links and packages installed from local tarballs.
 If rollback also fails, check the backup path in the error message.
 
@@ -1315,10 +1321,14 @@ osdk install --force node@20.11.1
 re-hashes the files it lists. It reports mismatches caused by a self-update,
 a manual edit or an incomplete restore. If a recorded download receipt has
 changed or disappeared, `osdk lock` stops before replacing the lockfile.
+On Unix, identical files extracted from different SDK versions can keep
+different permissions when installed.
 For symlink installs, keep the original absolute store path so osdk can
 check the links and their contents. Plain `install` skips existing installs.
-Use `--force` to reinstall the affected version. Only `--verify` reads every
-listed file, so ordinary diagnostics and tool startup stay fast.
+Use `--force` to reinstall the affected version. For archive tools such as
+Node, the previous install stays in place if downloading, verifying or
+extracting the archive fails. Only `--verify` reads every listed file, so
+ordinary diagnostics and tool startup stay fast.
 
 Dynamic installs are checked at each identity-specific root. Newly installed PyPI tools record an integrity baseline; reinstall older PyPI installs with `--force` to create one. Python bytecode caches are excluded.
 

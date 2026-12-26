@@ -7000,6 +7000,207 @@ fn node_archive_name(version: &str) -> String {
 }
 
 #[test]
+fn failed_force_keeps_the_previous_archive_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let install = root.join("installs/node/99.2.3");
+    let archive = root.join("cache/downloads/node/99.2.3/fixture.zip");
+    std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"99.2.3\"\n").unwrap();
+    let lock = root.join("osdk.lock");
+    std::fs::write(
+        &lock,
+        format!(
+            r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "99.2.3"
+version = "99.2.3"
+[platforms.{platform}.tools.node.artifact]
+url = "http://127.0.0.1:1/fixture.zip?token=private-source"
+file_name = "fixture.zip"
+"#,
+            platform = platform_key()
+        ),
+    )
+    .unwrap();
+    let bin = if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    };
+    let write_archive = |contents: &[u8], invalid_npmrc: bool| {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        zip.start_file(
+            format!("package/{bin}"),
+            zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+        )
+        .unwrap();
+        zip.write_all(contents).unwrap();
+        if invalid_npmrc {
+            let prefix = if cfg!(windows) {
+                "package"
+            } else {
+                "package/lib"
+            };
+            zip.start_file(
+                format!("{prefix}/node_modules/npm/npmrc"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(&[0xff]).unwrap();
+        }
+        zip.finish().unwrap();
+    };
+    write_archive(b"old node", false);
+    let installed = run_isolated(root, &["--offline", "install"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let snapshot = || {
+        [
+            bin,
+            ".osdk-manifest.json",
+            ".osdk-artifact.json",
+            ".osdk-complete",
+        ]
+        .map(|file| std::fs::read(install.join(file)).unwrap())
+    };
+    let old = snapshot();
+    let pinned = std::fs::read(&lock).unwrap();
+    std::fs::remove_file(&archive).unwrap();
+    for cached in [false, true] {
+        if cached {
+            std::fs::write(&archive, b"broken archive").unwrap();
+        }
+        let output = run_isolated(root, &["--offline", "install", "--force"]);
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(if cached { "zip open" } else { "cache miss" }),
+            "{error}"
+        );
+        assert!(!error.contains("private-source"), "{error}");
+        assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+        assert!(
+            install.join(".osdk-complete").is_file(),
+            "a failed replacement invalidated the previous install"
+        );
+        assert_eq!(snapshot(), old);
+        let reuse = run_isolated(root, &["--offline", "install", "node@99.2.3"]);
+        assert!(
+            reuse.status.success()
+                && String::from_utf8_lossy(&reuse.stdout).contains("already installed"),
+            "{reuse:?}"
+        );
+        if cached {
+            assert_eq!(std::fs::read(&archive).unwrap(), b"broken archive");
+        }
+    }
+    // This failure happens after publication to the final path. Node
+    // removes its candidate when post-install configuration fails.
+    write_archive(b"broken npm defaults", true);
+    let output = run_isolated(root, &["--offline", "install", "--force"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("npmrc"),
+        "{output:?}"
+    );
+    assert_eq!(snapshot(), old);
+    assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+
+    write_archive(b"new node", false);
+    let output = run_isolated(root, &["--offline", "install", "--force"]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(install.join(bin)).unwrap(), b"new node");
+    let verify = run_isolated(root, &["--offline", "doctor", "--verify", "--tool", "node"]);
+    assert!(
+        verify.status.success()
+            && String::from_utf8_lossy(&verify.stdout).contains("checked 1 install(s), 0 changed"),
+        "{verify:?}"
+    );
+}
+
+#[test]
+fn offline_node_requires_a_command_before_publishing_a_fresh_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let version = "99.2.3";
+    let cache = root.join("cache/downloads/node").join(version);
+    std::fs::create_dir_all(&cache).unwrap();
+    let archive = cache.join(node_archive_name(version));
+    let command = if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    };
+    let directory = format!("{command}/child");
+    for entry in [
+        None,
+        Some(("README", "no command", 0o644)),
+        Some((directory.as_str(), "child", 0o755)),
+        Some((command, "", 0o755)),
+        #[cfg(unix)]
+        Some((command, "no execute bit", 0o644)),
+        #[cfg(unix)]
+        Some((command, "only group and others can execute", 0o655)),
+        #[cfg(unix)]
+        Some((command, "only the owner can execute", 0o700)),
+    ] {
+        #[cfg(unix)]
+        if matches!(entry, Some((_, _, 0o655))) {
+            use std::os::unix::fs::MetadataExt;
+            // A privileged owner can execute a file with only group/other x.
+            if root.metadata().unwrap().uid() == 0 {
+                continue;
+            }
+        }
+        // Each archive is complete and extractable. No checksum is required.
+        let file = std::fs::File::create(&archive).unwrap();
+        #[cfg(windows)]
+        {
+            let mut zip = zip::ZipWriter::new(file);
+            if let Some((name, text, mode)) = entry {
+                zip.start_file(
+                    format!("node/{name}"),
+                    zip::write::SimpleFileOptions::default().unix_permissions(mode),
+                )
+                .unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::none());
+            let mut tar = tar::Builder::new(encoder);
+            if let Some((name, text, mode)) = entry {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(text.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("node/{name}"), text.as_bytes())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let before = std::fs::read(&archive).unwrap();
+        let output = run_isolated(root, &["--offline", "install", "node@99.2.3"]);
+        #[cfg(unix)]
+        if matches!(entry, Some((_, _, 0o700))) {
+            assert!(output.status.success(), "{output:?}");
+            assert!(root.join("installs/node/99.2.3/.osdk-complete").is_file());
+            continue;
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{entry:?}: {output:?}");
+        assert!(
+            error.contains("node@99.2.3") && error.contains(command),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+        assert!(!root.join("installs/node/99.2.3").exists());
+    }
+}
+
+#[test]
 fn lock_preserves_artifact_while_a_fixed_install_is_publishing() {
     use osdk_core::lock::FileLock;
     use osdk_core::store::manifest::Manifest;
@@ -7087,6 +7288,16 @@ file_name = "fixture.zip"
         ),
     )
     .unwrap();
+    // A locked download must pass the same command check before publication.
+    let pinned = std::fs::read(&lock).unwrap();
+    zip::ZipWriter::new(std::fs::File::create(cache.join("fixture.zip")).unwrap())
+        .finish()
+        .unwrap();
+    let rejected = run_isolated(root, &["--offline", "install"]);
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("node@99.2.3"));
+    assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+    assert!(!install.exists());
     {
         let mut zip =
             zip::ZipWriter::new(std::fs::File::create(cache.join("fixture.zip")).unwrap());
@@ -7148,6 +7359,26 @@ file_name = "fixture.zip"
     }
     std::fs::write(receipt, original).unwrap();
     assert!(verify().contains("checked 1 install(s), 0 changed"));
+
+    // A killed installer leaves the new receipt and its hash in agreement
+    // but never publishes the completion marker.
+    let marker = install.join(".osdk-complete");
+    std::fs::remove_file(&marker).unwrap();
+    for directory in [false, true] {
+        if directory {
+            std::fs::create_dir(&marker).unwrap();
+        }
+        let failed = run_isolated(root, &["--offline", "lock"]);
+        assert!(!failed.status.success(), "{failed:?}");
+        assert!(
+            String::from_utf8_lossy(&failed.stderr).contains(".osdk-complete"),
+            "{failed:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), good);
+    }
+    std::fs::remove_dir(&marker).unwrap();
+    std::fs::write(&marker, b"").unwrap();
+    assert!(run_isolated(root, &["--offline", "lock"]).status.success());
 }
 
 #[test]
