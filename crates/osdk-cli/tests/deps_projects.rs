@@ -1379,6 +1379,28 @@ fn npm_shrinkwrap_takes_precedence_in_the_owner_and_its_members() {
             .any(|line| line.contains("L1") && line.contains("npm-shrinkwrap.json")),
         "{text}"
     );
+
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "npm-shrinkwrap.json", "");
+    }
+    for project in ["//:npm", "//apps/shared:npm", "//apps/local:npm"] {
+        let args = ["deps", project, "--frozen", "--dry-run", "--explain"];
+        let output = run(root, root, &args);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.lines()
+                .any(|line| line.contains("native lock:") && line.ends_with("package-lock.json")),
+            "{text}"
+        );
+    }
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "package-lock.json", "");
+    }
+    for project in ["//:npm", "//apps/shared:npm", "//apps/local:npm"] {
+        let output = run(root, root, &["deps", project, "--frozen", "--dry-run"]);
+        assert!(!output.status.success(), "{output:?}");
+    }
 }
 
 #[test]

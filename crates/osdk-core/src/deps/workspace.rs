@@ -244,15 +244,13 @@ pub fn npm_lock_owner(
         status: NativeLockStatus::Checked,
         reason: None,
     };
-    // A member that already carries its own lock keeps it: npm prefers the
-    // closest lockfile. There is no native comparison for a member that is both
-    // listed in a workspace and carries a lock, so this stays unchanged and the
-    // root lock is not consulted.
-    if let Some(lock) = &project.native_lock {
-        owner.inputs = vec![project.manifest.clone(), lock.clone()];
-        return Ok(owner);
-    }
-    let Some(root) = declaring_npm_workspace_root(project, ceiling)? else {
+    // A local npm file establishes ownership even if empty. Never borrow
+    // another project's lock to cover an incomplete local one.
+    let root = if project.native_lock.is_some() {
+        project.root.clone()
+    } else if let Some(root) = declaring_npm_workspace_root(project, ceiling)? {
+        root
+    } else {
         // Not a declared member of any configured workspace: the project is
         // independent, and an ancestor lock must not be borrowed.
         return Ok(owner);
@@ -262,6 +260,9 @@ pub fn npm_lock_owner(
     owner.lock = npm_workspace_lock(&root);
     match &owner.lock {
         Some(lock) => owner.inputs.push(lock.clone()),
+        None if owner.root == project.root => {
+            owner.reason = Some(format!("empty npm lockfile in {}", root.display()))
+        }
         None => {
             owner.reason = Some(format!(
                 "no package-lock.json in npm workspace root {}",
@@ -459,15 +460,18 @@ fn read_npm_workspaces(manifest: &Path) -> Result<Option<Vec<String>>> {
     Ok(Some(patterns_out))
 }
 
-/// The workspace root's own lock, in the same preference order the provider
-/// schema uses for a project's lock so both paths agree.
+/// Arborist loads `shrinkwrap || packageLock` before parsing JSON. A zero-byte
+/// file falls through, but even one space is input for npm to validate.
 fn npm_workspace_lock(root: &Path) -> Option<PathBuf> {
     let schema = super::provider_schema("npm")?;
     schema
         .native_locks
         .iter()
         .map(|name| root.join(name))
-        .find(|path| path.is_file())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|file| file.is_file() && file.len() != 0)
+        })
 }
 
 fn cargo_lock_configuration(

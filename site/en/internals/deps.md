@@ -664,7 +664,9 @@ rather than a silent skip, which would attach the member to an outer lock. A
 subdirectory that no ancestor declares does not borrow an ancestor lock, and a
 member with its own lock keeps it. Both project detection and ancestor lookup
 prefer `npm-shrinkwrap.json` over `package-lock.json`, so fingerprinting, recording
-and verification use the same lock npm reads.
+and verification use the same lock npm reads. npm skips zero-byte files before
+parsing. An empty local lock still establishes ownership, so the member cannot
+borrow an ancestor lock to pass the frozen check.
 
 Ownership decides only *which lock is effective*, not *what gets installed*: the
 command, cwd, install scope and recorded manifest stay the member's. `npm ci` runs

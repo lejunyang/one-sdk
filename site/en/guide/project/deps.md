@@ -201,7 +201,8 @@ An npm native workspace member is different: it is not folded into a shared
 installation. It still runs in the member directory with the member's scope, and
 uses the root lock of the nearest ancestor that lists it under `workspaces` for
 a frozen install. A member with its own lock keeps it. In either directory, npm
-prefers `npm-shrinkwrap.json` over `package-lock.json`. The ancestor search stops at the
+prefers `npm-shrinkwrap.json` over `package-lock.json` and skips zero-byte files.
+A member with only empty locks fails the frozen check. The ancestor search stops at the
 directory holding the effective `osdk.toml`; when the root lock is above that
 directory, declare the member in the workspace root's configuration instead.
 
