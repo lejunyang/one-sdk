@@ -152,9 +152,8 @@ over it:
 osdk install --force node@20.11.1
 ```
 
-Only the versions you name are affected. Dependencies that osdk installs on your
-behalf are not forced along with them: bringing a dependency into place is not a
-reason to rebuild it.
+`--force` reinstalls only the versions you name. It does not force a reinstall
+of their dependencies.
 
 For fixed archive tools such as Node, osdk prepares the replacement first.
 A failed download, missing cache entry, checksum mismatch or extraction
@@ -163,11 +162,22 @@ unavailable during replacement. If post-install processing fails, osdk
 tries to restore the old directory and reports the backup location if
 that fails. It does not run every command in an archive to check it.
 
-Because installs are hardlinked into the CAS, editing an installed file also
-edits the store object behind it. osdk therefore confirms an object still hashes
-to the name it is filed under before reusing it, and discards it if not, so a
-reinstall genuinely repairs instead of linking the damaged bytes back. Intact
-objects are still reused, so deduplication is unaffected.
+A hardlink or a symlink pointing directly to a CAS object shares its contents.
+Editing the file in place through either link can damage the object and affect
+other versions. During installation, osdk checks the hash before reusing an object.
+
+On Unix, osdk verifies a replacement before swapping it into the store.
+If the owner or group would change, or keeping the old permissions would grant
+more read or write access than the new source allows, repair fails and leaves
+the damaged object in place.
+
+Restoring the old installation directory does not undo a completed CAS repair.
+Even if the reinstall later fails, direct symlinks in the restored directory
+can already point to the repaired content. Existing hardlinks still refer to
+the damaged file.
+
+Run `osdk doctor --verify` again and reinstall each affected version with
+`--force`. Do not delete a shared object by hand.
 
 ### What this does not do
 
