@@ -787,6 +787,11 @@ When you leave a Java project for one that doesn't select Java, even
 `cd ../B && osdk run test` restores the `JAVA_HOME` you had before activation.
 If it was unset, it stays unset in the task. The task's `env` can override it.
 
+This also applies to nested tasks without shell activation. If a task in project A
+calls a task in B and only A selects Java, B sees the `JAVA_HOME` in effect before
+A ran, including an empty or unset value. If A sets `JAVA_HOME` explicitly in its
+task `env`, B inherits that value. Lua's `exec` can override it for one call.
+
 So a task sees the tool versions the project declared **whatever directory or
 shell it was invoked from**, and without the user having run `osdk activate`.
 Tools already installed are selected without a network request. Missing tools

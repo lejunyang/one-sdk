@@ -1804,6 +1804,111 @@ fn print_variable_command(name: &str) -> (String, Vec<String>, Vec<(&'static str
     }
 }
 
+#[cfg(feature = "scripts")]
+#[test]
+fn nested_java_tasks_preserve_the_callers_home_and_explicit_overrides() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let a = root.join("A");
+    let b = root.join("B");
+    let jdk = root.join("installs").join("java").join("21.0.1");
+    for dir in [&a, &b, &jdk.join("bin")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(jdk.join(".osdk-complete"), "").unwrap();
+    let binary = osdk();
+    let home = if cfg!(windows) {
+        "Java_Home"
+    } else {
+        "JAVA_HOME"
+    };
+    let marker = if cfg!(windows) {
+        "Osdk_Managed_Env"
+    } else {
+        "OSDK_MANAGED_ENV"
+    };
+    std::fs::write(a.join("osdk.toml"), format!(r#"
+[tools]
+java = "21.0.1"
+[tasks.outer]
+dir = "../B"
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.explicit]
+dir = "../B"
+env = {{ {home} = "from-task" }}
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.forged]
+dir = "../B"
+env = {{ {marker} = "JAVA_HOME", OSDK_ORIG_JAVA_HOME = "forged", OSDK_ORIG_JAVA_HOME_PRESENT = "1", OSDK_ORIG_JAVA_HOME_SET = "1" }}
+run = [{{ argv = [{binary:?}, "--offline", "run", "probe"] }}]
+[tasks.script]
+lua = '''
+local original = env("OSDK_ORIG_JAVA_HOME")
+local result = exec {{ env("TEST_OSDK"), "--offline", "run", "probe", cwd = "../B",
+  env = {{ {home} = "from-lua", {marker} = "JAVA_HOME", OSDK_ORIG_JAVA_HOME = "forged", OSDK_ORIG_JAVA_HOME_PRESENT = "1" }} }}
+assert(result.success, result.stderr)
+assert(env("OSDK_ORIG_JAVA_HOME") == original)
+assert(env("JAVA_HOME") == env("TEST_JDK"))
+'''
+[tasks.inside]
+lua = '''
+assert(os.getenv("JAVA_HOME") == env("TEST_JDK"))
+assert(("," .. env("OSDK_MANAGED_ENV") .. ","):find(",JAVA_HOME,", 1, true))
+assert(env("OSDK_ORIG_JAVA_HOME_SET") == "1")
+assert(env("OSDK_ORIG_JAVA_HOME_PRESENT") == (env("EXPECTED") and "1" or "0"))
+assert(env("OSDK_ORIG_JAVA_HOME") == env("EXPECTED"))
+'''
+"#)).unwrap();
+    std::fs::write(
+        b.join("osdk.toml"),
+        r#"
+[tasks.probe]
+lua = '''
+assert(env("JAVA_HOME") == env("EXPECTED"), "unexpected B home: " .. tostring(env("JAVA_HOME")))
+assert(not env("OSDK_ORIG_JAVA_HOME_SET"))
+assert(not ("," .. (env("OSDK_MANAGED_ENV") or "") .. ","):find(",JAVA_HOME,", 1, true))
+local result = exec { env("TEST_OSDK"), "--offline", "run", "inside", cwd = "../A" }
+assert(result.success, result.stderr)
+'''
+"#,
+    )
+    .unwrap();
+    for (task, activated, original, expected) in [
+        ("outer", false, None, None),
+        ("outer", false, Some(""), Some("")),
+        ("outer", false, Some("user"), Some("user")),
+        ("outer", true, Some("user"), Some("user")),
+        ("explicit", true, Some("user"), Some("from-task")),
+        ("forged", false, Some("user"), Some("user")),
+        ("script", false, None, Some("from-lua")),
+        ("script", true, Some("user"), Some("from-lua")),
+    ] {
+        let mut vars = vec![
+            ("TEST_OSDK", binary.to_str().unwrap()),
+            ("TEST_JDK", jdk.to_str().unwrap()),
+        ];
+        if let Some(expected) = expected {
+            vars.push(("EXPECTED", expected));
+        }
+        if activated {
+            vars.extend([
+                ("JAVA_HOME", "another-project"),
+                ("OSDK_MANAGED_ENV", "JAVA_HOME"),
+                ("OSDK_ORIG_JAVA_HOME", original.unwrap()),
+                ("OSDK_ORIG_JAVA_HOME_SET", "1"),
+                ("OSDK_ORIG_JAVA_HOME_PRESENT", "1"),
+            ]);
+        } else if let Some(original) = original {
+            vars.push(("JAVA_HOME", original));
+        }
+        let out = run_isolated_in_with_env(root, &a, &["--offline", "run", task], &vars);
+        assert!(
+            out.status.success(),
+            "{task} active={activated} original={original:?}: {out:?}"
+        );
+    }
+}
+
 #[test]
 fn task_environment_restores_and_unsets_values_from_an_outer_activation() {
     let t = tempfile::tempdir().unwrap();

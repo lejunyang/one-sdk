@@ -110,7 +110,7 @@ print(result.stdout)
 local direct = exec {
   "tool", "--format", "json",
   cwd = "packages/app",           -- 相对任务 dir；也可绝对路径
-  env = { MODE = "release" },     -- 覆盖任务环境
+  env = { MODE = "release" },     -- 只覆盖此次调用的环境，也可指定 JAVA_HOME
   stdin = "input\n",             -- 原始字节
   check = true,                    -- 非零退出直接抛错
 }
