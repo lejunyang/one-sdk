@@ -14448,6 +14448,95 @@ fn plain_npm_uninstall_keeps_project_and_alias_option_precedence() {
 
 #[cfg(unix)]
 #[test]
+fn plain_npm_uninstall_resolves_project_options_before_global_keys() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let default = write_isolated_ni(root, "1.0.0", None);
+    let other = write_isolated_ni(root, "1.1.0", None);
+    let global = write_global_ni(root, "1.0.0");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let config = root.join("config/config.toml");
+    let project = root.join("osdk.toml");
+    let uninstall = |selector| run_isolated(root, &["--offline", "--yes", "uninstall", selector]);
+    let user = "[tools]\nnode='1.0.0'\n'npm:@antfu/ni'={version='1.0.0', installer='npm'}\n";
+    let alias = "[tools]\nchosen={version='npm:@antfu/ni@1.0.0', installer='pnpm'}\n";
+    std::fs::write(&config, user).unwrap();
+    for declaration in [
+        alias,
+        "[tools]\nchosen='npm:@antfu/ni[installer=pnpm]@1.0.0'\n",
+    ] {
+        std::fs::write(&project, declaration).unwrap();
+        for selector in ["npm:@antfu/ni@1.0.0", "chosen@=1.0.0"] {
+            let out = uninstall(selector);
+            assert!(!out.status.success(), "{out:?}");
+            assert!(default.is_dir() && other.is_dir() && global.is_dir());
+        }
+    }
+    for options in [
+        "[installer=private-marker]",
+        "[installer=pnpm",
+        "[installer=npm,installer=pnpm]",
+    ] {
+        std::fs::write(
+            &project,
+            format!("[tools]\nchosen='npm:@antfu/ni{options}@1.0.0'\n"),
+        )
+        .unwrap();
+        let invalid = uninstall("npm:@antfu/ni@1.0.0");
+        assert!(!invalid.status.success(), "{invalid:?}");
+        assert!(
+            !String::from_utf8_lossy(&invalid.stderr).contains("private-marker"),
+            "{invalid:?}"
+        );
+        assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    }
+    let mixed = "[tools]\n'npm:@antfu/NI'={version='1.0.0', installer='pnpm'}\n";
+    std::fs::write(&project, mixed).unwrap();
+    for selector in ["npm:@antfu/NI@1.0.0", "npm:@antfu/ni@1.0.0"] {
+        let out = uninstall(selector);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    }
+    std::fs::write(&project, format!("{mixed}'npm:@antfu/ni'='1.0.0'\n")).unwrap();
+    let conflict = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(!conflict.status.success(), "{conflict:?}");
+    assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    let global_alias =
+        "[tools]\nnode='1.0.0'\nfromuser={version='npm:@antfu/ni@1.0.0', installer='npm'}\n";
+    std::fs::write(&config, global_alias).unwrap();
+    for declaration in [
+        alias,
+        "[tools]\n'npm:@antfu/ni'={version='1.0.0', installer='pnpm'}\n",
+    ] {
+        std::fs::write(&project, declaration).unwrap();
+        for selector in ["fromuser@1", "fromuser@=1.1.0", "npm:@antfu/ni@1.0.0"] {
+            let out = uninstall(selector);
+            assert!(!out.status.success(), "{out:?}");
+            assert!(default.is_dir() && other.is_dir() && global.is_dir());
+        }
+    }
+
+    // Neither the global key nor alphabetical alias order can break a tie.
+    std::fs::write(
+        &project,
+        format!("{alias}another='npm:@antfu/ni@1.0.0'\nunrelated='npm:other[installer=bad'\n"),
+    )
+    .unwrap();
+    let conflict = uninstall("npm:@antfu/ni@1.0.0");
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("conflicting project npm aliases"),
+        "{conflict:?}"
+    );
+    assert!(default.is_dir() && other.is_dir() && global.is_dir());
+    let chosen = uninstall("npm:@antfu/ni[installer=auto]@1.0.0");
+    assert!(chosen.status.success(), "{chosen:?}");
+    assert!(!default.exists() && other.is_dir() && global.is_dir());
+    assert_eq!(std::fs::read_to_string(config).unwrap(), global_alias);
+}
+
+#[cfg(unix)]
+#[test]
 fn native_container_pull_preserves_foreground_output_and_exit_code() {
     let temporary = tempfile::tempdir().unwrap();
     let bin = temporary.path().join("native-bin");

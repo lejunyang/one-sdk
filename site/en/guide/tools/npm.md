@@ -370,8 +370,14 @@ copy but no isolated copy, it reports that the global copy is unchanged.
 An isolated copy with a damaged lock can also trigger this message.
 `--global` targets the separate global installation.
 
-Project declarations and explicit options narrow the selection. Without
-either, osdk considers all valid isolated copies of the requested version.
+An explicitly named project alias takes priority, followed by a direct project
+package entry, then other project aliases for the same package. Command-line
+options override the corresponding project options. A global alias can name
+the package but cannot select an isolated copy. Conflicting options at the
+same priority stop removal.
+
+Without a project declaration or explicit options, osdk considers all valid
+isolated copies of the requested version.
 If several match, it exits with an error and leaves them all in place. For
 example, use `osdk uninstall 'npm:prettier[installer=npm]@=3.6.2'` for a copy
 recorded with npm, or `[installer=auto]` for the default installer setting.

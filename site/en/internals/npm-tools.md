@@ -379,8 +379,13 @@ isolated and global npm remaining separate namespaces. Consequently, multiple
 same-backend/version identities can coexist in one scope.
 
 Plain npm uninstall filters the isolated inventory by the requested version.
-It retains material options from the selected project declaration or explicit
-operand. Without either, it validates each candidate using the identity in
+It excludes user-level declarations before looking up a named project alias,
+a direct project key or other project aliases, in that order. Package keys
+compare by canonical lowercase name. Explicit options are applied before
+comparing identities at the same priority. Invalid selected aliases and
+conflicting identities stop removal.
+
+Without a project declaration or explicit options, it validates each candidate using the identity in
 its manifest, including the Node dependency and registry. Multiple matching
 identities for the chosen version block removal. Global options do not
 resolve that ambiguity. The diagnostic about an unchanged global installation

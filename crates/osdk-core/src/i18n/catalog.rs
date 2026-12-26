@@ -2231,6 +2231,20 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.npm_invalid_project_options",
+        (
+            "invalid project declaration for `{tool}`. Check its version and options.",
+            "项目中的 `{tool}` 声明无效。请检查版本和选项。",
+        ),
+    );
+    m.insert(
+        "err.npm_conflicting_alias_options",
+        (
+            "conflicting project npm aliases for `{tool}`. Specify the intended alias.",
+            "项目中指向 `{tool}` 的别名设置不一致。请指定要卸载的别名。",
+        ),
+    );
+    m.insert(
         "err.npm_installed_globally",
         (
             "No verified isolated installation of {tool} matches this request. \

@@ -326,37 +326,95 @@ fn remove_matching_global_selections(
     })
 }
 
+/// A user-level key can resolve the operand to a package, but its options
+/// must never hide a project declaration or select an isolated installation.
+fn isolated_npm_selector(
+    config: &osdk_core::config::Config,
+    operand: &str,
+    backend: &str,
+) -> Result<Option<ToolVersion>> {
+    use osdk_core::config::ToolConfigOrigin;
+    use osdk_core::tool::ToolSpecParts;
+
+    let parts = ToolSpecParts::parse(operand)?;
+    let project_key = |key: &str| {
+        matches!(
+            config.tool_origin(key),
+            Some(ToolConfigOrigin::ProjectConfig(_) | ToolConfigOrigin::ToolVersions(_))
+        )
+    };
+    let same_package =
+        |key: &str| osdk_core::tool::canonical_dynamic_id(key).is_ok_and(|id| id == backend);
+    // Prefer a named project alias, then all project keys for this package
+    // (npm names are case-insensitive), then the remaining project aliases.
+    let named_alias = project_key(&parts.id) && !same_package(&parts.id);
+    let direct = config
+        .tool_configs
+        .keys()
+        .any(|key| project_key(key) && same_package(key));
+    let invalid = || anyhow!(t!("err.npm_invalid_project_options", tool = backend));
+    let mut selected = None;
+    for (key, entry) in &config.tool_configs {
+        if !project_key(key) {
+            continue;
+        }
+        if named_alias {
+            if key != &parts.id {
+                continue;
+            }
+        } else if direct && !same_package(key) {
+            continue;
+        }
+        let mut options = entry.to_request_options();
+        if !same_package(key) {
+            // Identify the subject before parsing options: a malformed block
+            // on this package must never turn into an unfiltered removal.
+            let value = entry.version();
+            let subject = value.split_once('[').map_or(value, |(id, _)| id);
+            if !ToolSpecParts::parse(subject).is_ok_and(|alias| same_package(&alias.id)) {
+                continue;
+            }
+            ToolRequest::parse(value).map_err(|_| invalid())?;
+            options.extend(ToolSpecParts::parse(value).map_err(|_| invalid())?.options);
+        }
+        // A literal installer=auto clears a configured installer, so merge
+        // before canonicalization drops that spelling.
+        options.extend(parts.options.clone());
+        let mut canonical = osdk_core::backend::dynamic::identity_options(backend, &options)
+            .map_err(|_| invalid())?;
+        canonical.extend(
+            options
+                .into_iter()
+                .filter(|(key, _)| key.starts_with("__osdk_")),
+        );
+        if selected
+            .as_ref()
+            .is_some_and(|existing| existing != &canonical)
+        {
+            anyhow::bail!(t!("err.npm_conflicting_alias_options", tool = backend));
+        }
+        selected = Some(canonical);
+    }
+
+    let Some(options) = selected.or_else(|| (!parts.options.is_empty()).then_some(parts.options))
+    else {
+        return Ok(None);
+    };
+    let mut hint = ToolVersion::new(backend, "scope-selection");
+    hint.options = options;
+    Ok(Some(hint))
+}
+
 fn isolated_npm_candidates(
     app: &App,
     npm: &osdk_core::backend::npm_package::NpmPackageBackend,
     operand: &str,
     request: &ToolRequest,
 ) -> Result<Vec<ToolVersion>> {
-    use osdk_core::config::ToolConfigOrigin;
     use osdk_core::npm_tools::ToolScope;
-    let config = &app.ctx.config;
-    let parts = osdk_core::tool::ToolSpecParts::parse(operand)?;
-    let origin = configured_option_entry(
-        &request.backend,
-        &config.tool_configs,
-        &config.tools,
-        Some(&parts.id),
-    )
-    .and_then(|(key, _)| config.tool_origin(key));
-    let project = matches!(
-        origin,
-        Some(ToolConfigOrigin::ProjectConfig(_) | ToolConfigOrigin::ToolVersions(_))
-    );
-    // A global pin records its installer even if the user let osdk choose it.
-    // That installer must neither hide nor disambiguate an isolated install.
-    let mut hint = npm_scope_hint(request, false);
-    if !project {
-        hint.options.clear();
-    }
-    // Include an explicit installer=auto, which canonicalizes to no installer.
-    hint.options.extend(parts.options);
-    let selector = (project || !hint.options.is_empty()).then_some(&hint);
-    let installed = npm.isolated_uninstall_candidates(&app.ctx, selector, &request.spec)?;
+    let selector = isolated_npm_selector(&app.ctx.config, operand, &request.backend)?;
+    let installed =
+        npm.isolated_uninstall_candidates(&app.ctx, selector.as_ref(), &request.spec)?;
     if installed.is_empty()
         && !npm
             .list_installed_for_scope(&app.ctx, ToolScope::Global)?
