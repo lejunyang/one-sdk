@@ -543,8 +543,8 @@ workspace 根；非冻结时降级为 `npm install`，提示会创建或更新�
 `node_modules/.package-lock.json` 收据都定位到归属根，因为 npm 把安装提升到根。
 `osdk.lock` 的成员条目记成员 manifest 加根锁相对 `osdk.lock` 的路径（如
 `../../package-lock.json`）、kind 和 sha256，不写 workspace coverage；只有确实无法
-相对表达时才回退到绝对路径。旧记录里的绝对路径在 verify 时按当前归属根重新定位，
-所以移动项目后校验的是新检出，而不是旧目录。发现期的判据（`detect_in`、双锁冲突、
+相对表达时才回退到绝对路径。校验时按当前归属确定锁路径，再和记录的摘要比较。
+即使原来的相对路径仍指向有效根锁，成员新增自己的锁后也会校验该成员的锁。发现期的判据（`detect_in`、双锁冲突、
 pnpm 成员其他安装器锁豁免）不变：祖先锁只进入规划期，不会让成员变成“自己有锁”。
 
 没有子工作区的独立项目传 `--workspaces=false`，避免 npm 自行上探。嵌套根不能直接

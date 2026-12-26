@@ -707,9 +707,9 @@ resolve at the owner root, because npm hoists the installation there. The
 `osdk.lock` entry records the member manifest plus the root lock's path relative
 to `osdk.lock` (for example `../../package-lock.json`), kind and sha256, and no
 workspace coverage; it falls back to an absolute path only when no relative
-spelling exists. An old absolute record is re-anchored to the current ownership
-root during verify, so a moved project checks the new checkout rather than the old
-directory. Discovery criteria (`detect_in`, double-lock conflicts, the pnpm member
+spelling exists. Verification compares the recorded digest with the effective lock in
+the current checkout. A member that gains its own lock uses that new file even
+if the recorded relative path still points to a valid ancestor lock. Discovery criteria (`detect_in`, double-lock conflicts, the pnpm member
 other-installer exemption) are unchanged: an ancestor lock enters only at planning
 time and never makes a member look like it has its own lock.
 

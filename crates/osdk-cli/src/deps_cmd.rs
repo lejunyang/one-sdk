@@ -1416,10 +1416,9 @@ fn verify(app: &App, resolved: &[Resolved]) -> anyhow::Result<()> {
 
 /// The lock file to read for L1, and the spelling to report.
 ///
-/// Resolve relative records against `osdk.lock`. For npm, a legacy absolute
-/// record can name a different checkout, and a newly added shrinkwrap can
-/// supersede a still-present package-lock. L1 and L2 must check the lock that
-/// npm would actually use in this checkout.
+/// npm's current lock can differ from a still-valid relative record when a
+/// member gains its own lock or a shrinkwrap supersedes a package-lock.
+/// Anchor both verification layers to the same file we would record today.
 fn effective_native_lock_path(
     item: &Resolved,
     native: &crate::lockfile::LockedDepsNativeLock,
@@ -1427,27 +1426,23 @@ fn effective_native_lock_path(
 ) -> (PathBuf, String) {
     use osdk_core::deps::verify as deep;
 
+    let base = lock_path.parent().unwrap_or(&item.project.root);
     if let Some(owner) = item
         .native_lock
         .as_ref()
         .filter(|_| item.project.provider == "npm")
     {
-        let absolute = deep::is_absolute_recorded_path(&native.path);
         if let Some(lock) = &owner.lock {
-            if absolute || deps::native_lock_kind(lock) != Some(native.kind.as_str()) {
-                return (lock.clone(), display_path(lock));
-            }
-        } else if absolute {
+            return (lock.clone(), crate::lockfile::relative_to_lock(base, lock));
+        }
+        if deep::is_absolute_recorded_path(&native.path) {
             // The effective lock is gone, which is a real failure: report the
             // path this checkout expects rather than the stale absolute one.
             let missing = owner.root.join("package-lock.json");
             return (missing.clone(), display_path(&missing));
         }
     }
-    let resolved = deep::resolve_native_lock_path(
-        lock_path.parent().unwrap_or(&item.project.root),
-        &native.path,
-    );
+    let resolved = deep::resolve_native_lock_path(base, &native.path);
     (resolved, native.path.clone())
 }
 
