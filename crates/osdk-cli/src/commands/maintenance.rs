@@ -1902,8 +1902,13 @@ pub(crate) fn doctor_verify(app: &App, only: Option<&str>) -> Result<()> {
             // reading it rather than leaving the terminal silent for minutes.
             print!("    {label} ... ");
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            let mut drift =
-                manifest.verify_install(&root, backend.id(), &version, backend.aliases())?;
+            let mut drift = manifest.verify_install_in_store(
+                &root,
+                backend.id(),
+                &version,
+                backend.aliases(),
+                Some(&app.ctx.cas),
+            )?;
             // Do not interpret a changed receipt as a zip cache location.
             if !drift
                 .iter()

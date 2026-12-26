@@ -16889,6 +16889,87 @@ fn a_broken_manifest_inside_a_root_fails_closed() {
 }
 
 #[test]
+fn doctor_checks_symlink_materialization_against_the_configured_store() {
+    use osdk_core::store::{link::LinkMode, manifest::Manifest, Cas};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let store = Cas::new(root.join("store"));
+    let extracted = root.join("extracted");
+    let install = root.join("installs/zig/1.0.0");
+    std::fs::create_dir_all(&extracted).unwrap();
+    std::fs::write(extracted.join("tool"), b"original").unwrap();
+    // Creating a file symlink may be unavailable on Windows.
+    if let Err(error) = symlink("tool", extracted.join("alias")) {
+        if cfg!(windows) && error.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("{error}");
+    }
+    let mut manifest = store
+        .ingest_tree(&extracted, &install, "zig", "1.0.0", LinkMode::Symlink)
+        .unwrap()
+        .manifest;
+    std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    let tool = install.join("tool");
+    let hash = manifest.referenced_hashes().next().unwrap().to_owned();
+    let object = store.object_path(&hash);
+    assert!(tool.is_symlink());
+    let verify = || {
+        let output = run_isolated(root, &["doctor", "--verify", "--tool", "zig"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = verify();
+    assert!(clean.contains("checked 1 install(s), 0 changed"), "{clean}");
+    // A caller without a trusted store must still reject an arbitrary link.
+    assert_eq!(
+        Manifest::load(&install)
+            .unwrap()
+            .verify(&install)
+            .unwrap()
+            .len(),
+        1
+    );
+    manifest.link_mode = "copy".into();
+    manifest.save(&install).unwrap();
+    assert!(verify().contains("tool: file type changed"));
+    manifest.link_mode = "symlink".into();
+    let regular = manifest
+        .files
+        .iter()
+        .position(|f| f.path == "tool")
+        .unwrap();
+    manifest.files[regular].hash = Some("bad".into());
+    manifest.save(&install).unwrap();
+    assert!(verify().contains("tool: file type changed"));
+    manifest.files[regular].hash = Some(hash.clone());
+    manifest.save(&install).unwrap();
+
+    let foreign = Cas::new(root.join("private-location")).object_path(&hash);
+    std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+    std::fs::copy(&object, &foreign).unwrap();
+    std::fs::remove_file(&tool).unwrap();
+    symlink(&foreign, &tool).unwrap();
+    let report = verify();
+    assert!(report.contains("tool: file type changed"), "{report}");
+    assert!(!report.contains("private-location"), "{report}");
+
+    std::fs::remove_file(&tool).unwrap();
+    symlink(&object, &tool).unwrap();
+    std::fs::write(&object, b"changed").unwrap();
+    assert!(verify().contains("tool: contents changed"));
+    std::fs::remove_file(&object).unwrap();
+    assert!(verify().contains("tool: missing"));
+    symlink(&foreign, &object).unwrap();
+    assert!(verify().contains("tool: file type changed"));
+}
+
+#[test]
 fn doctor_verifies_remaining_files_and_versions_after_a_directory_becomes_a_file() {
     use osdk_core::store::manifest::Manifest;
 

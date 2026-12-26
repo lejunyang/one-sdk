@@ -58,11 +58,12 @@ identity in `.osdk-install.json` validated against its path, since the root
 directory name is a fingerprint. File checks still use the installed tool's
 rules after a mismatch. Unlisted files do not count as drift.
 
-When writing a lockfile, osdk opens an existing fixed-tool version lock
-read-only and tries to hold a shared lock while reading the receipt.
-An active exclusive installer lock causes an immediate error. If a version
-lock first appears during the read, osdk discards that result too. This
-check creates no files or directories for uninstalled versions.
+For files materialized with `symlink`, the manifest stores the original hash.
+`doctor` derives the absolute object path from the configured store and a valid
+BLAKE3 digest, checks the link target, and hashes an independently opened
+object handle. The store root, both shard directories and the object must be
+free of symlinks and Windows reparse points. Without a trusted store, the
+file-only verifier still treats a link in place of a regular file as drift.
 
 For fixed archives, the optional `artifact_receipt_hash` holds the BLAKE3
 digest of the exact bytes in `.osdk-artifact.json`. This generated receipt
@@ -70,6 +71,12 @@ has no CAS object. In-place manifests can track the same file in `files`.
 Verification and lock writes use the existing record, with no backfill
 from the current receipt. Comparing two local files cannot establish origin
 if both have been rewritten.
+
+When writing a lockfile, osdk opens an existing fixed-tool version lock
+read-only and tries to hold a shared lock while reading the receipt.
+An active exclusive installer lock causes an immediate error. If a version
+lock first appears during the read, osdk discards that result too. This
+check creates no files or directories for uninstalled versions.
 
 ## CAS writes and materialization
 

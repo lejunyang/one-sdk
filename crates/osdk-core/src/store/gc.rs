@@ -176,7 +176,7 @@ fn validate_roots<'a>(store: &Path, roots: &[&'a Path]) -> Result<Vec<(PathBuf, 
     Ok(present)
 }
 
-fn lower_hex(name: &str, length: usize) -> bool {
+pub(super) fn lower_hex(name: &str, length: usize) -> bool {
     name.len() == length && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

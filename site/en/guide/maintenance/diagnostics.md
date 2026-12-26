@@ -82,6 +82,12 @@ match the installation. It reports discrepancies even if all recorded files
 are intact. It also checks those files, so both kinds of changes appear in
 the same report. Extra files such as runtime caches do not count as changes.
 
+For installations made with `link_mode = "symlink"`, use the original absolute
+store path. A link to a stored file passes only when it points directly to the
+expected object in that store and the bytes match. A copy at a different
+location cannot stand in for the object. Links supplied by the archive are
+checked against their recorded targets.
+
 New archive installs also track the download receipt, `.osdk-artifact.json`.
 If it changed, went missing or became a link, use `osdk install --force TOOL@VERSION`
 with the tool and version shown in the report. For older manifests that omit

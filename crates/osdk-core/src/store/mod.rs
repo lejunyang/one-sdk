@@ -18,6 +18,7 @@ pub mod dirlink;
 mod gc;
 pub mod link;
 pub mod manifest;
+mod object_link;
 
 pub use gc::GcCandidate;
 use link::{materialize, LinkMode};
