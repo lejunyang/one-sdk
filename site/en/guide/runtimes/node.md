@@ -18,6 +18,11 @@ osdk lock node@20 -o arch=arm64
 | `arch` | `x64`, `arm64`, `x86`, `arm` | Select the Node artifact architecture; default is the host |
 | `corepack` | `true|1|yes|on` or `false|0|no|off` | Run the target Node's `corepack enable --install-directory <node-bin>` |
 
+When installing from an archive, including a locked or cached one, osdk checks
+for a nonempty `node.exe` at the root on Windows or an executable, nonempty
+`bin/node` on Unix. It does not launch Node for this check. If the check fails,
+the installation stays incomplete. Reusing an existing installation skips it.
+
 Without an explicit `corepack` option, `[settings.node].corepack` applies and
 defaults to `false`. Failure removes the incomplete installation. The Node shim
 owns `node` and `corepack`; independent npm or the matching Node installation

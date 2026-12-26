@@ -2087,6 +2087,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.node_archive_command",
+        (
+            "Cannot install node@{version}. The archive must provide a nonempty executable file at {command}.",
+            "无法安装 node@{version}。归档中的 {command} 必须是非空的可执行文件。",
+        ),
+    );
+    m.insert(
         "err.offline_artifact_cache_miss",
         (
             "offline artifact cache miss for {name}. To fetch it, run once without --offline (set OSDK_OFFLINE=false if needed).",

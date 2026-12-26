@@ -47,7 +47,12 @@ Archive backends enter [`pipeline::run_with_attestation`](https://github.com/lej
 4. Reuse or download the `<cache>/downloads/...` archive and verify checksum/attestation.
 5. Extract under `<cache>/tmp/...-<pid>`.
 6. Ingest regular files into CAS, materialize the install tree, and write `.osdk-manifest.json`.
-7. Write the artifact receipt, then write `.osdk-complete` last.
+7. Run the backend finalizer for a newly materialized fixed tool, then write the artifact receipt and `.osdk-complete` last.
+
+Node uses the same finalizer for a locked archive and a normal download.
+It checks the host command path, file length and platform execution rules
+before npm or Corepack setup. Failure discards the candidate. This check
+does not run the binary or verify its format.
 
 The lock covers download, verification, extraction, CAS writes, materialization, and the complete marker. Fixed backends serialize the same **tool/version**; dynamic backends serialize only the same full install identity, so sibling identities can proceed independently. [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) is held until the function returns and released on drop. Delegate backends that invoke an upstream manager do not necessarily enter this shared archive pipeline, so this lock is not an unconditional guarantee for every backend.
 

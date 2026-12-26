@@ -199,6 +199,30 @@ impl NodeBackend {
         }
     }
 
+    // Check only a freshly materialized tree, under the version lock and
+    // before the receipt or completion marker is published. Never run Node
+    // to probe an archive, even if the caller requested Corepack setup.
+    #[cfg(feature = "install")]
+    fn validate_command(
+        root: &std::path::Path,
+        manifest: &mut crate::store::manifest::Manifest,
+    ) -> Result<()> {
+        let command = if cfg!(windows) {
+            "node.exe"
+        } else {
+            "bin/node"
+        };
+        let path = root.join(command);
+        if super::is_published_command_file(&path) && path.metadata().is_ok_and(|m| m.len() > 0) {
+            return Ok(());
+        }
+        Err(crate::error::Error::other(crate::t!(
+            "err.node_archive_command",
+            version = manifest.version,
+            command = command
+        )))
+    }
+
     fn complete_install(ctx: &Ctx, tv: &ToolVersion) -> Result<()> {
         if let Err(error) = NodeBackend.ensure_post_install(ctx, tv) {
             let install = ctx.dirs.install_path("node", &tv.version);
@@ -385,7 +409,7 @@ impl Backend for NodeBackend {
                 offline: ctx.config.settings.offline,
                 require_checksums: ctx.config.settings.require_checksums,
             };
-            pipeline::run(&plan, &pctx).await?;
+            pipeline::run_with_finalizer(&plan, &pctx, Self::validate_command).await?;
             Self::complete_install(ctx, tv)?;
             return Ok(());
         }
@@ -439,7 +463,7 @@ impl Backend for NodeBackend {
             offline: ctx.config.settings.offline,
             require_checksums: ctx.config.settings.require_checksums,
         };
-        pipeline::run(&plan, &pctx).await?;
+        pipeline::run_with_finalizer(&plan, &pctx, Self::validate_command).await?;
         Self::complete_install(ctx, tv)?;
         Ok(())
     }

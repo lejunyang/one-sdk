@@ -637,7 +637,10 @@ osdk node migrate-packages --from 20.19.0 --to 22.17.0
 osdk node migrate-packages --from 20.19.0 --to 22.17.0 --apply
 ```
 
-安装失败且回滚成功时，目标版本会保留原有的全局 npm 包，包括本地链接和从本地 tarball 安装的包。
+Node 归档必须包含非空的命令文件。Windows 上是 `node.exe`，Unix 上是带执行位的 `bin/node`。
+离线安装也会检查。
+
+迁移失败且回滚成功时，目标版本会保留原有的全局 npm 包，包括本地链接和从本地 tarball 安装的包。
 如果回滚也失败，请查看错误消息里的备份路径。
 
 ### Python

@@ -7119,6 +7119,70 @@ file_name = "fixture.zip"
 }
 
 #[test]
+fn offline_node_requires_a_command_before_publishing_a_fresh_install() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let version = "99.2.3";
+    let cache = root.join("cache/downloads/node").join(version);
+    std::fs::create_dir_all(&cache).unwrap();
+    let archive = cache.join(node_archive_name(version));
+    let command = if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    };
+    let directory = format!("{command}/child");
+    for entry in [
+        None,
+        Some(("README", "no command", 0o644)),
+        Some((directory.as_str(), "child", 0o755)),
+        Some((command, "", 0o755)),
+        #[cfg(unix)]
+        Some((command, "no execute bit", 0o644)),
+    ] {
+        // Each archive is complete and extractable. No checksum is required.
+        let file = std::fs::File::create(&archive).unwrap();
+        #[cfg(windows)]
+        {
+            let mut zip = zip::ZipWriter::new(file);
+            if let Some((name, text, mode)) = entry {
+                zip.start_file(
+                    format!("node/{name}"),
+                    zip::write::SimpleFileOptions::default().unix_permissions(mode),
+                )
+                .unwrap();
+                zip.write_all(text.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::none());
+            let mut tar = tar::Builder::new(encoder);
+            if let Some((name, text, mode)) = entry {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(text.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                tar.append_data(&mut header, format!("node/{name}"), text.as_bytes())
+                    .unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let before = std::fs::read(&archive).unwrap();
+        let output = run_isolated(root, &["--offline", "install", "node@99.2.3"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{entry:?}: {output:?}");
+        assert!(
+            error.contains("node@99.2.3") && error.contains(command),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+        assert!(!root.join("installs/node/99.2.3").exists());
+    }
+}
+
+#[test]
 fn lock_preserves_artifact_while_a_fixed_install_is_publishing() {
     use osdk_core::lock::FileLock;
     use osdk_core::store::manifest::Manifest;
@@ -7206,6 +7270,16 @@ file_name = "fixture.zip"
         ),
     )
     .unwrap();
+    // A locked download must pass the same command check before publication.
+    let pinned = std::fs::read(&lock).unwrap();
+    zip::ZipWriter::new(std::fs::File::create(cache.join("fixture.zip")).unwrap())
+        .finish()
+        .unwrap();
+    let rejected = run_isolated(root, &["--offline", "install"]);
+    assert_eq!(rejected.status.code(), Some(1), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("node@99.2.3"));
+    assert_eq!(std::fs::read(&lock).unwrap(), pinned);
+    assert!(!install.exists());
     {
         let mut zip =
             zip::ZipWriter::new(std::fs::File::create(cache.join("fixture.zip")).unwrap());
