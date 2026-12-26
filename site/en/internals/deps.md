@@ -669,9 +669,14 @@ parsing. An empty local lock still establishes ownership, so the member cannot
 borrow an ancestor lock to pass the frozen check.
 
 Ownership decides only *which lock is effective*, not *what gets installed*: the
-command, cwd, install scope and recorded manifest stay the member's. `npm ci` runs
-in the member directory and installs the member's scope; it does not expand to the
-whole workspace the way pnpm/uv shared installations do. Removing the root lock
+command, cwd, install scope and recorded manifest stay the member's. For a single
+member using an ancestor lock, osdk passes `--workspace=.`, `--workspaces=true`
+and `--include-workspace-root=false` from the member directory. npm lets the
+environment and `.npmrc` override an implicit workspace selection. A group replaces
+`.` with the selected paths. A group that includes the root uses its command
+after checking for conflicting `workspace` or `workspaces` settings.
+These scope switches are excluded from the group policy comparison and shared
+execution fingerprint. Removing the root lock
 fails the frozen check and names both the member directory and the searched
 workspace root; a non-frozen run downgrades to `npm install` and says a lockfile
 will be created or updated.

@@ -530,8 +530,11 @@ npm 成员没有自己的 npm 锁时，原生 npm 会用最近的、在 `package
 只有空文件的目录仍归 npm 管，不能用空文件通过冻结检查，也不会借用祖先锁。
 
 归属只决定“哪把锁有效”，不决定“装什么”：命令、cwd、安装范围和 `osdk.lock` 里的
-manifest 仍是成员的。`npm ci` 在成员目录执行，装的是这个成员的范围，不会像 pnpm/uv
-共享安装那样扩成整个 workspace。根锁被移走时冻结检查报错，同时写出成员目录和查过的
+manifest 仍是成员的。单选借锁成员时，`npm ci` 在成员目录显式传 `--workspace=.`、
+`--workspaces=true` 和 `--include-workspace-root=false`。npm 会用环境或 `.npmrc`
+里的设置覆盖从工作目录推断的默认成员，显式参数能保住所选范围。合并时换成各成员的
+相对路径。选中根时执行根命令，先拒绝可能缩小安装范围的环境或 `.npmrc` 筛选。
+组内比较设置和计算共享执行指纹时略过这些范围参数。根锁被移走时冻结检查报错，同时写出成员目录和查过的
 workspace 根；非冻结时降级为 `npm install`，提示会创建或更新锁。
 
 这条归属接在 Cargo 已有的 `NativeLockOwner` 通道上，按 provider 分派。新鲜度输入是

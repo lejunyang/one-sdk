@@ -187,9 +187,11 @@ osdk 自己检查原生 lockfile 在不在，而不是传一个 flag 就当作�
   yarn berry `--immutable`、yarn classic 与 bun `--frozen-lockfile`）。
 - 没有 lockfile → 退回普通安装，并打印一条 `warning:` 说明将会创建 lockfile。
 
-npm 工作区成员沿用最近的、在祖先 `workspaces` 里声明了它的根锁，即使成员目录里
-没有自己的 `package-lock.json`。`npm ci` 仍在成员目录执行，安装范围仍是这个成员，
-不会扩成整个工作区。根锁被移走后，冻结检查报错并同时写出成员目录和查过的根；
+没有本地锁的 npm 成员沿用最近的、在 `workspaces` 里声明了它的祖先的根锁。
+单选这样的成员时，osdk 在成员目录用 `--workspace=.` 指定安装范围。即使环境变量
+或 `.npmrc` 里选了别的成员，仍按命令里指定的成员安装。
+若要安装整个工作区，先取消环境变量和 `.npmrc` 里的 `workspace`、`workspaces`
+筛选，否则 osdk 会在执行前报错。根锁被移走后，冻结检查报错并同时写出成员目录和查过的根；
 没被任何祖先 `workspaces` 声明的子目录不借用祖先锁。搜索只在有效配置目录及其内部
 进行；要沿用该目录上方的根锁，就在工作区根目录的配置里声明成员。同一次选中同一根下的
 多个成员时，合并成一条带 `--workspace=<成员>` 的 `npm ci`，只保留所选成员；成员共用

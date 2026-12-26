@@ -220,10 +220,13 @@ it took effect:
 - No lockfile → a plain install, plus a `warning:` line saying a lockfile will be
   created.
 
-An npm workspace member uses the root lock of the nearest ancestor that lists it
-under `workspaces`, even when it has no `package-lock.json` of its own. `npm ci`
-still runs in the member directory with the member's scope, not the whole
-workspace. If the root lock is removed, the frozen check fails and names both the
+An npm member without a local lock uses the root lock of the nearest ancestor
+that lists it under `workspaces`. Selecting one such member runs `npm ci` in its
+directory with `--workspace=.`. This selects the requested member even if the
+environment or `.npmrc` names a different one. To install the full workspace,
+clear any `workspace` and `workspaces` filters from the npm environment and
+`.npmrc` first. Otherwise osdk stops before installation. If the root lock is removed,
+the frozen check fails and names both the
 member directory and the root it searched. A subdirectory that no ancestor lists
 under `workspaces` does not borrow an ancestor lock. The search only looks inside
 the effective configuration directory and its descendants; to use a root lock

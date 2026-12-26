@@ -21,6 +21,10 @@ fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) 
     // fixture install or verify decides.
     for name in [
         "NODE_ENV",
+        "npm_config_workspace",
+        "NPM_CONFIG_WORKSPACE",
+        "npm_config_workspaces",
+        "NPM_CONFIG_WORKSPACES",
         "npm_config_userconfig",
         "NPM_CONFIG_USERCONFIG",
         "npm_config_omit",
@@ -1428,7 +1432,8 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
         "[deps]\nroots = ['workspaces/config']\n[deps.npm]\n",
     );
     let member = root.join("workspaces/config");
-    let output = run(
+    write(root, ".npmrc", "workspace=another\n");
+    let output = run_with_env(
         root,
         &member,
         &[
@@ -1439,6 +1444,10 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
             "--dry-run",
             "--explain",
         ],
+        &[
+            ("NPM_CONFIG_WORKSPACE", "another"),
+            ("npm_config_workspaces", "false"),
+        ],
     );
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8_lossy(&output.stdout);
@@ -1446,6 +1455,67 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
         text.contains("npm ci --ignore-scripts"),
         "the root lock must select a frozen npm ci: {text}"
     );
+    let command = text
+        .lines()
+        .find(|line| line.starts_with("would run in"))
+        .unwrap();
+    assert!(command.contains("--workspace=."), "{command}");
+    assert!(command.contains("--workspaces=true"), "{command}");
+    assert!(
+        command.contains("--include-workspace-root=false"),
+        "{command}"
+    );
+    assert!(!command.contains("another"), "{command}");
+    for filter in [
+        "workspace=another",
+        "workspace[]=another",
+        "workspaces=false",
+        "workspaces=true",
+    ] {
+        write(root, ".npmrc", filter);
+        let output = run(
+            root,
+            root,
+            &[
+                "deps",
+                "//:npm",
+                "//workspaces/config:npm",
+                "--frozen",
+                "--dry-run",
+            ],
+        );
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("workspace filter"),
+            "{output:?}"
+        );
+    }
+    write(root, ".npmrc", "");
+    let output = run_with_env(
+        root,
+        root,
+        &["deps", "//:npm", "--dry-run"],
+        &[("NPM_CONFIG_WORKSPACE", "another")],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("workspace filter"),
+        "{output:?}"
+    );
+    for projects in [
+        ["//:npm", "//workspaces/config:npm"],
+        ["//workspaces/config:npm", "//:npm"],
+    ] {
+        let output = run(
+            root,
+            root,
+            &["deps", projects[0], projects[1], "--frozen", "--dry-run"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.matches("npm ci").count(), 1, "{text}");
+        assert!(!text.contains("--workspace="), "{text}");
+    }
     // The member keeps its own cwd and scope even though the root lock governs.
     // Compare separators independent of the host: the plan prints a native path.
     assert!(
@@ -1543,6 +1613,7 @@ env = {NPM_CONFIG_USERCONFIG = "../../apps/./policy.npmrc"}
         assert_eq!(stdout.matches("would run in").count(), 1, "{stdout}");
         assert!(stdout.contains("--workspace=apps/one"), "{stdout}");
         assert!(stdout.contains("--workspace=packages/two"), "{stdout}");
+        assert!(!stdout.contains("--workspace=."), "{stdout}");
     }
     // A mixed-case declaration names the real home variable only on Windows.
     // Resolve it before grouping, even when both members use the same spelling.

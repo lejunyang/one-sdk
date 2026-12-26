@@ -441,6 +441,15 @@ pub async fn deps(app: &mut App, options: DepsOptions) -> anyhow::Result<()> {
     let mut npm_groups: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
     for (index, item) in resolved.iter().enumerate() {
         if let Some(root) = npm_shared_root(item) {
+            if root == item.project.root
+                && npm_install_policy(&item.plan, &root).has_workspace_filter()
+                && !deps::workspace::npm_members(&root)?.is_empty()
+            {
+                anyhow::bail!(
+                    "cannot guarantee the full npm install at {} with a workspace filter. Remove workspace/workspaces from the npm environment or .npmrc, or select individual members",
+                    root.display()
+                );
+            }
             npm_groups.entry(root).or_default().push(index);
         }
     }
@@ -857,14 +866,23 @@ fn relative_config_note(
 
 /// The parts of a plan that a coordinated install executes once for all members.
 ///
-/// `cwd` is excluded because the group deliberately runs in the ownership root.
+/// The coordinated command supplies its own cwd and npm workspace selectors.
 fn same_execution(left: &RunPlan, right: &RunPlan) -> bool {
     left.tool == right.tool
         && left.program == right.program
         && left.program_candidates == right.program_candidates
-        && left.args == right.args
+        && npm_policy_args(left).eq(npm_policy_args(right))
         && left.frozen == right.frozen
         && left.prelude == right.prelude
+}
+
+/// A member keeps its own input fingerprint. The shared execution fingerprint
+/// and the policy comparison omit only the scope switches osdk supplies.
+fn npm_policy_args(plan: &RunPlan) -> impl Iterator<Item = &str> {
+    plan.args.iter().map(String::as_str).filter(|arg| {
+        !arg.starts_with("--workspace=")
+            && !matches!(*arg, "--workspaces=true" | "--include-workspace-root=false")
+    })
 }
 
 /// Only command construction differs for a coordinated npm selection.
@@ -878,24 +896,28 @@ fn unit_plan(resolved: &[Resolved], unit: &ExecutionUnit) -> anyhow::Result<RunP
         .as_ref()
         .expect("grouped npm items carry an ownership root")
         .root;
+    // A selection that includes the owner runs the owner's full command,
+    // regardless of operand order. Otherwise replace the single-member filter.
+    if let Some(&index) = indices
+        .iter()
+        .find(|&&i| resolved[i].project.root == *owner_root)
+    {
+        return Ok(resolved[index].plan.clone());
+    }
     let mut plan = resolved[indices[0]].plan.clone();
     plan.cwd = owner_root.clone();
-    if !indices
-        .iter()
-        .any(|&index| resolved[index].project.root == *owner_root)
-    {
-        for &index in indices {
-            let member = &resolved[index].project.root;
-            let relative = member.strip_prefix(owner_root).map_err(|_| {
-                anyhow!(
-                    "npm workspace member {} is outside its ownership root {}",
-                    member.display(),
-                    owner_root.display()
-                )
-            })?;
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            plan.args.push(format!("--workspace={relative}"));
-        }
+    plan.args.retain(|arg| arg != "--workspace=.");
+    for &index in indices {
+        let member = &resolved[index].project.root;
+        let relative = member.strip_prefix(owner_root).map_err(|_| {
+            anyhow!(
+                "npm workspace member {} is outside its ownership root {}",
+                member.display(),
+                owner_root.display()
+            )
+        })?;
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        plan.args.push(format!("--workspace={relative}"));
     }
     Ok(plan)
 }
@@ -979,6 +1001,21 @@ fn plan_project(
     )?;
     if project.provider == "npm" && config.run.is_none() {
         anchor_npm_config_paths(&plan.cwd, &mut plan.env, inherited_environment());
+        if native_lock
+            .as_ref()
+            .is_some_and(|owner| owner.root != project.root)
+        {
+            // npm treats a cwd-inferred member as a default, so an inherited
+            // workspace filter or .npmrc can silently select a different one.
+            plan.args.extend(
+                [
+                    "--workspace=.",
+                    "--workspaces=true",
+                    "--include-workspace-root=false",
+                ]
+                .map(String::from),
+            );
+        }
     }
     if let Some(owner) = &native_lock {
         if project.provider == "cargo" {
@@ -2429,12 +2466,7 @@ fn npm_execution_fingerprint(
     owner_root: &Path,
 ) -> anyhow::Result<String> {
     let versions = resolved_tool_versions(app, config);
-    let args: Vec<&str> = plan
-        .args
-        .iter()
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with("--workspace="))
-        .collect();
+    let args: Vec<&str> = npm_policy_args(plan).collect();
     let env: Vec<String> = plan
         .env
         .iter()

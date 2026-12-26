@@ -295,23 +295,23 @@ fn declaring_npm_workspace_root(
         if !ancestor.starts_with(ceiling) {
             break;
         }
-        if declares_npm_member(ancestor, &project.root)? {
+        if npm_members(ancestor)?.contains(&project.root) {
             return Ok(Some(ancestor.to_path_buf()));
         }
     }
     Ok(None)
 }
 
-fn declares_npm_member(root: &Path, member: &Path) -> Result<bool> {
+/// The same bounded expansion for ownership and install-scope checks.
+pub fn npm_members(root: &Path) -> Result<Vec<PathBuf>> {
     let manifest = root.join("package.json");
     if !manifest.is_file() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let Some(patterns) = read_npm_workspaces(&manifest)? else {
-        return Ok(false);
+        return Ok(Vec::new());
     };
-    let members = npm_workspace_members(root, &patterns, "package.json")?;
-    Ok(members.iter().any(|path| path == member))
+    npm_workspace_members(root, &patterns, "package.json")
 }
 
 /// Expand npm `workspaces` patterns the way npm's own `@npmcli/map-workspaces`

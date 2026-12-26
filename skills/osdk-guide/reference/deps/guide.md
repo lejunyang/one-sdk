@@ -59,7 +59,9 @@ npm 工作区成员在锁的归属上同理，但安装范围不扩大：成员�
 npm 锁时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
 根锁。成员和根都先找 `npm-shrinkwrap.json`，再找 `package-lock.json`。跳过零字节文件，
 成员只有空锁时冻结检查失败。
-`npm ci` 仍在成员目录执行，只装这个成员的范围，不会扩成整个工作区。判定在规划期静态解析祖先清单，不起进程，
+单选借锁成员时，在成员目录执行 `npm ci`，用 `--workspace=.` 指定范围，优先于环境变量
+或 `.npmrc` 的成员选择。选中整个工作区时，先取消 npm 环境变量和 `.npmrc` 中的
+`workspace`、`workspaces` 筛选。判定在规划期静态解析祖先清单，不起进程，
 `--dry-run` 与 `--no-install-tools` 结论一致；`workspaces` 支持数组和 `{ "packages": [...] }`，
 `!` 为排除，搜索上界是配置 `osdk.toml` 所在目录。成员自己带锁时用自己的锁；没被任何
 祖先 `workspaces` 声明的子目录不借用祖先锁；祖先清单解析失败时报错并指出文件。根锁被
