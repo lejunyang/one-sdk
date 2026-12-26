@@ -46,15 +46,15 @@ impl Cas {
         }
         let (store, exists) = real_root(&self.root)?;
         let mut live = HashSet::new();
-        for root in roots {
-            let (root, present) = real_root(root)?;
+        for configured in roots {
+            let (root, present) = real_root(configured)?;
             if store.starts_with(&root) || root.starts_with(&store) {
                 return Err(Error::other(
                     "refusing store GC: store and manifest roots overlap",
                 ));
             }
             if present {
-                mark(&root, &mut live)?;
+                mark(&root, configured, &mut live)?;
             }
         }
 
@@ -143,7 +143,7 @@ fn mark_link_target(target: &Path, live: &mut HashSet<String>) {
     }
 }
 
-fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
+fn mark(root: &Path, configured: &Path, live: &mut HashSet<String>) -> Result<()> {
     let corrupt = || Error::other("refusing store GC: unreadable or corrupt manifest");
     let mut owners = HashSet::new();
     let mut link_parents = HashSet::new();
@@ -180,11 +180,18 @@ fn mark(root: &Path, live: &mut HashSet<String>) -> Result<()> {
                 // Internal aliases (e.g. the Android SDK projection) point
                 // back into the tree already being scanned.
                 let target = parent.join(target);
-                if !dunce::simplified(&target).starts_with(dunce::simplified(root))
-                    || target
-                        .components()
-                        .any(|part| part == std::path::Component::ParentDir)
-                {
+                // Match either spelling: a platform alias above the
+                // configured root (e.g. /var) may survive in the target.
+                let internal = [root, configured].into_iter().any(|base| {
+                    dunce::simplified(&target)
+                        .strip_prefix(dunce::simplified(base))
+                        .is_ok_and(|suffix| {
+                            suffix
+                                .components()
+                                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                        })
+                });
+                if !internal {
                     link_parents.insert(parent.to_path_buf());
                 }
             }

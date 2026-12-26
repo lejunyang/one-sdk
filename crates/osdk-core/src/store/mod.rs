@@ -586,7 +586,11 @@ mod tests {
     fn gc_accepts_projections_back_into_the_same_install_tree() {
         let td = tempfile::tempdir().unwrap();
         let cas = Cas::new(td.path().join("store"));
-        let installs = td.path().join("installs");
+        let data = td.path().join("data");
+        let alias = td.path().join("alias");
+        create_dir_all(&data).unwrap();
+        dirlink::create(&data, &alias).unwrap();
+        let installs = alias.join("installs");
         let target = installs.join("android-platform-tools/1");
         let projection = installs.join("android-sdk/platform-tools");
         create_dir_all(&target).unwrap();
