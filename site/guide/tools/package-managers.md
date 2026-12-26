@@ -56,6 +56,10 @@ npm 和 Yarn 的 launcher 调用 `PATH` 中的 Node。只要一次请求含 `npm
 `latest`。该规则也适用于显式工具列表；manager bin 排在受管 Node bin 之前，不依赖
 用户全局 Node。
 
+新安装的独立 npm 会登记生成的启动脚本，供 `osdk doctor --verify` 校验。
+复用已有安装时不会重写脚本。如果脚本被改动，或旧安装没有登记脚本，
+可用 `osdk install --force npm@11.5.2` 重装，版本号换成实际使用的版本。
+
 Node 的 Corepack 也可能在 Node 安装目录中提供 `npm`/`npx`、`pnpm`/`pnpx` 和
 `yarn`/`yarnpkg`。osdk 只把这些当作 Node 的回退路由，不把它们算成 Node 自己拥有的
 命令：项目或全局配置选中了独立 manager 时，对应 shim 始终路由到独立 backend；没有

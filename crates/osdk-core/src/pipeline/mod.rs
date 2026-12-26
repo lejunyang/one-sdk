@@ -10,6 +10,7 @@ use crate::dirs::{create_dir_all, Dirs, InstallLocator};
 use crate::error::{Error, Result};
 use crate::lock::FileLock;
 use crate::store::link::LinkMode;
+use crate::store::manifest::Manifest;
 use crate::store::Cas;
 use crate::verification::{GithubAttestation, VerificationEvidence};
 use crate::version::ToolVersion;
@@ -206,7 +207,7 @@ pub async fn run_with_attestation(
     ctx: &PipelineCtx<'_>,
     attestation: Option<&GithubAttestation>,
 ) -> Result<PathBuf> {
-    run_with_attestation_inner(plan, ctx, attestation, true).await
+    run_with_attestation_inner_at(plan, ctx, attestation, None, None).await
 }
 
 /// Materialize an archive and write its receipt at an identity-qualified root,
@@ -217,24 +218,28 @@ pub(crate) async fn run_with_attestation_unfinalized_at(
     attestation: Option<&GithubAttestation>,
     locator: &InstallLocator,
 ) -> Result<PathBuf> {
-    run_with_attestation_inner_at(plan, ctx, attestation, false, Some(locator)).await
+    run_with_attestation_inner_at(plan, ctx, attestation, Some(locator), None).await
 }
 
-async fn run_with_attestation_inner(
+pub(crate) type FinalizeFiles = fn(&Path, &mut Manifest) -> Result<()>;
+
+/// Generate backend-owned files under the fixed install lock, only on a
+/// fresh materialization and before publishing the receipt and marker.
+#[cfg(feature = "install")]
+pub(crate) async fn run_with_finalizer(
     plan: &InstallPlan,
     ctx: &PipelineCtx<'_>,
-    attestation: Option<&GithubAttestation>,
-    mark_complete: bool,
+    finalize: FinalizeFiles,
 ) -> Result<PathBuf> {
-    run_with_attestation_inner_at(plan, ctx, attestation, mark_complete, None).await
+    run_with_attestation_inner_at(plan, ctx, None, None, Some(finalize)).await
 }
 
 async fn run_with_attestation_inner_at(
     plan: &InstallPlan,
     ctx: &PipelineCtx<'_>,
     attestation: Option<&GithubAttestation>,
-    mark_complete: bool,
     locator: Option<&InstallLocator>,
+    finalize: Option<FinalizeFiles>,
 ) -> Result<PathBuf> {
     let install_dir = locator
         .map(|locator| locator.install_root().to_path_buf())
@@ -422,8 +427,15 @@ async fn run_with_attestation_inner_at(
         }),
         evidence: verification.evidence,
     };
-    if mark_complete {
-        receipt::publish(&install_dir, report.manifest, &receipt)?;
+    if locator.is_none() {
+        let mut manifest = report.manifest;
+        if let Some(finalize) = finalize {
+            if let Err(error) = finalize(&install_dir, &mut manifest) {
+                let _ = std::fs::remove_dir_all(&install_dir);
+                return Err(error);
+            }
+        }
+        receipt::publish(&install_dir, manifest, &receipt)?;
         std::fs::write(install_dir.join(COMPLETE_MARKER), b"")
             .map_err(|e| Error::io(install_dir.join(COMPLETE_MARKER), e))?;
     } else {

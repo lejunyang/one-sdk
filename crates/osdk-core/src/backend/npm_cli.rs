@@ -5,7 +5,6 @@ use async_trait::async_trait;
 use crate::backend::{Backend, Ctx, InstallCtx};
 use crate::error::{Error, Result};
 use crate::pipeline::{self, ArchiveKind, InstallPlan, PipelineCtx};
-use crate::platform::Os;
 use crate::source::Source;
 use crate::version::{ToolVersion, VersionInfo};
 
@@ -230,17 +229,7 @@ impl Backend for NpmBackend {
             offline: ctx.config.settings.offline,
             require_checksums: true,
         };
-        let install = pipeline::run(&plan, &pipeline_ctx).await?;
-        let entry = install.join("bin/npm-cli.js");
-        let npx_entry = install.join("bin/npx-cli.js");
-        if !entry.is_file() || !npx_entry.is_file() {
-            let _ = std::fs::remove_dir_all(&install);
-            return Err(Error::other(format!(
-                "npm {} archive is missing bin/npm-cli.js or bin/npx-cli.js",
-                tv.version
-            )));
-        }
-        write_launchers(&install.join("bin"), &entry, &npx_entry, ctx.platform.os)?;
+        let install = super::node_launchers::install(&plan, &pipeline_ctx, write_launchers).await?;
         configure_global_prefix(ctx, &install, &install)?;
         Ok(())
     }
@@ -280,37 +269,21 @@ impl Backend for NpmBackend {
     }
 }
 
-#[cfg(unix)]
+#[cfg(feature = "install")]
 fn write_launchers(
-    bin_dir: &std::path::Path,
-    npm: &std::path::Path,
-    npx: &std::path::Path,
-    _os: Os,
+    root: &std::path::Path,
+    manifest: &mut crate::store::manifest::Manifest,
 ) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for (name, script) in [("npm", npm), ("npx", npx)] {
-        let path = bin_dir.join(name);
-        let contents = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", script.display());
-        std::fs::write(&path, contents).map_err(|error| Error::io(&path, error))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| Error::io(&path, error))?;
+    let npm = root.join("bin/npm-cli.js");
+    let npx = root.join("bin/npx-cli.js");
+    if !npm.is_file() || !npx.is_file() {
+        return Err(Error::other(format!(
+            "npm {} archive is missing bin/npm-cli.js or bin/npx-cli.js",
+            manifest.version
+        )));
     }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_launchers(
-    bin_dir: &std::path::Path,
-    npm: &std::path::Path,
-    npx: &std::path::Path,
-    _os: Os,
-) -> Result<()> {
-    for (name, script) in [("npm", npm), ("npx", npx)] {
-        let path = bin_dir.join(format!("{name}.cmd"));
-        let contents = format!("@echo off\r\nnode \"{}\" %*\r\n", script.display());
-        std::fs::write(&path, contents).map_err(|error| Error::io(&path, error))?;
-    }
-    Ok(())
+    super::node_launchers::publish(root, manifest, "npm", &npm)?;
+    super::node_launchers::publish(root, manifest, "npx", &npx)
 }
 
 #[cfg(test)]
@@ -328,7 +301,10 @@ mod tests {
         let npx = bin.join("npx-cli.js");
         std::fs::write(&npm, "").unwrap();
         std::fs::write(&npx, "").unwrap();
-        write_launchers(&bin, &npm, &npx, Os::Linux).unwrap();
+        let mut manifest = crate::store::manifest::Manifest::new("npm", "1", "copy");
+        write_launchers(temp.path(), &mut manifest).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.verify(temp.path()).unwrap().is_empty());
         let launcher = std::fs::read_to_string(bin.join("npm")).unwrap();
         assert!(launcher.contains("exec node"));
         assert!(launcher.contains("npm-cli.js"));

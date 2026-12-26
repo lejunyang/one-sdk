@@ -408,6 +408,9 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
+Check standalone npm launchers with `osdk doctor --verify --tool npm`.
+To rebuild a changed launcher, use `osdk install --force npm@<version>`.
+
 If your selected Node has no bundled `corepack`, you can install it with
 `npm install -g corepack@<version>`. The `corepack` shim runs that package with the
 selected Node. In a directory with no version declaration, existing host

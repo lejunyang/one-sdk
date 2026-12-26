@@ -329,6 +329,129 @@ async fn real_rust_backend_uses_isolated_fake_rustup() {
     assert!(!ctx.dirs.install_path("rust", "stable").exists());
 }
 
+#[tokio::test]
+async fn standalone_npm_launchers_leave_shared_files_intact() {
+    check_launchers("npm", [("npm", "npm-cli.js"), ("npx", "npx-cli.js")]).await;
+}
+
+async fn check_launchers(tool: &str, commands: [(&str, &str); 2]) {
+    use crate::store::link::LinkMode;
+    use crate::store::manifest::Manifest;
+
+    let suffix = if cfg!(windows) { ".cmd" } else { "" };
+    let original = b"shared archive contents";
+    for mode in [
+        LinkMode::Auto,
+        LinkMode::Copy,
+        LinkMode::Hardlink,
+        // Wine rejects explicit extent cloning before it reaches the launcher.
+        #[cfg(unix)]
+        LinkMode::Reflink,
+        LinkMode::Symlink,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = context(temp.path());
+        ctx.config.settings.link_mode = mode;
+        let archive = pipeline::artifact_cache_path(&ctx.dirs, tool, "1.0.0", "tool.tgz").unwrap();
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut paths = std::collections::BTreeSet::from(["package/doc/shared".to_owned()]);
+        for (name, script) in commands {
+            paths.insert(format!("package/bin/{name}{suffix}"));
+            paths.insert(format!("package/bin/{script}"));
+        }
+        for path in paths {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(original.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, original.as_slice())
+                .unwrap();
+        }
+        std::fs::write(&archive, builder.into_inner().unwrap().finish().unwrap()).unwrap();
+        #[cfg(windows)]
+        if mode == LinkMode::Symlink {
+            if let Err(error) =
+                std::os::windows::fs::symlink_file(&archive, temp.path().join("probe"))
+            {
+                if error.raw_os_error() == Some(1314) {
+                    continue;
+                }
+                panic!("{error}");
+            }
+        }
+        let checksum = pipeline::verify::hash_file(&archive, HashAlgo::Sha256).unwrap();
+        let mut tv = ToolVersion::new(tool, "1.0.0");
+        tv.options.extend([
+            (
+                pipeline::LOCKED_ARTIFACT_URL_OPTION.into(),
+                "https://example.test/tool.tgz".into(),
+            ),
+            (
+                pipeline::LOCKED_ARTIFACT_FILE_OPTION.into(),
+                "tool.tgz".into(),
+            ),
+            (
+                pipeline::LOCKED_ARTIFACT_CHECKSUM_OPTION.into(),
+                format!("sha256:{checksum}"),
+            ),
+        ]);
+        let backend = crate::backend::registry::Registry::new().get(tool).unwrap();
+        let install = InstallCtx { ctx: &ctx };
+        backend.install(&install, &tv).await.unwrap();
+        let root = ctx.dirs.install_path(tool, "1.0.0");
+        let manifest = Manifest::load(&root).unwrap();
+        let object = ctx
+            .cas
+            .object_path(blake3::hash(original).to_hex().as_str());
+        assert_eq!(std::fs::read(&object).unwrap(), original, "{tool} {mode}");
+        assert_eq!(std::fs::read(root.join("doc/shared")).unwrap(), original);
+        for (name, script) in commands {
+            let path = format!("bin/{name}{suffix}");
+            let file = root.join(&path);
+            assert!(!file.is_symlink());
+            assert!(std::fs::read_to_string(&file).unwrap().contains(script));
+            assert_eq!(
+                std::fs::read(root.join("bin").join(script)).unwrap(),
+                original
+            );
+            let entries: Vec<_> = manifest.files.iter().filter(|e| e.path == path).collect();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].symlink.is_none());
+            assert_eq!(
+                entries[0].hash,
+                Some(crate::store::hash_file(&file).unwrap())
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    object.metadata().unwrap().permissions().mode() & 0o777,
+                    0o644
+                );
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+            }
+        }
+        let metadata = Manifest::manifest_path(&root);
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+        assert_eq!(
+            record["artifact_receipt_hash"],
+            crate::store::hash_file(&root.join(".osdk-artifact.json")).unwrap()
+        );
+        record["future_field"] = true.into();
+        let before = serde_json::to_vec(&record).unwrap();
+        std::fs::write(&metadata, &before).unwrap();
+        let launcher = root.join(format!("bin/{}{suffix}", commands[0].0));
+        std::fs::write(&launcher, b"local edit").unwrap();
+        backend.install(&install, &tv).await.unwrap();
+        assert_eq!(std::fs::read(&launcher).unwrap(), b"local edit");
+        assert_eq!(std::fs::read(metadata).unwrap(), before);
+    }
+}
+
 #[test]
 fn contract_archive_shape_is_supported() {
     assert_eq!(
