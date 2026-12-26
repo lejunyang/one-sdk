@@ -878,41 +878,89 @@ impl TaskSet {
     ///
     /// Use dependency order to break ties. Ignore only hints on cycles.
     pub fn apply_wait_for(&self, order: &mut Vec<String>) {
-        if !order.iter().any(|name| {
-            self.tasks
-                .get(name)
-                .is_some_and(|def| !def.wait_for.is_empty())
-        }) {
-            return;
+        self.order_branches(order);
+    }
+
+    /// Order one dependency list or one group. Nested commands stay inside
+    /// their declaring step, so a wait across branches must order the enclosing
+    /// tasks. A wait inside one branch is handled by that branch's own group.
+    fn order_branches(&self, order: &mut Vec<String>) -> bool {
+        if self.tasks.values().all(|def| def.wait_for.is_empty()) {
+            return false;
         }
 
-        // Moving only the waiter can strand one of its dependents ahead of it.
-        // Sort the selected tasks with both kinds of edges, resolving aliases
-        // before looking up positions. Unscheduled targets add no edge.
         let positions: BTreeMap<_, _> = order
             .iter()
             .enumerate()
             .map(|(index, name)| (name.as_str(), index))
             .collect();
-        let position = |reference: &String| {
-            self.resolve(reference)
-                .and_then(|name| positions.get(name))
-                .copied()
-        };
-        let mut dependencies = Vec::new();
-        let mut hints = Vec::new();
+        let mut dependencies = vec![Vec::new(); order.len()];
+        let mut owners = BTreeMap::<&str, Vec<usize>>::new();
         for (index, name) in order.iter().enumerate() {
-            let Some(def) = self.tasks.get(name) else {
+            let Some(owner) = self.resolve(name) else {
                 continue;
             };
-            for before in def.depends.iter().filter_map(position) {
-                dependencies.push((before, index));
+            for reference in &self.tasks[owner].depends {
+                if let Some(&before) = self.resolve(reference).and_then(|name| positions.get(name))
+                {
+                    dependencies[before].push(index);
+                }
             }
-            for before in def.wait_for.iter().filter_map(position) {
-                hints.push((before, index));
+            // A shared child can first run through any of its owners. Follow
+            // nested dependencies too, but the owner's direct prerequisites
+            // already have their own positions in this list.
+            let mut stack = vec![owner];
+            let mut seen = BTreeSet::new();
+            while let Some(current) = stack.pop() {
+                if !seen.insert(current) {
+                    continue;
+                }
+                owners.entry(current).or_default().push(index);
+                let def = &self.tasks[current];
+                if current != owner {
+                    stack.extend(def.depends.iter().filter_map(|name| self.resolve(name)));
+                }
+                for step in def
+                    .steps_for(cfg!(windows))
+                    .into_iter()
+                    .chain(def.post_steps())
+                {
+                    if let RunStep::Parallel { tasks } = step {
+                        stack.extend(tasks.iter().filter_map(|name| self.resolve(name)));
+                    }
+                }
             }
         }
-        sort_with_hints(order, &dependencies, &hints);
+
+        let mut hints = BTreeSet::new();
+        for (name, branches) in &owners {
+            for reference in &self.tasks[*name].wait_for {
+                let Some(target) = self.resolve(reference) else {
+                    continue;
+                };
+                let Some(targets) = owners.get(target) else {
+                    continue;
+                };
+                if target == *name {
+                    continue;
+                }
+                // Prefer a directly scheduled target. If multiple branches
+                // can run it, choose one that can precede this waiter.
+                for &after in branches {
+                    let mut candidates = positions.get(target).into_iter().chain(targets);
+                    if let Some(&before) = candidates.find(|&&before| {
+                        before != after
+                            && (targets.len() == 1 || !has_path(&dependencies, after, before))
+                    }) {
+                        hints.insert((before, after));
+                    }
+                }
+            }
+        }
+        if hints.is_empty() {
+            return false;
+        }
+        sort_with_hints(order, dependencies, &hints)
     }
 
     fn visit(
@@ -954,35 +1002,38 @@ impl TaskSet {
     }
 }
 
-/// Both edge lists contain (before, after) pairs in the original order.
-/// Mandatory cycles have already been rejected by the dependency walk.
+/// Add (before, after) hints to the validated dependency graph. Return
+/// whether any applicable hint remains after resolving cycles.
 fn sort_with_hints(
     order: &mut Vec<String>,
-    dependencies: &[(usize, usize)],
-    hints: &[(usize, usize)],
-) {
-    let mut graph = vec![Vec::new(); order.len()];
-    for &(before, after) in dependencies.iter().chain(hints) {
+    mut dependencies: Vec<Vec<usize>>,
+    hints: &BTreeSet<(usize, usize)>,
+) -> bool {
+    let mut graph = dependencies.clone();
+    for &(before, after) in hints {
         graph[before].push(after);
     }
-    let indices = topological_order(&graph).unwrap_or_else(|| {
-        // Only pay for reachability checks on contradictory plans. A hint
-        // closes a cycle exactly when there is a path back to its source.
-        let mut valid = vec![Vec::new(); order.len()];
-        for &(before, after) in dependencies {
-            valid[before].push(after);
-        }
+    let indices = if let Some(sorted) = topological_order(&graph) {
+        sorted
+    } else {
+        // A hint closes a cycle exactly when there is a path back to its source.
+        let mut retained = false;
         for &(before, after) in hints {
             if !has_path(&graph, after, before) {
-                valid[before].push(after);
+                dependencies[before].push(after);
+                retained = true;
             }
         }
-        topological_order(&valid).expect("dependencies were validated before applying hints")
-    });
+        if !retained {
+            return false;
+        }
+        topological_order(&dependencies).expect("dependencies were validated before applying hints")
+    };
     *order = indices
         .into_iter()
         .map(|i| std::mem::take(&mut order[i]))
         .collect();
+    true
 }
 
 fn topological_order(graph: &[Vec<usize>]) -> Option<Vec<usize>> {

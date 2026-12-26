@@ -80,11 +80,15 @@ tolerated is not the same as unnoticed.
 ### Run in parallel
 
 Grouped tasks keep their own dependencies, nested groups, timeouts, freshness,
-and teardown. Shared prerequisites run once. With `wait_for` in the plan, osdk
-orders group members and their prerequisites together. If a prerequisite fails,
-its consumers are skipped and independent members can still finish. Without
-ordering constraints, independent branches run concurrently (up to eight
-workers per group). Overlapping nested graphs run in order to avoid duplicates.
+and teardown. Shared prerequisites run once. If a prerequisite fails, its
+consumers are skipped and independent members can still finish. Independent
+branches run concurrently (up to eight workers per group). Overlapping nested
+graphs run in order to avoid duplicates.
+
+A `wait_for` between branches also orders the enclosing tasks, including
+their prerequisites and nested `run` or `run_post` groups. Steps within a task
+keep their declared order. A target outside the group and its dependencies
+does not force the group to run serially.
 
 ```toml
 [tasks.check]

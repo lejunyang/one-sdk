@@ -111,6 +111,8 @@ pub struct PlannedTask {
     pub standalone: bool,
     /// Ordered dependency closure, excluding this task.
     pub prerequisites: Vec<String>,
+    /// Whether this task declares a hint. It only affects groups in which
+    /// the target is also scheduled.
     pub has_ordering_constraint: bool,
 }
 
@@ -231,6 +233,7 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
 
     let windows = cfg!(windows);
     let mut order = set.execution_order(root)?;
+    set.apply_wait_for(&mut order);
 
     // Tasks named by a `{ tasks = [...] }` step are not prerequisites, so
     // `execution_order` does not include them -- it only follows `depends`.
@@ -267,10 +270,6 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
             }
         }
     }
-
-    // Ordering hints apply once membership is settled: `wait_for` can only
-    // reorder what `depends` already pulled in.
-    set.apply_wait_for(&mut order);
 
     let mut steps = Vec::new();
     for name in order {
@@ -949,12 +948,105 @@ pub fn execute_full(
         state,
         values,
         has_spec,
-        &mut ExecutionMemo::default(),
+        &mut ExecutionMemo {
+            ordered_groups: std::sync::Arc::new(group_orders(plan)),
+            ..ExecutionMemo::default()
+        },
     )
+}
+
+type GroupOrders = BTreeMap<Vec<String>, Vec<String>>;
+
+fn task_groups(task: &PlannedTask) -> impl Iterator<Item = &Vec<String>> {
+    task.commands
+        .iter()
+        .chain(&task.post)
+        .filter_map(|step| match step {
+            PlannedStep::Parallel { tasks } => Some(tasks),
+            _ => None,
+        })
+}
+
+/// Plan is publicly constructible. Recover just the two ordering fields not
+/// stored separately on PlannedTask, once per execution with grouped waits.
+/// Commands and prerequisite names are already resolved for this platform.
+fn group_orders(plan: &Plan) -> GroupOrders {
+    let mut ordered = BTreeMap::new();
+    if !plan.steps.iter().any(|task| task.has_ordering_constraint) {
+        return ordered;
+    }
+    let groups: std::collections::BTreeSet<_> = plan.steps.iter().flat_map(task_groups).collect();
+    if groups.is_empty() {
+        return ordered;
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Hints {
+        alias: Vec<String>,
+        wait_for: Vec<String>,
+    }
+    let mut set = TaskSet::default();
+    let mut complete = true;
+    for task in &plan.steps {
+        let Ok(hints) = toml::from_str::<Hints>(&task.definition) else {
+            complete = false;
+            break;
+        };
+        if task.definition.is_empty() || (task.has_ordering_constraint && hints.wait_for.is_empty())
+        {
+            complete = false;
+            break;
+        }
+        for alias in hints.alias {
+            set.aliases.insert(alias, task.name.clone());
+        }
+        let nested = task_groups(task)
+            .map(|tasks| RunStep::Parallel {
+                tasks: tasks.clone(),
+            })
+            .collect();
+        set.tasks.insert(
+            task.name.clone(),
+            TaskDef {
+                depends: task.prerequisites.clone(),
+                wait_for: hints.wait_for,
+                run: Some(super::RunSpec::Many(nested)),
+                ..TaskDef::default()
+            },
+        );
+    }
+
+    let by_name: BTreeMap<_, _> = plan.steps.iter().map(|task| (&task.name, task)).collect();
+    for members in groups {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut scope = Vec::new();
+        for member in members {
+            let dependencies = by_name
+                .get(member)
+                .into_iter()
+                .flat_map(|task| &task.prerequisites);
+            for name in dependencies.chain(std::iter::once(member)) {
+                if seen.insert(name) {
+                    scope.push(name.clone());
+                }
+            }
+        }
+        if !complete {
+            // A hand-built plan may have no definition. Keep the supplied
+            // serial order rather than treating its hints as absent.
+            scope.sort_by_key(|name| plan.steps.iter().position(|task| &task.name == name));
+        } else if !set.order_branches(&mut scope) {
+            continue;
+        }
+        ordered.insert(members.clone(), scope);
+    }
+    ordered
 }
 
 #[derive(Clone, Default)]
 struct ExecutionMemo {
+    ordered_groups: std::sync::Arc<GroupOrders>,
     completed: BTreeMap<String, i32>,
     running: std::collections::BTreeSet<String>,
 }
@@ -969,38 +1061,26 @@ fn execute_group(
     state: &mut Option<&mut crate::tasks::freshness::FreshnessState>,
     memo: &mut ExecutionMemo,
 ) -> Result<i32> {
-    let has_ordering_constraint = plan.steps.iter().any(|task| task.has_ordering_constraint);
-    let mut ordered = std::collections::BTreeSet::new();
+    let orders = std::sync::Arc::clone(&memo.ordered_groups);
+    if let Some(ordered) = orders.get(tasks) {
+        let mut first = 0;
+        for name in ordered {
+            let code = execute_group_task(name, plan, root, spawner, state, memo)?;
+            if first == 0 {
+                first = code;
+            }
+        }
+        return Ok(first);
+    }
     for name in tasks {
         let task = plan
             .steps
             .iter()
             .find(|task| &task.name == name)
             .ok_or_else(|| Error::config(format!("unknown grouped task `{name}`")))?;
-        if has_ordering_constraint {
-            // A prerequisite may itself be waiting for another member. Running
-            // all prerequisites up front would reverse that order.
-            ordered.insert(name);
-            ordered.extend(&task.prerequisites);
-        } else {
-            for dependency in &task.prerequisites {
-                execute_group_task(dependency, plan, root, spawner, state, memo)?;
-            }
+        for dependency in &task.prerequisites {
+            execute_group_task(dependency, plan, root, spawner, state, memo)?;
         }
-    }
-    if has_ordering_constraint {
-        let mut first = 0;
-        for task in plan
-            .steps
-            .iter()
-            .filter(|task| ordered.contains(&task.name))
-        {
-            let code = execute_group_task(&task.name, plan, root, spawner, state, memo)?;
-            if first == 0 {
-                first = code;
-            }
-        }
-        return Ok(first);
     }
     fn reachable(
         name: &str,
@@ -1631,6 +1711,98 @@ all = { run = [{ tasks = [MEMBERS] }, "after"] }
             expected.push("after");
             assert_eq!(spawner.ran, expected, "{members}");
         }
+    }
+
+    #[test]
+    fn wait_for_orders_the_branch_that_would_first_run_a_shared_child() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["fmt"] }
+format = { run = "format", alias = ["fmt"] }
+build = { run = "build", depends = ["fmt", "prepare"] }
+wrapper = { run = ["start", { tasks = ["prepare"] }, "finish"] }
+outer = { run = [{ tasks = ["wrapper", "build"] }, "outer"] }
+"#,
+        );
+        let built = plan(&set, "outer").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "start", "prepare", "finish", "build", "outer"]
+        );
+    }
+
+    #[test]
+    fn wait_for_prefers_a_scheduled_target_even_if_the_waiter_also_calls_it() {
+        let set = set_from(
+            r#"
+format = { run = "format", alias = ["fmt"] }
+wrapper = { wait_for = ["fmt"], run = ["wrapper", { tasks = ["format"] }] }
+direct = { run = "done", depends = ["wrapper", "format"] }
+group = { run = [{ tasks = ["wrapper", "format"] }, "done"] }
+"#,
+        );
+        for root in ["direct", "group"] {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            assert_eq!(spawner.ran, ["format", "wrapper", "done"], "{root}");
+        }
+    }
+
+    #[test]
+    fn wait_for_can_use_a_shared_target_from_an_independent_branch() {
+        let set = set_from(
+            r#"
+format = "format"
+waiter = { run = "waiter", wait_for = ["format"] }
+late = { run = [{ tasks = ["format"] }, "late"], depends = ["waiter"] }
+early = { run = [{ tasks = ["format"] }, "early"] }
+all = { run = "done", depends = ["waiter", "late", "early"] }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["format", "early", "waiter", "late", "done"]);
+    }
+
+    #[test]
+    fn wait_for_keeps_nested_bodies_and_teardown_in_their_own_branches() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["fmt"] }
+format = { run = "format", alias = ["fmt"] }
+build = { run = "build", depends = ["prepare"] }
+left = { run = ["start-left", { tasks = ["build"] }, "end-left"] }
+right = { run = "start-right", run_post = [{ tasks = ["format"] }, "end-right"] }
+group = { run = [{ tasks = ["left", "right"] }, "done"] }
+direct = { run = "done", depends = ["left", "right"] }
+"#,
+        );
+        for root in ["direct", "group"] {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            assert_eq!(
+                spawner.ran,
+                [
+                    "start-right",
+                    "format",
+                    "end-right",
+                    "start-left",
+                    "prepare",
+                    "build",
+                    "end-left",
+                    "done"
+                ],
+                "{root}"
+            );
+        }
+        let mut preview = set.execution_order("direct").unwrap();
+        set.apply_wait_for(&mut preview);
+        assert_eq!(preview, ["right", "left", "direct"]);
     }
 
     #[test]
