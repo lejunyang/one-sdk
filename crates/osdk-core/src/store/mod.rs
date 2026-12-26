@@ -60,30 +60,28 @@ impl Cas {
         self.object_path(hash).exists()
     }
 
-    /// Confirm an existing object still holds the content its name promises,
-    /// discarding it if not.
-    ///
-    /// Installs are hardlinked to these objects, so editing an installed file
-    /// rewrites the object itself and every other install that shares it. The
-    /// name alone therefore cannot be trusted: a reinstall would link the
-    /// damaged bytes straight back and report success without repairing
-    /// anything. Dropping the object instead lets the normal ingest path refill
-    /// it from the extracted archive.
-    ///
-    /// Returns whether a usable object is present afterwards.
-    fn object_is_intact(&self, hash: &str) -> Result<bool> {
+    /// A hardlinked install can edit the stored bytes in place. Verify them
+    /// before reuse. None means the caller must publish a new object. Some
+    /// carries the same is_new flag as ingest (true for a repaired object).
+    fn reuse_or_repair(&self, hash: &str, _source: &Path) -> Result<Option<bool>> {
         let obj = self.object_path(hash);
         if !obj.exists() {
-            return Ok(false);
+            return Ok(None);
         }
         if hash_file(&obj)?.eq_ignore_ascii_case(hash) {
-            return Ok(true);
+            return Ok(Some(false));
         }
-        // A hardlinked install still points at this inode, so removing the
-        // store's own name for it is what lets a fresh copy take its place.
-        let _ = std::fs::remove_file(&obj);
-        Ok(false)
+        #[cfg(unix)]
+        {
+            unix::repair(_source, &obj, hash).map(Some)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&obj);
+            Ok(None)
+        }
     }
+
     fn ingest_file(&self, src: &Path) -> Result<(String, bool, u64)> {
         let hash = hash_file(src)?;
         let obj = self.object_path(&hash);
@@ -91,8 +89,8 @@ impl Cas {
         if let Ok(m) = std::fs::metadata(src) {
             size = m.len();
         }
-        if self.object_is_intact(&hash)? {
-            return Ok((hash, false, size));
+        if let Some(repaired) = self.reuse_or_repair(&hash, src)? {
+            return Ok((hash, repaired, size));
         }
         if let Some(parent) = obj.parent() {
             create_dir_all(parent)?;
@@ -131,8 +129,8 @@ impl Cas {
         let size = std::fs::metadata(src)
             .map_err(|error| Error::io(src, error))?
             .len();
-        if self.object_is_intact(&hash)? {
-            return Ok((hash, false, size));
+        if let Some(repaired) = self.reuse_or_repair(&hash, src)? {
+            return Ok((hash, repaired, size));
         }
         if let Some(parent) = object.parent() {
             create_dir_all(parent)?;

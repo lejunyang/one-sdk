@@ -84,6 +84,8 @@ CAS 仍按文件内容的 BLAKE3 哈希寻址。在 Unix 上，`ingest_file` 优
 
 SDK 或技能文件需要的 Unix 权限与对象不同时，osdk 在安装目录中单独复制文件，通过打开的文件句柄设置权限，再移到目标位置。权限相同则沿用配置的链接方式。旧目标无法移除时停止安装，避免复制时通过旧链接改写其他文件。两种情况都不会通过符号链接或在共享文件上执行 chmod。
 
+在 Unix 上，入库时发现已有对象损坏，会锁住损坏的文件，重新核对文件身份和内容，校验替换副本后再换入。为保留已有符号链接的访问方式，副本沿用原对象的普通权限位。若所有者或所属组会变化，或旧权限比新来源授予更多读写权限，则停止修复。指向已损坏文件的硬链接仍需重装对应版本。
+
 模型使用 [`ModelStore::publish`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/model/mod.rs#L174)：先按 snapshot identity 获取 `models/<name>/.locks/<snapshot>.lock`，验证文件大小与可选 SHA-256，再用保留下载源的 `ingest_preserve` 写 CAS，物化到 PID 临时 snapshot，写 CAS manifest、模型 manifest 和完成标记，rename 到最终 snapshot，最后以临时文件加 rename 更新 `current.json`。模型锁只串行化相同模型 snapshot，不是模型级或全局 store 锁；同一模型的不同 snapshot 可并发发布并在 `current.json` 上 last-writer-wins，而 model removal 没有取得对应的模型级锁，也可能与发布竞争。这些 rename 没有 fsync/durability 或跨平台替换原子性保证。
 
 [`materialize`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/link.rs#L132) 的 `auto` 顺序为：同文件系统先 hardlink，再 reflink，最后 copy；跨文件系统先尝试 reflink，再 copy。显式 hardlink/reflink 失败也降级为 copy。Symlink 只有显式选择才使用。manifest 记录每个普通文件的 CAS hash、模式以及符号链接目标，是 GC 的可达性来源。

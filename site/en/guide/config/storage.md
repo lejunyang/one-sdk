@@ -64,5 +64,8 @@ but require different permissions. osdk makes an independent copy for that file,
 even in `hardlink` or `symlink` mode. The same script can be executable in one
 version and plain data in another.
 
+If a stored file is damaged, repair stops when reusing its permissions would
+grant extra read or write access to the replacement, or change the owner or group.
+
 The SDK/model CAS does not contain package managers' native caches; those formats
 are incompatible. See [Native cache semantics](../tools/package-managers#native-cache-semantics).

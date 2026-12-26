@@ -16,6 +16,7 @@
 | `override_tools_env` | bool | false | `override_tools_env` / `OSDK_OVERRIDE_TOOLS_ENV` |
 
 Unix 上的 SDK 和技能文件与存储对象内容相同、权限不同时，会按文件原权限单独复制，即使选择了 `hardlink` 或 `symlink`。
+若已有存储对象损坏，保留原权限会额外授予读写权限或改变所有者、所属组时，修复会报错。
 
 ```toml
 [settings]

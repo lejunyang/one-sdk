@@ -94,3 +94,53 @@ pub(super) fn materialize_entry(
         .map_err(|e| Error::io(dst, e.error))?;
     Ok(())
 }
+
+/// Only damaged objects need a lock. Keep the previous ordinary mode for
+/// existing symlinks, without writing to any hardlinked install.
+pub(super) fn repair(src: &Path, object: &Path, hash: &str) -> Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let old = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(object)
+        .map_err(|e| Error::io(object, e))?;
+    let original = old.metadata().map_err(|e| Error::io(object, e))?;
+    if !original.is_file() {
+        return Err(Error::other("cannot repair a non-regular CAS object"));
+    }
+    old.lock().map_err(|e| Error::io(object, e))?;
+    let current = object
+        .symlink_metadata()
+        .map_err(|e| Error::io(object, e))?;
+    if (current.dev(), current.ino()) != (original.dev(), original.ino()) {
+        return verify_winner(object, hash);
+    }
+    if hash_file(object)? == hash {
+        return Ok(false);
+    }
+
+    let bits = current.mode() & 0o777;
+    let parent = object.parent().expect("CAS object has a shard directory");
+    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| Error::io(parent, e))?;
+    let created = tmp.as_file().metadata().map_err(|e| Error::io(parent, e))?;
+    if (created.uid(), created.gid()) != (current.uid(), current.gid())
+        || bits & !file_mode(src)? & 0o666 != 0
+    {
+        return Err(Error::other(format!(
+            "cannot safely preserve permissions while repairing CAS object {hash}"
+        )));
+    }
+    let mut source = fs::File::open(src).map_err(|e| Error::io(src, e))?;
+    io::copy(&mut source, tmp.as_file_mut()).map_err(|e| Error::io(object, e))?;
+    if hash_file(tmp.path())? != hash {
+        return Err(Error::other("CAS repair source changed during copying"));
+    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(bits))
+        .map_err(|e| Error::io(object, e))?;
+    tmp.into_temp_path()
+        .persist(object)
+        .map_err(|e| Error::io(object, e.error))?;
+    Ok(true)
+}

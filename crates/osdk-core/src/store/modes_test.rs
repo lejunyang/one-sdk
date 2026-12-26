@@ -229,3 +229,48 @@ fn copy_never_writes_through_an_unremovable_destination() {
         assert_eq!(fs::read(&outside).unwrap(), b"unrelated");
     }
 }
+
+#[test]
+fn repair_preserves_the_executable_bits_seen_by_existing_symlinks() {
+    for (old, new) in [(0o755, 0o644), (0o644, 0o755)] {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = Cas::new(temp.path().join("store"));
+        let scratch = temp.path().join("scratch");
+        let initial = temp.path().join("initial");
+        let install = temp.path().join("install");
+        fixture(&scratch.join("tool"), old);
+        cas.ingest_tree(&scratch, &initial, "demo", "1", LinkMode::Symlink)
+            .unwrap();
+        let first = initial.join("tool");
+        let object = fs::read_link(&first).unwrap();
+        let sibling = temp.path().join("hardlink");
+        fs::hard_link(&object, &sibling).unwrap();
+        fs::write(&object, b"damaged").unwrap();
+        fixture(&scratch.join("tool"), new);
+        let report = cas
+            .ingest_tree(&scratch, &install, "demo", "2", LinkMode::Symlink)
+            .unwrap();
+        assert_eq!(report.objects_new, 1);
+        assert_eq!(fs::read(&sibling).unwrap(), b"damaged");
+        assert_eq!(fs::read(&first).unwrap(), b"identical");
+        assert_eq!(mode(&first), old);
+        assert_eq!(mode(&install.join("tool")), new);
+        assert!(!same_file::is_same_file(&first, install.join("tool")).unwrap());
+    }
+}
+
+#[test]
+fn repair_does_not_publish_private_bytes_with_more_read_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let cas = Cas::new(temp.path().join("store"));
+    let src = temp.path().join("source");
+    fixture(&src, 0o640);
+    let (hash, _, _) = cas.ingest(&src).unwrap();
+    let object = cas.object_path(&hash);
+    fs::write(&object, b"damaged").unwrap();
+    fixture(&src, 0o600);
+    assert!(cas.ingest_preserve(&src).is_err());
+    assert_eq!(fs::read(&object).unwrap(), b"damaged");
+    assert_eq!(mode(&src), 0o600);
+    assert_eq!(fs::read(&src).unwrap(), b"identical");
+}
