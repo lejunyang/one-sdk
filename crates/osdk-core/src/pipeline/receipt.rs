@@ -7,7 +7,7 @@ use super::{
 };
 use crate::error::{Error, Result};
 use crate::inventory::read_stable_regular_file;
-use crate::store::manifest::{Drift, DriftKind, Manifest};
+use crate::store::manifest::{Drift, DriftKind, FileEntry, Manifest};
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -156,13 +156,44 @@ struct CheckedReceipt {
     manifest: Option<Vec<u8>>,
 }
 
+/// Large SDK manifests can contain hundreds of thousands of files. Decode
+/// every entry with the usual schema, retaining only receipt records. Keep
+/// duplicates so the caller still checks each one for conflicting hashes.
+fn receipt_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<FileEntry>, D::Error> {
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = Vec<FileEntry>;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("an array of manifest file entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = seq.next_element::<FileEntry>()? {
+                if entry.path == ARTIFACT_RECEIPT_FILE {
+                    entries.push(entry);
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_seq(Entries)
+}
+
 /// Check and decode the same bounded read. With no record the old optional
 /// receipt semantics still apply, including receipt-less native backends.
 fn checked(root: &Path) -> Result<Option<CheckedReceipt>> {
     #[derive(Deserialize)]
     struct ReceiptIndex {
         artifact_receipt_hash: Option<String>,
-        files: Vec<crate::store::manifest::FileEntry>,
+        #[serde(deserialize_with = "receipt_entries")]
+        files: Vec<FileEntry>,
     }
 
     let path = Manifest::manifest_path(root);
@@ -176,17 +207,15 @@ fn checked(root: &Path) -> Result<Option<CheckedReceipt>> {
         let index: ReceiptIndex = serde_json::from_slice(bytes).map_err(|_| mismatch())?;
         expected = index.artifact_receipt_hash;
         for entry in index.files {
-            if entry.path == ARTIFACT_RECEIPT_FILE {
-                let hash = entry.hash.ok_or_else(mismatch)?;
-                if entry.symlink.is_some()
-                    || expected
-                        .as_ref()
-                        .is_some_and(|value| !value.eq_ignore_ascii_case(&hash))
-                {
-                    return Err(mismatch());
-                }
-                expected = Some(hash);
+            let hash = entry.hash.ok_or_else(mismatch)?;
+            if entry.symlink.is_some()
+                || expected
+                    .as_ref()
+                    .is_some_and(|value| !value.eq_ignore_ascii_case(&hash))
+            {
+                return Err(mismatch());
             }
+            expected = Some(hash);
         }
     }
 
@@ -358,6 +387,40 @@ mod tests {
         let manifest = record.manifest;
         assert!(drift.is_none());
         assert_eq!(manifest.verify(root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn receipt_scan_keeps_duplicates_and_checks_unrelated_entries() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        super::super::write_artifact_receipt_at(root, &fixture()).unwrap();
+        let hash = crate::store::hash_file(&root.join(ARTIFACT_RECEIPT_FILE)).unwrap();
+        let check = |files: serde_json::Value| {
+            let manifest = json!({ "files": files, "future": true });
+            std::fs::write(Manifest::manifest_path(root), manifest.to_string()).unwrap();
+            checked_artifact_receipt_at(root)
+        };
+        let entry = json!({ "path": ARTIFACT_RECEIPT_FILE, "hash": hash, "future": true });
+        let equal = json!({ "path": ARTIFACT_RECEIPT_FILE, "hash": hash.to_uppercase() });
+        let payload = json!({ "path": "bin/tool", "mode": 420 });
+        assert_eq!(
+            check(json!([payload, entry, payload, equal])).unwrap(),
+            Some(fixture())
+        );
+
+        let conflict = json!({ "path": ARTIFACT_RECEIPT_FILE, "hash": "different" });
+        for files in [
+            json!([conflict, entry]),
+            json!([entry, conflict]),
+            json!([entry, {"path": ARTIFACT_RECEIPT_FILE}]),
+            json!([entry, {"path": "bin/tool", "mode": "bad"}]),
+            json!([entry, {"hash": hash}]),
+            json!(null),
+            json!({}),
+        ] {
+            assert!(check(files).is_err());
+        }
     }
 
     #[cfg(feature = "install")]
