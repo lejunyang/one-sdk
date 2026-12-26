@@ -6247,6 +6247,48 @@ fn python_find_reports_managed_path_and_system_layers() {
 }
 
 #[test]
+fn offline_node_cache_miss_names_the_archive_and_explains_how_to_fetch_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let name = node_archive_name("22.11.0");
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    let partial = downloads.join(format!("{name}.partial"));
+    let metadata = downloads.join(format!("{name}.partial.json"));
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(&partial, b"partial").unwrap();
+    std::fs::write(
+        &metadata,
+        br#"{"url":"https://example.test/?token=secret"}"#,
+    )
+    .unwrap();
+
+    for (lang, hint) in [("en", "without --offline"), ("zh", "去掉 --offline")] {
+        let output = run_isolated(
+            root,
+            &["--lang", lang, "--offline", "install", "node@22.11.0"],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        for detail in ["node@22.11.0", &name, hint, "OSDK_OFFLINE=false"] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(!error.contains("secret"), "{error}");
+        assert!(!downloads.join(&name).exists());
+        assert!(!root.join("installs/node/22.11.0").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"partial");
+        assert!(metadata.exists());
+    }
+}
+
+fn node_archive_name(version: &str) -> String {
+    let platform = osdk_core::platform::Platform::current();
+    let os = platform.os.node_token();
+    let arch = platform.arch.node_token();
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    format!("node-v{version}-{os}-{arch}.{extension}")
+}
+
+#[test]
 fn node_cross_arch_lock_uses_target_platform_and_install_rejects_execution() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

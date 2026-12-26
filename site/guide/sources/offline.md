@@ -36,6 +36,13 @@ osdk --offline model sync qwen
 `OSDK_OFFLINE` 只控制 osdk 自己及其 hook 所管理的兼容环境；项目子进程是否完全
 离线仍取决于下游工具的原生参数。
 
+### 缺少 SDK 下载文件
+
+离线安装时，报错会列出缺少的文件。只有锁文件或 `.partial` 残片也无法安装。
+联网后保留原项目、锁文件和安装选项，去掉 `--offline` 再执行一次安装。
+如果环境变量或配置也开启了离线模式，这次运行请设置 `OSDK_OFFLINE=false`。
+以后还要离线重装，可先检查[缓存保留设置](../maintenance/cache)。
+
 ## 预发布版本
 
 ```bash

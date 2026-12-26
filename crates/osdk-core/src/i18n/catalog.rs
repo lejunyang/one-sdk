@@ -2020,6 +2020,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.offline_artifact_cache_miss",
+        (
+            "offline artifact cache miss for {name}. To fetch it, run once without --offline (set OSDK_OFFLINE=false if needed).",
+            "离线缓存中缺少 {name}。联网后去掉 --offline 再运行一次，必要时设置 OSDK_OFFLINE=false。",
+        ),
+    );
+    m.insert(
         "err.checksum_mismatch",
         (
             "checksum mismatch for {name}: expected {expected}, got {actual}",

@@ -29,6 +29,10 @@ osdk install --include-lazy        # 连同 lazy 工具一起安装
 下载在单条带名称的进度行更新，并发下载各占一行；未知总大小时显示已下载字节，
 续传从已有字节数继续。使用全局参数 `--quiet` 隐藏 osdk 进度。
 
+离线安装缺少制品时，按报错中的工具、版本和文件名核对缓存。只有 `.partial` 不能安装。
+允许联网后，保留原来的项目、锁文件和安装选项，去掉 `--offline` 再装一次。
+如果环境变量或配置也开启了离线模式，这次运行可设置 `OSDK_OFFLINE=false`。
+
 相关配置：`[tools]` 见 `reference/configuration/tools.md`；自动应用依赖见
 `reference/configuration/deps.md`；源与校验策略见 `reference/configuration/sources.md`
 和 `reference/configuration/settings.md`。工具请求格式见

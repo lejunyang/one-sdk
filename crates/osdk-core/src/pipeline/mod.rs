@@ -177,6 +177,11 @@ pub fn locked_artifact(version: &ToolVersion) -> Result<Option<ArtifactReceipt>>
 /// Marker file written at the install root once an install is complete.
 const COMPLETE_MARKER: &str = ".osdk-complete";
 
+/// Identify the local artifact, never the candidate URL or its credentials.
+pub(crate) fn offline_artifact_cache_miss(name: impl std::fmt::Display) -> Error {
+    Error::other(crate::t!("err.offline_artifact_cache_miss", name = name))
+}
+
 /// Run the full pipeline for one plan. Returns the install directory.
 pub async fn run(plan: &InstallPlan, ctx: &PipelineCtx<'_>) -> Result<PathBuf> {
     run_with_attestation(plan, ctx, None).await
@@ -264,10 +269,11 @@ async fn run_with_attestation_inner_at(
     // usable merely because its probe and HTTP request succeeded: mirrors can
     // lag, serve an error page with status 200, or contain a corrupt artifact.
     let label = format!("{}@{}", plan.tool, plan.version);
-    if ctx.offline && !archive_path.exists() {
-        return Err(Error::other(format!(
-            "offline artifact cache miss for {}@{}",
-            plan.tool, plan.version
+    let cached = archive_path.exists();
+    if ctx.offline && !cached {
+        return Err(offline_artifact_cache_miss(format_args!(
+            "{label} ({})",
+            plan.file_name
         )));
     }
     // A checksum discovered during an earlier online install remains the
@@ -289,7 +295,7 @@ async fn run_with_attestation_inner_at(
     let mut selected: Option<(String, ArtifactVerification)> = None;
     let mut last_err: Option<Error> = None;
 
-    if archive_path.exists() {
+    if cached {
         match prepare_archive_candidate(
             plan,
             ctx,
@@ -766,8 +772,8 @@ async fn install_single_binary_inner_at(
     create_dir_all(&bin_dir)?;
 
     if offline && !cached.exists() {
-        return Err(Error::other(format!(
-            "offline artifact cache miss for {tool}@{version}"
+        return Err(offline_artifact_cache_miss(format_args!(
+            "{tool}@{version} ({download_name})"
         )));
     }
     let persisted_checksum = if checksum.is_none() {
@@ -1220,6 +1226,35 @@ mod tests {
                 .url,
             successful_url
         );
+    }
+
+    #[tokio::test]
+    async fn offline_single_binary_cache_miss_names_the_download_without_its_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(&temp);
+        dirs.ensure().unwrap();
+        let error = install_single_binary(
+            &reqwest::Client::new(),
+            &dirs,
+            "fixture",
+            "1.0.0",
+            &["https://example.test/download?token=secret".into()],
+            "tool",
+            "tool.bin",
+            crate::platform::Os::Linux,
+            None,
+            false,
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fixture@1.0.0 (tool.bin)"), "{message}");
+        assert!(message.contains("without --offline"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!is_installed(&dirs, "fixture", "1.0.0"));
     }
 
     #[tokio::test]

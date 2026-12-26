@@ -957,6 +957,8 @@ osdk --require-checksums install github:sharkdp/fd
 osdk --attestations required install github:cli/cli@latest
 ```
 
+离线安装 SDK 缺少文件时，报错会列出文件名。补取方法见[离线模式](site/guide/sources/offline.md)。
+
 每个命令只按它实际能做的事请求审阅：`install`/`use`/`upgrade` 看校验设置与
 下载来源，`osdk run` 看 `[task]`，`pkg apply` 只看在本机适用的
 `[sys.pkg]` 条目——model 配置在任何情况下都不要求信任。仅声明安装哪些工具或包

@@ -44,6 +44,15 @@ osdk --offline model sync qwen
 hooks. Whether a project subprocess is completely offline still depends on that
 downstream tool's native options.
 
+### Missing SDK downloads
+
+An `offline artifact cache miss` names the required download. A lock and a
+`.partial` file alone cannot supply the complete archive. Once online, repeat
+the same install without `--offline`, keeping the project, lock and options.
+If the environment or configuration enables offline mode, set
+`OSDK_OFFLINE=false` for that run. Check [cache retention](../maintenance/cache)
+if you need the archive for a later reinstall.
+
 ## Pre-releases
 
 ```bash

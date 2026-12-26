@@ -62,7 +62,8 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 1. Acquire `<tool>/<version>.lock` for a fixed backend. A dynamic backend instead holds an identity-qualified lock through post-processing, `.osdk-install.json` publication, and the completion marker.
 2. If the pipeline is invoked directly and `.osdk-complete` exists, it returns early; when that invocation carries attestation, it reverifies and merges evidence. Normal CLI install usually short-circuits earlier in `install_one_without_shims` and runs only `ensure_post_install`.
 3. Remove a stale install directory that has no completion marker.
-4. Use a stable artifact-cache path; fail immediately on an offline cache miss.
+4. Check the exact artifact-cache path. An offline miss reports the tool, version,
+   filename and how to fetch it online. Partial downloads stay available for resume.
 5. Download URLs in plan order. A single URL gets up to three transient-error attempts before the pipeline advances to the next source.
 6. Verify the supplied or previously persisted checksum, and verify attestation plus its authenticated digest when present. Fail when `require_checksums=true` and neither is available.
 7. Extract into a scratch directory under the cache. An optional subdirectory must be relative, contain no `..` or platform prefix, and remain beneath scratch.

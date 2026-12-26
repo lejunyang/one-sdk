@@ -1097,6 +1097,8 @@ osdk --require-checksums install github:sharkdp/fd
 osdk --attestations required install github:cli/cli@latest
 ```
 
+If an SDK download is missing, the error names the file. See [offline mode](site/en/guide/sources/offline.md) for how to fetch it.
+
 Each command asks for review only on what it can do: `install`/`use`/`upgrade`
 cover verification settings and download sources, `osdk run` covers `[task]`, and
 `pkg apply` covers the `[sys.pkg]` entries that apply on this machine -- model
