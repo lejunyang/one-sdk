@@ -710,6 +710,62 @@ ci = { run = "echo ci", depends = ["build", "format"] }
 }
 
 #[test]
+fn task_edits_validate_the_inherited_bundle_before_replacing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", "."]);
+    assert!(add.status.success(), "{add:?}");
+    let parent = root.join("osdk.toml");
+    let base = r#"[tasks]
+ci = { run = "echo parent", alias = ["check"] }
+build = { file = "build.sh" }
+"#;
+    std::fs::write(&parent, base).unwrap();
+    let config = only_bundle_dir(root).join("osdk.toml");
+    let original = r#"extends = "../osdk.toml"
+tasks = { ci = { run = "echo child", alias = [] }, check = "echo check" }
+"#;
+    std::fs::write(&config, original).unwrap();
+
+    for (args, expected) in [
+        (
+            &["task", "add", "build", "--run", "echo replace"][..],
+            "`run` and `file`",
+        ),
+        (&["task", "rm", "ci"][..], "alias `check`"),
+    ] {
+        let rejected = cli(args);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(expected),
+            "{rejected:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
+
+    // Once the conflicting child task is gone, removing the override can
+    // safely restore both the parent's body and its alias.
+    for name in ["check", "ci"] {
+        let removed = cli(&["task", "rm", name]);
+        assert!(removed.status.success(), "{removed:?}");
+    }
+    let alias = cli(&["run", "check"]);
+    assert!(alias.status.success(), "{alias:?}");
+    assert_eq!(String::from_utf8_lossy(&alias.stdout).trim_end(), "parent");
+    assert_eq!(std::fs::read_to_string(&parent).unwrap(), base);
+    assert!(!project.join("osdk.toml").exists());
+}
+
+#[test]
 fn task_rm_can_edit_an_inline_tasks_table_in_the_selected_bundle() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

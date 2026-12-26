@@ -760,8 +760,9 @@ error: task `linuxonly` is not available on this platform (os=linux)
 `add` 和 `rm` 都支持 `[tasks]` 和内联表 `tasks = { build = "cargo build" }`。
 新建任务时，只有一条命令且没有元数据的任务会写成简写字符串。更新时，原有任务表
 保持原有形式，简写任务展开成表。`add` 与 `rm` 保留周围的注释、缩进和条目顺序。
-`add` 会校验更新后的任务定义再保存。将 `file` 或 `lua` 任务改为 `run` 时，
-请直接编辑 TOML。
+两条命令都先校验合并后的配置再保存。例如，删除覆盖项会恢复继承的别名，
+如果它与本地任务重名，`rm` 会拒绝写入。将 `file` 或 `lua` 任务改为 `run` 时，
+请编辑声明该命令的 TOML。
 
 注意只有 `osdk run <名字>`，没有裸的 `osdk <名字>`：后者会被将来新增的
 子命令遮蔽，是 mise 踩过并已建议脚本不要依赖的坑。

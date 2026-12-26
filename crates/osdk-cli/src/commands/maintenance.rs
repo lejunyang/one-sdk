@@ -995,7 +995,7 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             depends,
         } => {
             let path = crate::config_edit::set_project_task(
-                set,
+                &app.ctx.config,
                 &name,
                 &run,
                 description.as_deref(),
@@ -1004,7 +1004,7 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             println!("added task `{name}` to {}", path.display());
         }
         TaskCommand::Rm { name } => {
-            let (path, removed) = crate::config_edit::remove_project_task(&name)?;
+            let (path, removed) = crate::config_edit::remove_project_task(&app.ctx.config, &name)?;
             if removed {
                 println!("removed task `{name}` from {}", path.display());
             } else {

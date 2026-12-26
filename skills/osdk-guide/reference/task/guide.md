@@ -32,7 +32,8 @@ osdk task rm lint
 
 `add` 和 `rm` 都支持 `[tasks]` 和内联表 `tasks = { build = "cargo build" }`。
 只有新建单命令且无元数据的任务会写成简写字符串。更新简写任务会展开为表，已有任务表
-保留原有形式。要将 `file` 或 `lua` 任务改为 `run`，直接编辑 TOML。
+保留原有形式。`add` 和 `rm` 都会在保存前检查合并后的配置。删除覆盖项恢复的别名
+不能与现有任务重名。要将 `file` 或 `lua` 任务改为 `run`，编辑声明该命令的 TOML。
 
 项目使用外置绑定（`osdk project add`）时，`add` 与 `rm` 改写绑定目录里的 `osdk.toml`，
 不在项目目录新建遮蔽绑定的本地 `osdk.toml`；绑定里的其他任务、工具和锁继续生效。

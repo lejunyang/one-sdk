@@ -123,7 +123,16 @@ pub(super) fn load_with_skill_sources(
     path: &Path,
     rel_base: Option<&Path>,
 ) -> Result<LoadedConfig> {
-    let direct = raw(path)?;
+    load_with_leaf(path, rel_base, raw(path)?)
+}
+
+/// Task edits change only the leaf's tasks, so the on-disk extends chain
+/// and its boundary checks still apply to the in-memory replacement.
+pub(super) fn load_with_leaf(
+    path: &Path,
+    rel_base: Option<&Path>,
+    direct: toml::Value,
+) -> Result<LoadedConfig> {
     let mut config = LoadedConfig {
         value: toml::Value::Table(Default::default()),
         #[cfg(feature = "install")]
@@ -140,8 +149,13 @@ pub(super) fn load_with_skill_sources(
     let inherited = chain.len() > 1;
     let anchor = chain[0].parent().unwrap().to_path_buf();
     let leaf = chain[chain.len() - 1].clone();
+    let mut direct = Some(direct);
     for source in chain {
-        let mut layer = raw(&source)?;
+        let mut layer = if source == leaf {
+            direct.take().expect("the leaf occurs once in the chain")
+        } else {
+            raw(&source)?
+        };
         layer.as_table_mut().unwrap().remove("extends");
         // Only the external leaf uses a logical base. Inherited sources
         // resolve relative paths against the file that supplied them.

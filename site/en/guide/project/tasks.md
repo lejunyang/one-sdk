@@ -860,8 +860,10 @@ Both `add` and `rm` support `[tasks]` and inline tables such as
 A new task with one command and no metadata is written as a shorthand string.
 Existing task tables keep their form. Updating a shorthand task expands it into
 a table. `add` and `rm` preserve the surrounding comments, indentation and
-ordering. `add` validates the updated definition before saving. To switch a
-`file` or `lua` task to `run`, edit its definition in TOML.
+ordering. Both commands validate the merged configuration before saving.
+For example, removing an override can restore an inherited alias that conflicts
+with a local task. To switch a `file` or `lua` task to `run`, edit the TOML
+where that body is defined.
 
 Note there is only `osdk run <name>`, never a bare `osdk <name>`: the bare form
 gets shadowed by any subcommand added later, a trap mise hit and now advises
