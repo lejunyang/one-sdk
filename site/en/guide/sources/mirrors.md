@@ -37,9 +37,14 @@ osdk source unpin TOOL_OR_PROVIDER
 | `pin TOOL_OR_PROVIDER ID` / `unpin TOOL_OR_PROVIDER` | Set or remove a source pin in user configuration |
 
 `add`, `remove`, `pin`, and `unpin` all edit user `config.toml`. `--source ID`
-is an invocation-only preference that retains other sources as fallbacks. Tool
-requests in that invocation must use the canonical backend ID, such as `node`
-rather than `nodejs`, or the current implementation will not apply the override.
+sets a preference for this invocation and retains eligible fallbacks. Use the
+canonical backend ID (such as `node`). Aliases like `nodejs` skip the override.
+
+If a tool has eligible sources but none matches the ID (for example, a typo or a
+disabled source), osdk warns on stderr and ranks those sources as usual.
+Other tools can still use that ID. Each tool gets at most one warning.
+Dynamic tools share one warning per namespace, shown as `npm:…` for example.
+
 `--refresh-sources` forces re-probing for `install`, `use`, `upgrade`, and
 `exec`. For `model sync`, it refreshes only when no explicit endpoint or pin
 applies, selection is `auto`, and offline mode is disabled. It currently has no
@@ -75,9 +80,10 @@ must be used even when it is slower — pass `--source-mode env`. In that mode a
 missing or unusable value is an **error** rather than a silent fallback, so a
 misconfiguration cannot pass unnoticed.
 
-Precedence: an explicit choice always beats the environment. `osdk source pin`
-and the one-shot `--source ID` still win; the environment only competes when
-nothing was chosen deliberately.
+In `auto` mode, a matching `osdk source pin` or one-shot `--source ID` takes
+priority. In `env` mode, tools that support environment mirrors keep only the
+`env` candidate. For example, Rust downloads still use the environment mirror
+when you pass both `--source-mode env` and `--source official`.
 
 ## Effective source list
 

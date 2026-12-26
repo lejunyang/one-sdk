@@ -16,7 +16,7 @@ osdk [全局参数] <一级命令> [命令参数]
 | `-j, --jobs <N>` | `OSDK_JOBS` | 单个工具或模型内部的最大并发下载/安装数 |
 | `--model-jobs <N>` | `OSDK_MODEL_JOBS` | `model sync` 同时处理的模型数，默认 2；与 `--jobs` 相乘 |
 | `-y, --yes` | — | 对确认提示回答“是”；不会绕过要求精确指纹的安全门 |
-| `--source <ID>` | — | 本次调用优先使用指定下载源 |
+| `--source <ID>` | — | 本次调用优先使用指定下载源。工具源排序时未匹配到该 ID 会提示，并按原有策略排序 |
 | `--refresh-sources` | — | 忽略源测速缓存并重新探测 |
 | `--source-mode <auto\|env>` | `OSDK_SOURCE_MODE` | `auto` 排序环境镜像与内置源；`env` 原样遵循环境镜像 |
 | `--offline` | `OSDK_OFFLINE` | 禁止网络，只用本地缓存与锁定信息 |

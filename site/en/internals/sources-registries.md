@@ -25,8 +25,9 @@ reserved id `env`, as `SourceKind::Custom` with `forward_credentials = false` an
 twice, so one host is never probed twice. Under `mode = "env"` that candidate
 replaces the list outright and a missing or invalid value is an error.
 
-Because the fold happens before pin handling, an explicit pin and `--source`
-still win. The reserved id `env` never appears in a per-tool `custom` list, so Go's
+The environment mirror is folded in before pin handling. In `auto` mode, a
+matching pin or `--source` takes priority. In `env` mode only `env` can match.
+The reserved id `env` never appears in a per-tool `custom` list, so Go's
 private-module narrowing (its `retain` keeps only custom and pinned ids) still
 excludes the ambient candidate, and a private module path is not sent to a public
 proxy just because `GOPROXY` is set. `refresh` probes the same set that selection
@@ -36,7 +37,7 @@ would always be invalid. See
 
 [`ranked_source_list`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/source/select.rs) then applies this algorithm:
 
-1. A configured pin or one-shot `--source` moves the matching source first while keeping the others as fallbacks. The one-shot key currently uses the user-supplied tool name, so the invocation must use the canonical backend ID; aliases do not receive that override.
+1. A configured pin or one-shot `--source` moves the matching source first and keeps the other candidates as fallbacks. The one-shot key uses the supplied tool name, so use the canonical backend ID. Only a one-shot preference missing from a nonempty candidate list after backend filtering triggers a warning. Resolution and installation share that warning.
 2. Offline mode skips probes; it reuses a cached order only when the candidate-set fingerprint matches, otherwise it uses priority order.
 3. `ordered` and `pinned` selection also use that order directly.
 4. `auto` first reads the per-tool probe cache; it is usable only when every cached result is within the TTL. Cache schema 2 also validates a candidate-set fingerprint, so URL, order, priority, enabled-state, credential-forwarding, or header changes cannot reuse stale results; header values are stored only as hashes.

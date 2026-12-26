@@ -1,6 +1,7 @@
 //! `install` free functions split from global_npm_use.rs.
 
 use super::*;
+use crate::commands::apply_source_override;
 use osdk_core::global_scripts::{
     inspect_osdk_global_packages, record_diagnostics, render_diagnostic, GlobalDiagnosticContext,
     GlobalInvocation, GlobalInvocationKind, GlobalManagerIdentity, GlobalManagerKind,
@@ -1872,18 +1873,6 @@ pub(crate) fn option_value(key: &str, value: &str) -> Result<osdk_core::config::
         });
     }
     Ok(osdk_core::config::ToolConfigValue::String(value.into()))
-}
-
-pub(crate) fn apply_source_override(app: &mut App, tool: &str) {
-    if let Some(id) = app.source_override.clone() {
-        app.ctx
-            .config
-            .sources
-            .per_tool
-            .entry(tool.into())
-            .or_default()
-            .pin = Some(id);
-    }
 }
 
 pub(crate) fn expand_alias(app: &App, request: &ToolRequest) -> Result<ToolRequest> {

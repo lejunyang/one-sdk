@@ -328,3 +328,178 @@ fn explicit_pin_does_not_reuse_dynamic_inventory_without_source_evidence() {
         "old artifact"
     );
 }
+
+#[test]
+fn one_shot_source_warns_only_for_a_miss_during_ranking() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        "[sources.node]\npin = 'stale'\ndisable = ['tuna']\n",
+    )
+    .unwrap();
+    for (lang, pin, expected) in [
+        ("en", "", "did not match any candidate for node"),
+        ("en", "tuna", "did not match any candidate for node"),
+        ("zh", "typo", "未匹配到 node 的候选源"),
+    ] {
+        let result = run_isolated(
+            root,
+            &[
+                "--lang",
+                lang,
+                "list-remote",
+                "--offline",
+                "--source",
+                pin,
+                "node",
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(result.stdout.is_empty());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(stderr.matches("--source").count(), 1, "{stderr}");
+        assert!(stderr.contains("official"), "{stderr}");
+    }
+    for args in [
+        &["--offline", "list-remote", "node"][..],
+        &["--offline", "--source", "npmmirror", "list-remote", "node"],
+        &["--offline", "--source", "stale", "list-remote", "nodejs"],
+        &["--offline", "--source", "missing", "list-remote", "rust"],
+    ] {
+        let out = run_isolated(root, args);
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("--source"),
+            "{args:?}: {out:?}"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn one_shot_source_checks_final_candidates_once_per_tool() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::create_dir(root.join("config")).unwrap();
+    std::fs::write(
+        root.join("config/config.toml"),
+        format!(
+            r#"
+[sources]
+selection = "ordered"
+[sources.node]
+disable = ["official", "npmmirror", "tuna", "ustc"]
+[[sources.node.custom]]
+id = "first"
+kind = "custom"
+download_url = "{base}/first/"
+[[sources.node.custom]]
+id = "second"
+kind = "custom"
+download_url = "{base}/second/"
+[sources.go]
+disable = ["official", "aliyun", "google-cn"]
+[[sources.go.custom]]
+id = "first"
+kind = "custom"
+download_url = "{base}/go/"
+index_url = "{base}/go/index"
+[sources."npm:fixture-package"]
+disable = ["npm", "npmmirror"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode='99'\ngo='1.24'\n").unwrap();
+    let server = std::thread::spawn(move || {
+        let platform = osdk_core::platform::Platform::current();
+        let go_index = serde_json::json!([{"version":"go1.24.0","stable":true,"files":[{
+            "filename":"fixture.tar.gz","os":platform.os.go_token(),"arch":platform.arch.go_token(),"kind":"archive"
+        }]}]).to_string();
+        let node_index = r#"[{"version":"v99.1.0"}]"#;
+        for (path, body) in [
+            ("/go/index", go_index.as_str()),
+            ("/second/index.json", node_index),
+            ("/first/index.json", node_index),
+            ("/native/fixture-package", r#"{"versions":{"1.2.3":{}}}"#),
+        ] {
+            let mut stream = accept_fixture_connection(&listener, "source override");
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+            assert!(!request.to_ascii_lowercase().contains("\r\nauthorization:"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let locked = run_isolated(root, &["--source", "second", "lock"]);
+    let stderr = String::from_utf8_lossy(&locked.stderr);
+    assert!(locked.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("--source").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("did not match any candidate for go"),
+        "{stderr}"
+    );
+
+    let missing = run_isolated(
+        root,
+        &[
+            "--offline",
+            "--source",
+            "typo",
+            "lock",
+            "go@1.24",
+            "node@99",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("--source").count(), 2, "{stderr}");
+    assert!(
+        stderr.contains("candidate for go") && stderr.contains("candidate for node"),
+        "{stderr}"
+    );
+
+    // The cached node index resolves the version. Installing then ranks the
+    // same sources again on the original context, and misses the archive.
+    let install = run_isolated(
+        root,
+        &["--offline", "--source", "typo", "install", "node@99"],
+    );
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    assert_eq!(install.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(&node_archive_name("99.1.0")), "{stderr}");
+    assert_eq!(stderr.matches("--source").count(), 1, "{stderr}");
+
+    for pin in ["npmrc", "invalid-private-id"] {
+        let out = run_isolated_in_with_env(
+            root,
+            root,
+            &["--source", pin, "list-remote", "npm:fixture-package"],
+            &[("npm_config_registry", &format!("{base}/native/"))],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1.2.3");
+        assert_eq!(stderr.contains("--source"), pin != "npmrc", "{stderr}");
+        assert_eq!(stderr.contains("npm:…"), pin != "npmrc", "{stderr}");
+        assert!(
+            !stderr.contains("fixture-package") && !stderr.contains(pin) && !stderr.contains(&base),
+            "{stderr}"
+        );
+    }
+    server.join().unwrap();
+}

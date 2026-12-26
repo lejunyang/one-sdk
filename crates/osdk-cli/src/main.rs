@@ -218,7 +218,7 @@ fn run(cli: Cli, overrides: GlobalOverrides) -> Result<Option<ExitStatus>> {
                 App::init(overrides, scopes)?
             }
         };
-        dispatch(&mut app, cli.command).await
+        osdk_core::source::overrides::scope(dispatch(&mut app, cli.command)).await
     })
 }
 

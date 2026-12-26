@@ -36,11 +36,16 @@ osdk source unpin TOOL_OR_PROVIDER
 | `pin TOOL_OR_PROVIDER ID` / `unpin TOOL_OR_PROVIDER` | 在用户配置中设置/移除 source pin |
 
 `add`、`remove`、`pin`、`unpin` 都编辑用户 `config.toml`。`--source ID` 是一次性
-优先来源并保留其他来源作为回退；同一调用里的工具请求必须使用规范 backend ID，
-例如写 `node` 而不是 `nodejs`，否则当前实现不会应用覆盖。`--refresh-sources` 对
-`install`、`use`、`upgrade`、`exec` 强制重新探测；对 `model sync`，仅在没有显式
-endpoint 或 pin、选择策略为 `auto` 且非 offline 时刷新。当前对 `lock`、`outdated`、
-`list-remote` 不生效。
+优先来源，其他符合条件的源仍可用于回退。请使用规范 backend ID（如 `node`），
+别名（如 `nodejs`）不会收到这次覆盖。
+
+如果工具还有候选源，但没有指定的 ID（例如拼写有误或源已禁用），osdk 会在标准错误里
+提示并按原有策略排序。其他工具仍可优先使用这个 ID。每个工具最多提示一次，动态工具
+只显示命名空间（如 `npm:…`），同一命名空间合并提示。
+
+`--refresh-sources` 对 `install`、`use`、`upgrade`、`exec` 强制重新探测。
+对 `model sync`，仅在没有显式 endpoint 或 pin、选择策略为 `auto` 且非 offline 时刷新。
+当前对 `lock`、`outdated`、`list-remote` 不生效。
 模型 `source test` 缺少 `--model` 会失败，普通工具使用 `--model` 也会失败。
 
 ## 环境变量里的镜像
@@ -67,8 +72,9 @@ Go 的原生模块源设置按策略直接使用，包括 `off`、`direct` 和�
 `--source-mode env`，此时缺失或不合法都会**报错**而不是回退，避免配置错误被
 静默忽略。
 
-优先级：显式选择始终高于环境变量。`osdk source pin` 与一次性的 `--source ID`
-仍然优先，环境变量只在没有显式选择时参与竞争。
+在 `auto` 模式下，`osdk source pin` 或一次性的 `--source ID` 命中候选源时，该源优先。
+在 `env` 模式下，支持环境镜像的工具只保留 `env`。例如，同时传入 `--source-mode env`
+和 `--source official` 时，Rust 下载仍使用环境镜像。
 
 ## 有效来源列表
 

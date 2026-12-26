@@ -4,15 +4,8 @@ use super::*;
 
 /// Apply a one-shot `--source` override into the config for this run.
 pub(crate) fn apply_source_override(app: &mut App, tool: &str) {
-    if let Some(id) = app.source_override.clone() {
-        let entry = app
-            .ctx
-            .config
-            .sources
-            .per_tool
-            .entry(tool.to_string())
-            .or_default();
-        entry.pin = Some(id);
+    if let Some(id) = app.source_override.as_deref() {
+        osdk_core::source::overrides::apply(&mut app.ctx, tool, id);
     }
 }
 
