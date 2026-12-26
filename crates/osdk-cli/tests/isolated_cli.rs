@@ -490,6 +490,93 @@ fn write_executable(path: &Path, contents: &str) {
 }
 
 #[test]
+fn directory_overrides_reject_files_before_creating_any_roots() {
+    let file = "settings file.toml";
+    for (key, path) in [
+        ("OSDK_DATA_DIR", file),
+        ("OSDK_CACHE_DIR", file),
+        ("OSDK_CONFIG_DIR", file),
+        ("OSDK_STORE_DIR", file),
+        ("OSDK_INSTALL_DIR", file),
+        ("OSDK_CONFIG_DIR", "settings file.toml/"),
+        ("OSDK_CONFIG_DIR", "settings file.toml/sub/dir"),
+    ] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::write(root.join(file), b"untouched").unwrap();
+        let output = run_isolated_in_with_env(root, root, &["config", "path"], &[(key, path)]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{key}: {stderr}");
+        assert!(
+            stderr.contains(key) && stderr.contains(path) && stderr.contains("not a directory"),
+            "{key}: {stderr}"
+        );
+        assert_eq!(std::fs::read(root.join(file)).unwrap(), b"untouched");
+        for name in ["data", "cache", "config", "store", "installs"] {
+            assert!(!root.join(name).exists(), "{key}: created {name}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_overrides_respect_windows_parent_navigation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    std::fs::write(root.join("file"), b"keep").unwrap();
+    let output = run_isolated_in_with_env(
+        root,
+        root,
+        &["config", "path"],
+        &[("OSDK_CONFIG_DIR", r"file\..\new\config")],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root.join("new/config").is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_overrides_follow_symlinks_and_preserve_lookup_errors() {
+    use std::os::unix::fs::symlink;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    symlink("target", root.join("alias")).unwrap();
+    let target = root.join("target");
+    let run = |path: &str| {
+        run_isolated_in_with_env(root, root, &["cache", "dir"], &[("OSDK_CACHE_DIR", path)])
+    };
+
+    symlink("alias", &target).unwrap();
+    let output = run("alias");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("io error at alias"), "{stderr}");
+    assert!(!stderr.contains("not a directory"), "{stderr}");
+
+    std::fs::remove_file(&target).unwrap();
+    std::fs::write(&target, b"keep").unwrap();
+    for path in ["alias", "alias/"] {
+        let output = run(path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("OSDK_CACHE_DIR") && stderr.contains(path),
+            "{stderr}"
+        );
+    }
+
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    assert!(run("alias").status.success());
+    assert!(target.join("downloads").is_dir());
+}
+
+#[test]
 fn pkg_reports_invalid_keys_in_text_and_json() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

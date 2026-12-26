@@ -25,8 +25,11 @@ as noted below.
 | `OSDK_INSTALL_DIR` | SDK installations | `<data>/installs` |
 
 The installer asks for the first three and writes them into your shell startup
-files, so they rarely need to be set by hand. An empty value counts as unset. Derived directories and the CAS are
-described in [Directories and Storage](./storage).
+files, so they rarely need to be set by hand. An empty value counts as unset.
+osdk creates missing directories automatically. If a path points to a file,
+the error names the path and the corresponding variable. For example, set
+`OSDK_CONFIG_DIR` to the directory containing `config.toml`. See
+[Directories and Storage](./storage) for derived directories and the CAS.
 
 ## Behavior settings
 
