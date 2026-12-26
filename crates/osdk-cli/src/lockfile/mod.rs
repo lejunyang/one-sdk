@@ -3062,7 +3062,10 @@ replay = "version-only"
         .unwrap();
         std::fs::write(root.join(".osdk-complete"), b"").unwrap();
 
-        merge_resolved(&path, linux(), &dirs, &[(request, version)]).unwrap();
+        osdk_core::store::manifest::Manifest::record_tree(root, &version.backend, &version.version)
+            .unwrap();
+        let resolved = [(request, version)];
+        merge_resolved(&path, linux(), &dirs, &resolved).unwrap();
         let lock = load(&path).unwrap();
         let artifact = lock.platforms["linux-x64"].tools
             ["http:https://downloads.example.test/tool-{version}"]
@@ -3079,6 +3082,12 @@ replay = "version-only"
             replayed[0].options[osdk_core::pipeline::LOCKED_ARTIFACT_URL_OPTION],
             receipt_url
         );
+
+        let previous = std::fs::read(&path).unwrap();
+        std::fs::remove_file(root.join(".osdk-artifact.json")).unwrap();
+        let error = merge_resolved(&path, linux(), &dirs, &resolved).unwrap_err();
+        assert!(error.to_string().contains(".osdk-artifact.json"));
+        assert_eq!(std::fs::read(&path).unwrap(), previous);
     }
 
     #[test]

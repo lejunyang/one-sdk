@@ -22,6 +22,9 @@ osdk install                       # 按 osdk.toml / osdk.lock
 osdk install --include-lazy        # 连同 lazy 工具一起安装
 ```
 
+普通归档安装会登记下载回执。旧安装若未登记回执，普通复用不会补写，可用 `--force` 重装。
+归档在选中目录的根层占用了安装程序的回执、清单或完成标记时，请换用没有冲突的归档。
+
 安装或复用 Node/npm 时，会在托管 npm 自身写入共享 prefix 默认配置；直接执行
 原始 npm、未激活 shell 时也默认使用 `data/global/npm`。升级后可用 `reshim`
 补齐已有版本；这不会迁移旧包，也不改用户 `.npmrc`。

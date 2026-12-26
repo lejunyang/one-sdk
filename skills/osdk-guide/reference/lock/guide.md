@@ -22,6 +22,9 @@ osdk lock cargo:ripgrep@14 -o features=pcre2
 只把项目声明或显式点名的工具写入 lock；用户全局选择不会混入项目 lock。各平台条目
 分开保存。不要手写 lock 内的下载 URL、checksum、安装器身份或私有 replay metadata。
 
+写锁时如果清单中登记的 `.osdk-artifact.json` 缺失或有改动，osdk 会保留原锁文件。
+先用 `osdk doctor --verify` 确认受影响的版本，运行 `osdk install --force 工具名@版本` 后重试。
+
 项目级 `use` 会在安装成功后自动更新对应工具及其受管 runtime 的 lock 条目；裸项目
 `install` 在没有可用当前平台 lock、必须从配置解析时也会自动写入精确结果。显式
 `install TOOL...` 仍是一次性安装。手动编辑 `[tools]` 后，或只想解析而不安装时，再显式

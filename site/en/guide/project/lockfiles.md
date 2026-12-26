@@ -421,6 +421,12 @@ options, and artifact identity. npm tools use the metadata-only npm table
 described above, not a generic artifact receipt. For a floating Rust channel,
 that resolution remains a channel name rather than an immutable release.
 
+Before writing a lock, osdk checks local download receipts recorded in
+install manifests. A missing, unreadable or changed receipt stops the write
+and leaves the previous lockfile intact. Run `osdk doctor --verify`, reinstall
+the affected version with `osdk install --force TOOL@VERSION`, then retry.
+Older installs without a recorded receipt keep their previous behavior.
+
 When an installation is missing or incomplete and the pipeline actually runs, a
 checksum present in the lock is recomputed against downloaded or cached bytes.
 With attestations enabled, lock evidence remains audit data; a cached or live

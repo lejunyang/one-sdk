@@ -16,7 +16,10 @@ use crate::version::ToolVersion;
 
 pub mod download;
 pub mod extract;
+mod receipt;
 pub mod verify;
+use receipt::merge_artifact_evidence;
+pub use receipt::{checked_artifact_receipt_at, InstallRecord};
 
 pub use extract::ArchiveKind;
 pub use verify::HashAlgo;
@@ -55,7 +58,7 @@ pub struct ArtifactReceipt {
     pub evidence: Vec<VerificationEvidence>,
 }
 
-const ARTIFACT_RECEIPT_FILE: &str = ".osdk-artifact.json";
+pub const ARTIFACT_RECEIPT_FILE: &str = ".osdk-artifact.json";
 const ARTIFACT_RECEIPT_MAX_BYTES: u64 = 64 * 1024;
 pub const LOCKED_ARTIFACT_URL_OPTION: &str = "__osdk_artifact_url";
 pub const LOCKED_ARTIFACT_FILE_OPTION: &str = "__osdk_artifact_file";
@@ -395,6 +398,7 @@ async fn run_with_attestation_inner_at(
         None => scratch.clone(),
     };
 
+    receipt::check_root(&materialize_root, locator.is_some())?;
     // 2. Ingest into CAS + materialize into the install dir.
     let report = ctx.cas.ingest_tree(
         &materialize_root,
@@ -406,23 +410,23 @@ async fn run_with_attestation_inner_at(
     let _ = std::fs::remove_dir_all(&scratch);
 
     // 3. Finalize.
-    write_artifact_receipt(
-        &install_dir,
-        &ArtifactReceipt {
-            url: selected_url,
-            file_name: plan.file_name.clone(),
-            checksum: verified_checksum.map(format_checksum).or_else(|| {
-                verification
-                    .authenticated_checksum
-                    .as_ref()
-                    .map(format_checksum)
-            }),
-            evidence: verification.evidence,
-        },
-    )?;
+    let receipt = ArtifactReceipt {
+        url: selected_url,
+        file_name: plan.file_name.clone(),
+        checksum: verified_checksum.map(format_checksum).or_else(|| {
+            verification
+                .authenticated_checksum
+                .as_ref()
+                .map(format_checksum)
+        }),
+        evidence: verification.evidence,
+    };
     if mark_complete {
+        receipt::publish(&install_dir, report.manifest, &receipt)?;
         std::fs::write(install_dir.join(COMPLETE_MARKER), b"")
             .map_err(|e| Error::io(install_dir.join(COMPLETE_MARKER), e))?;
+    } else {
+        write_artifact_receipt(&install_dir, &receipt)?;
     }
 
     tracing::debug!(
@@ -970,27 +974,6 @@ fn write_artifact_receipt(install_dir: &std::path::Path, receipt: &ArtifactRecei
     let path = install_dir.join(ARTIFACT_RECEIPT_FILE);
     let bytes = serde_json::to_vec_pretty(receipt)?;
     std::fs::write(&path, bytes).map_err(|error| Error::io(path, error))
-}
-
-fn merge_artifact_evidence(
-    install_dir: &std::path::Path,
-    evidence: Option<VerificationEvidence>,
-) -> Result<()> {
-    let Some(evidence) = evidence else {
-        return Ok(());
-    };
-    let path = install_dir.join(ARTIFACT_RECEIPT_FILE);
-    let mut receipt = artifact_receipt_at(install_dir).ok_or_else(|| {
-        Error::other(format!(
-            "artifact receipt is missing or invalid at {}",
-            path.display()
-        ))
-    })?;
-    if !receipt.evidence.contains(&evidence) {
-        receipt.evidence.push(evidence);
-        write_artifact_receipt(install_dir, &receipt)?;
-    }
-    Ok(())
 }
 
 pub fn artifact_cache_path(

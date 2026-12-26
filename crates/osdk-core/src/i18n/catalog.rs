@@ -2027,6 +2027,27 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         ),
     );
     m.insert(
+        "err.receipt_mismatch",
+        (
+            "Cannot verify .osdk-artifact.json against the install manifest. Reinstall the affected tool with osdk install --force TOOL@VERSION and retry.",
+            "无法按安装清单核对 .osdk-artifact.json。请用 osdk install --force 工具名@版本 重装后重试。",
+        ),
+    );
+    m.insert(
+        "err.receipt_too_large",
+        (
+            "The artifact receipt exceeds 64 KiB.",
+            "安装回执超过 64 KiB。",
+        ),
+    );
+    m.insert(
+        "err.archive_metadata_conflict",
+        (
+            "Archive contains a reserved install path: {name}",
+            "归档包含安装程序保留的路径 {name}。",
+        ),
+    );
+    m.insert(
         "err.offline_artifact_cache_miss",
         (
             "offline artifact cache miss for {name}. To fetch it, run once without --offline (set OSDK_OFFLINE=false if needed).",

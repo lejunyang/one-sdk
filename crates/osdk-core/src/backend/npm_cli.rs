@@ -19,7 +19,7 @@ pub(crate) fn configure_global_prefix(
     install_root: &std::path::Path,
     npm_root: &std::path::Path,
 ) -> Result<()> {
-    use crate::store::manifest::{FileEntry, Manifest};
+    use crate::store::manifest::FileEntry;
     if !npm_root.is_dir() {
         return Ok(());
     }
@@ -58,11 +58,12 @@ pub(crate) fn configure_global_prefix(
             .map_err(|error| Error::other(error.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
-        let baseline = Manifest::load(install_root)
+        let baseline = pipeline::InstallRecord::load(install_root)
             .ok()
-            .filter(|manifest| matches!(manifest.tool.as_str(), "node" | "npm"));
+            .filter(|record| matches!(record.manifest.tool.as_str(), "node" | "npm"));
         let mut updated = None;
-        if let Some(mut manifest) = baseline {
+        if let Some(mut record) = baseline {
+            let manifest = &mut record.manifest;
             let expected = blake3::hash(original.as_bytes()).to_hex().to_string();
             let new_hash = blake3::hash(text.as_bytes()).to_hex().to_string();
             if let Some(entry) = manifest
@@ -76,7 +77,7 @@ pub(crate) fn configure_global_prefix(
                         .is_ok_and(|metadata| metadata.file_type().is_file())
                 {
                     entry.hash = Some(new_hash);
-                    updated = Some(manifest);
+                    updated = Some(record);
                 }
             } else if std::fs::symlink_metadata(&path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -87,16 +88,14 @@ pub(crate) fn configure_global_prefix(
                     mode: 0,
                     symlink: None,
                 });
-                updated = Some(manifest);
+                updated = Some(record);
             }
         }
         // Atomic replacement breaks CAS hard links instead of modifying a
         // shared blob in place. Do not rewrite unchanged files on every run.
         crate::fs::write_atomic(&path, text.as_bytes()).map_err(|error| Error::io(&path, error))?;
-        if let Some(manifest) = updated {
-            let manifest_path = Manifest::manifest_path(install_root);
-            crate::fs::write_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)
-                .map_err(|error| Error::io(&manifest_path, error))?;
+        if let Some(record) = updated {
+            record.replace(install_root)?;
         }
     }
     Ok(())

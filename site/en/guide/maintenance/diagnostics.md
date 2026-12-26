@@ -82,6 +82,12 @@ match the installation. It reports discrepancies even if all recorded files
 are intact. It also checks those files, so both kinds of changes appear in
 the same report. Extra files such as runtime caches do not count as changes.
 
+New archive installs also track the download receipt, `.osdk-artifact.json`.
+If it changed, went missing or became a link, use `osdk install --force TOOL@VERSION`
+with the tool and version shown in the report. For older manifests that omit
+the receipt, a clean report covers only the recorded files. Reinstall to
+start tracking the receipt.
+
 If a file replaces a directory, its listed children are reported as missing.
 If the manifest lists the directory itself, it also shows a type change.
 Verification continues with the remaining files and installations. Permission

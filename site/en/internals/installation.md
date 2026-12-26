@@ -71,7 +71,13 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 6. Verify the supplied or previously persisted checksum, and verify attestation plus its authenticated digest when present. Fail when `require_checksums=true` and neither is available.
 7. Extract into a scratch directory under the cache. An optional subdirectory must be relative, contain no `..` or platform prefix, and remain beneath scratch.
 8. Ingest files into the BLAKE3 CAS, then materialize the install tree using reflink, hardlink, or copy according to configuration.
-9. Write `.osdk-artifact.json`, then write `.osdk-complete` last. A version is listed as installed only after that final commit marker exists.
+9. Write `.osdk-artifact.json`. Fixed tools record a digest of its bytes in the install manifest before writing `.osdk-complete` last.
+
+Before materialization, the pipeline rejects entries at the selected root
+that conflict with the receipt, manifest or completion marker. Dynamic
+archives also reserve `.osdk-install.json`. Merging verification evidence
+checks the previous receipt against its recorded digest and updates only
+the receipt and that digest. Other file records stay unchanged.
 
 ## Resume and caching
 
