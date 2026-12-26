@@ -46,7 +46,8 @@ sibling stage，其中包含私有 `home`、`cargo-home`、`target` 与 `tmp` �
 7. 固定工具新建安装树后，先执行后端提供的收尾步骤，再写下载回执，最后写 `.osdk-complete`。
 
 Node 的锁定归档和普通下载共用这一步。在设置 npm 或 Corepack 前，后端按宿主平台检查
-命令路径、文件长度和执行条件。失败时丢弃本次安装树。检查不会运行程序，也不验证二进制格式。
+命令路径、文件长度和执行条件。Unix 会核对当前用户对该路径的执行权限。
+失败时丢弃本次安装树。检查不会运行程序，也不验证二进制格式。
 
 锁覆盖下载、验证、解压、CAS 写入、物化和完成标记。固定 backend 串行化**相同 tool/version**；动态 backend 只串行化相同完整安装身份，因此兄弟身份可以独立执行。锁由 [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 持有至函数返回并在 drop 时释放。委托给外部管理器的 backend 不一定经过这条共享归档管线，不能把该锁描述为所有 backend 的无条件保证。
 

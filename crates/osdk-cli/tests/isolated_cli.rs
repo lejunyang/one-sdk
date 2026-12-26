@@ -7139,7 +7139,19 @@ fn offline_node_requires_a_command_before_publishing_a_fresh_install() {
         Some((command, "", 0o755)),
         #[cfg(unix)]
         Some((command, "no execute bit", 0o644)),
+        #[cfg(unix)]
+        Some((command, "only group and others can execute", 0o655)),
+        #[cfg(unix)]
+        Some((command, "only the owner can execute", 0o700)),
     ] {
+        #[cfg(unix)]
+        if matches!(entry, Some((_, _, 0o655))) {
+            use std::os::unix::fs::MetadataExt;
+            // A privileged owner can execute a file with only group/other x.
+            if root.metadata().unwrap().uid() == 0 {
+                continue;
+            }
+        }
         // Each archive is complete and extractable. No checksum is required.
         let file = std::fs::File::create(&archive).unwrap();
         #[cfg(windows)]
@@ -7171,6 +7183,12 @@ fn offline_node_requires_a_command_before_publishing_a_fresh_install() {
         }
         let before = std::fs::read(&archive).unwrap();
         let output = run_isolated(root, &["--offline", "install", "node@99.2.3"]);
+        #[cfg(unix)]
+        if matches!(entry, Some((_, _, 0o700))) {
+            assert!(output.status.success(), "{output:?}");
+            assert!(root.join("installs/node/99.2.3/.osdk-complete").is_file());
+            continue;
+        }
         let error = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{entry:?}: {output:?}");
         assert!(

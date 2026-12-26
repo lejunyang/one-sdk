@@ -739,7 +739,7 @@ osdk node migrate-packages --from 20.19.0 --to 22.17.0 --apply
 ```
 
 Node archives must include a nonempty `node.exe` on Windows or a nonempty
-`bin/node` with execute permission on Unix. This also applies to offline installs.
+`bin/node` that the current user can execute on Unix. Offline installs follow the same rule.
 
 If package migration fails and rollback succeeds, the target keeps its original global
 npm packages, including local links and packages installed from local tarballs.

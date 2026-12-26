@@ -213,7 +213,12 @@ impl NodeBackend {
             "bin/node"
         };
         let path = root.join(command);
-        if super::is_published_command_file(&path) && path.metadata().is_ok_and(|m| m.len() > 0) {
+        let executable = super::is_published_command_file(&path);
+        // The general command scan accepts any execute bit. Unix checks the
+        // calling user's access to this exact path (including a CAS link).
+        #[cfg(unix)]
+        let executable = executable && which::which(&path).is_ok();
+        if executable && path.metadata().is_ok_and(|m| m.len() > 0) {
             return Ok(());
         }
         Err(crate::error::Error::other(crate::t!(

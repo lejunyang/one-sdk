@@ -51,7 +51,8 @@ Archive backends enter [`pipeline::run_with_attestation`](https://github.com/lej
 
 Node uses the same finalizer for a locked archive and a normal download.
 It checks the host command path, file length and platform execution rules
-before npm or Corepack setup. Failure discards the candidate. This check
+before npm or Corepack setup. On Unix, this includes checking the current
+user's execute permission on that path. Failure discards the candidate. This check
 does not run the binary or verify its format.
 
 The lock covers download, verification, extraction, CAS writes, materialization, and the complete marker. Fixed backends serialize the same **tool/version**; dynamic backends serialize only the same full install identity, so sibling identities can proceed independently. [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) is held until the function returns and released on drop. Delegate backends that invoke an upstream manager do not necessarily enter this shared archive pipeline, so this lock is not an unconditional guarantee for every backend.

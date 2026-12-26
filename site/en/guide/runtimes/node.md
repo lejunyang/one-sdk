@@ -19,8 +19,8 @@ osdk lock node@20 -o arch=arm64
 | `corepack` | `true|1|yes|on` or `false|0|no|off` | Run the target Node's `corepack enable --install-directory <node-bin>` |
 
 When installing from an archive, including a locked or cached one, osdk checks
-for a nonempty `node.exe` at the root on Windows or an executable, nonempty
-`bin/node` on Unix. It does not launch Node for this check. If the check fails,
+for a nonempty `node.exe` at the root on Windows or a nonempty `bin/node`
+that the current user can execute on Unix. The check does not launch Node. If it fails,
 the installation stays incomplete. Reusing an existing installation skips it.
 
 Without an explicit `corepack` option, `[settings.node].corepack` applies and
