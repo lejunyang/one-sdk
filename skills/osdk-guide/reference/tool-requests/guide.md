@@ -28,7 +28,7 @@
 | `go:<module-or-command>` | `go:golang.org/x/tools/gopls@0.20.0` | `tags=`、`env=K=V,...` |
 | `conda:<package>` | `conda:cuda-toolkit@12.8` | `channels=`、`with=` |
 | `pypi:<project>` | `pypi:httpie@3` | `extras=a,b`、`allow_builds=true`（默认只装 wheel；打开即允许构建 sdist，需要 `osdk trust`） |
-| `github:owner/repo` | `github:sharkdp/fd@10` | `asset-regex=` / `asset-template=`、`os=` / `arch=` / `libc=`、`bin=` / `bins=`、`strip-components=` |
+| `github:owner/repo` | `github:sharkdp/fd@10` | `asset-regex=` / `asset-template=`、`os=` / `arch=` / `libc=`、`bin=` / `bins=`、`rename=`、`strip-components=` |
 | `http:https://...{version}` | 直接 HTTPS 制品，单文件最多 4 GiB，归档声明展开量最多 2 GiB | `sha256=`、`kind=file\|zip\|tar.gz\|tar.xz`、`bin=` / `bins=`、`subdir=`、`rename=`、`strip-components=` |
 
 动态工具名作为 TOML 键时要加引号：
@@ -38,6 +38,9 @@
 "npm:prettier" = "3"
 "go:golang.org/x/tools/gopls" = { version = "0.20.0", tags = "tools" }
 ```
+
+GitHub 归档已有 `bin/tool.exe` 时，可直接选 `bin=bin/tool.exe`。若要发布归档中的另一个
+`dist/tool.exe`，用 `bin=dist/tool.exe` 和 `rename=mytool.exe` 避开冲突。`bins=` 的多个输出不能重名。
 
 `conda:<package>` 自己没有任何命令时（元包），默认发布它一层直接依赖中包名以
 `<package>-` 开头的子包所拥有的命令：`conda:mysql@8.0` 因此提供 `mysqld`、`mysql`、

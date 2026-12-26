@@ -267,6 +267,9 @@ Reuse, activation, shims, `where`, `uninstall`, and `reshim` all select the exac
 configured identity. Older `.osdk-tool.json` manifests are detected only as
 legacy state and are never reused or executed.
 
+When a GitHub release archive has both `bin/tool.exe` and `dist/tool.exe`, select the first
+with `-o bin=bin/tool.exe` or give the second a distinct name with `-o bin=dist/tool.exe -o rename=mytool.exe`.
+
 Guides: [Project toolchains](site/en/guide/config/files.md) ·
 [Lockfiles and repeatable environments](site/en/guide/project/lockfiles.md)
 

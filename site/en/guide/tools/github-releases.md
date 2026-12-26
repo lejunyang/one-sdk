@@ -46,6 +46,11 @@ Pass every option through repeatable `-o|--opt KEY=VALUE`:
 | `catalog-sha256=HEX` | Required with `catalog-url`; verifies exact catalog bytes |
 | `catalog-subdir=PATH` | Record/restore an archive subdirectory for a locked artifact |
 
+With `bin=bin/tool.exe`, osdk keeps the file's contents and makes it executable.
+If you select `bin=dist/tool.exe` and the archive also contains `bin/tool.exe`, the
+install fails. Use `-o rename=mytool.exe` to avoid a collision for a single command.
+When using `bins=`, choose commands with distinct output filenames.
+
 `asset-regex` and `asset-template` are mutually exclusive. Without a rule, osdk
 reads the OS, architecture, and libc from each file name (Rust triples,
 goreleaser's `linux_amd64` / `darwin_all`, `win64`, and similar spellings) and

@@ -79,6 +79,10 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
    Bun and Deno use the same lock to add missing Unix permissions. The installer
    checks a private copy against the recorded hash before replacing the command
    and recording its new mode. It never changes permissions on the shared object.
+   For GitHub archives with `bin` or `bins`, the installer checks a private
+   copy against the manifest before publishing each command. It replaces an
+   existing entry only when source and destination paths match. A linked
+   `bin` directory or a name collision triggers cleanup of the new install.
 9. Write `.osdk-artifact.json`. Fixed tools record a digest of its bytes in the install manifest before writing `.osdk-complete` last.
 
 Before materialization, the pipeline rejects entries at the selected root

@@ -1820,6 +1820,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     crate::fs::write_atomic(path, bytes).map_err(|error| Error::io(path, error))
 }
 
+#[cfg(feature = "install")]
 fn postprocess_archive(ctx: &Ctx, locator: &InstallLocator, rules: &AssetRules) -> Result<()> {
     if rules.bins.is_empty() && rules.rename.is_none() && rules.strip_components == 0 {
         return Ok(());
@@ -1829,24 +1830,21 @@ fn postprocess_archive(ctx: &Ctx, locator: &InstallLocator, rules: &AssetRules) 
         let base = strip_components_root(&install, rules.strip_components)?;
         let bin_dir = install.join("bin");
         crate::dirs::create_dir_all(&bin_dir)?;
-        let bins = if rules.bins.is_empty() {
-            Vec::new()
-        } else {
-            rules.bins.clone()
-        };
-        if rules.rename.is_some() && bins.len() != 1 {
+        let meta = bin_dir
+            .symlink_metadata()
+            .map_err(|e| Error::io(&bin_dir, e))?;
+        if !meta.is_dir() || crate::store::dirlink::is_link(&meta) {
+            return Err(Error::other("GitHub archive bin must be a real directory"));
+        }
+        if rules.rename.is_some() && rules.bins.len() != 1 {
             return Err(Error::config(
                 "rename requires exactly one bin or bins entry",
             ));
         }
-        for source in bins {
-            let source_path = base.join(&source);
-            if !source_path.is_file() {
-                return Err(Error::other(format!(
-                    "configured GitHub binary is missing: {}",
-                    source.display()
-                )));
-            }
+        let record = pipeline::InstallRecord::load(&install)?;
+        let mut outputs = HashSet::new();
+        for source in &rules.bins {
+            let source_path = base.join(source);
             let name = rules
                 .rename
                 .as_deref()
@@ -1857,14 +1855,60 @@ fn postprocess_archive(ctx: &Ctx, locator: &InstallLocator, rules: &AssetRules) 
                         .map(|name| name.to_string_lossy().into_owned())
                 })
                 .ok_or_else(|| Error::config("configured bin has no filename"))?;
-            let destination = bin_dir.join(normalize_executable_name(&name, ctx.platform.os));
-            std::fs::copy(&source_path, &destination)
-                .map_err(|error| Error::io(&destination, error))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|error| Error::io(&destination, error))?;
+            let name = normalize_executable_name(&name, ctx.platform.os);
+            pipeline::validate_safe_filename("GitHub executable name", &name)?;
+            let destination = bin_dir.join(&name);
+            let same = source_path == destination;
+            if !outputs.insert(name.clone()) || (!same && destination.symlink_metadata().is_ok()) {
+                return Err(Error::other(format!(
+                    "GitHub command would overwrite bin/{name}. Choose a distinct output name."
+                )));
+            }
+            let (file, hash) = super::archive_command::open_source(
+                &install,
+                &source_path,
+                &record.manifest,
+                &ctx.cas,
+            )?;
+            let temp = super::archive_command::stage(file, hash, &destination, 0o755)?;
+            // The selected command may already be in bin/. Copying it onto
+            // itself would truncate it, including every hardlinked copy.
+            if same {
+                replace_archive_command(temp, &destination)?;
+            } else {
+                temp.persist_noclobber(&destination)
+                    .map_err(|e| Error::io(&destination, e.error))?;
+            }
+        }
+        // Inventory also publishes original commands at the root and in bin/.
+        // Keep them inside the install even when materialized as store links.
+        if record.manifest.link_mode == "symlink" {
+            for entry in &record.manifest.files {
+                if entry.symlink.is_some() || entry.hash.is_none() {
+                    continue;
+                }
+                let path = install.join(&entry.path);
+                if (path.parent() != Some(&install) && path.parent() != Some(&bin_dir))
+                    || !path.is_symlink()
+                    || !crate::backend::is_published_command_file(&path)
+                {
+                    continue;
+                }
+                let (file, hash) = super::archive_command::open_source(
+                    &install,
+                    &path,
+                    &record.manifest,
+                    &ctx.cas,
+                )?;
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.metadata()?.permissions().mode() & 0o777
+                };
+                #[cfg(windows)]
+                let mode = 0;
+                let temp = super::archive_command::stage(file, hash, &path, mode)?;
+                replace_archive_command(temp, &path)?;
             }
         }
         Ok(())
@@ -1876,6 +1920,18 @@ fn postprocess_archive(ctx: &Ctx, locator: &InstallLocator, rules: &AssetRules) 
     Ok(())
 }
 
+#[cfg(feature = "install")]
+fn replace_archive_command(temp: tempfile::NamedTempFile, destination: &Path) -> Result<()> {
+    // Wine can retain stale reparse data when directly replacing a link.
+    #[cfg(windows)]
+    if destination.is_symlink() {
+        std::fs::remove_file(destination).map_err(|e| Error::io(destination, e))?;
+    }
+    temp.persist(destination)
+        .map_err(|e| Error::io(destination, e.error))?;
+    Ok(())
+}
+
 fn strip_components_root(root: &std::path::Path, count: usize) -> Result<PathBuf> {
     let mut selected = root.to_path_buf();
     for _ in 0..count {
@@ -1884,7 +1940,11 @@ fn strip_components_root(root: &std::path::Path, count: usize) -> Result<PathBuf
             .filter_map(|entry| entry.ok())
             .filter(|entry| !entry.file_name().to_string_lossy().starts_with(".osdk-"))
             .collect::<Vec<_>>();
-        if children.len() != 1 || !children[0].path().is_dir() {
+        if children.len() != 1
+            || !children[0]
+                .metadata()
+                .is_ok_and(|meta| meta.is_dir() && !crate::store::dirlink::is_link(&meta))
+        {
             return Err(Error::other(format!(
                 "strip-components cannot descend through {}",
                 selected.display()
@@ -2568,6 +2628,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn archive_mapping_keeps_an_existing_command_at_its_own_path() {
+        check_archive_mapping("bin/tool.exe", &["bin/tool.exe"], false, None).await;
+    }
+
+    #[tokio::test]
+    async fn archive_mapping_rejects_a_different_existing_file() {
+        check_archive_mapping(
+            "pkg/tool.exe",
+            &["pkg/tool.exe", "bin/tool.exe"],
+            true,
+            None,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn archive_mapping_rejects_repeated_output_names() {
+        check_archive_mapping(
+            "pkg/tool.exe,extra/tool.exe",
+            &["pkg/tool.exe", "extra/tool.exe"],
+            true,
+            None,
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_mapping_prefers_the_published_bin_over_a_root_store_link() {
+        check_archive_mapping("tool.exe", &["tool.exe"], false, None).await;
+    }
+
+    #[tokio::test]
+    async fn archive_mapping_preserves_a_renamed_root_executable() {
+        check_archive_mapping("tool.exe", &["tool.exe"], false, Some("alias.exe")).await;
+    }
+
+    #[tokio::test]
+    async fn archive_mapping_renames_without_overwriting_a_published_command() {
+        check_archive_mapping(
+            "pkg/tool.exe",
+            &["pkg/tool.exe", "bin/tool.exe"],
+            false,
+            Some("alias.exe"),
+        )
+        .await;
+    }
+
+    async fn check_archive_mapping(
+        bins: &str,
+        files: &[&str],
+        conflict: bool,
+        rename: Option<&str>,
+    ) {
+        use crate::store::link::LinkMode;
+
+        for mode in [LinkMode::Auto, LinkMode::Copy, LinkMode::Symlink] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut ctx = test_ctx(temp.path());
+            ctx.platform = Platform::current();
+            ctx.config.settings.offline = true;
+            ctx.config.settings.link_mode = mode;
+            let backend = GithubBackend::from_id("github:example/tool").unwrap();
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            let mut archive = tar::Builder::new(encoder);
+            let original = b"original command";
+            for path in files.iter().copied().chain(["doc/shared"]) {
+                let bytes = if files.len() > 1 && path == files[0] {
+                    b"other".as_slice()
+                } else {
+                    original
+                };
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(if bins == "tool.exe" || rename.is_some() {
+                    0o755
+                } else {
+                    0o644
+                });
+                header.set_size(bytes.len() as u64);
+                header.set_cksum();
+                archive
+                    .append_data(&mut header, format!("release/{path}"), bytes)
+                    .unwrap();
+            }
+            let bytes = archive.into_inner().unwrap().finish().unwrap();
+            let checksum = pipeline::verify::hash_bytes(&bytes, pipeline::HashAlgo::Sha256);
+            let mut version = locked_version(
+                &backend,
+                "1.2.3",
+                "https://example.test/tool.tgz",
+                "tool.tgz",
+                Some(&format!("sha256:{checksum}")),
+            );
+            version.options.insert("bins".into(), bins.into());
+            if let Some(alias) = rename {
+                version.options.insert("rename".into(), alias.into());
+            }
+            let locator = github_install_locator(&ctx, backend.id(), &version).unwrap();
+            let cached =
+                pipeline::dynamic_artifact_cache_path(&ctx.dirs, &locator, "tool.tgz").unwrap();
+            std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+            std::fs::write(&cached, bytes).unwrap();
+            #[cfg(windows)]
+            if mode == LinkMode::Symlink {
+                if let Err(error) =
+                    std::os::windows::fs::symlink_file(&cached, temp.path().join("probe"))
+                {
+                    if error.raw_os_error() == Some(1314) {
+                        continue;
+                    }
+                    panic!("{error}");
+                }
+            }
+            let install = InstallCtx { ctx: &ctx };
+            let root = locator.install_root();
+            let result = backend.install(&install, &version).await;
+            assert_eq!(result.is_err(), conflict, "{mode}: {result:?}");
+            let object = ctx
+                .cas
+                .object_path(blake3::hash(original).to_hex().as_str());
+            assert_eq!(std::fs::read(object).unwrap(), original);
+            if conflict {
+                assert!(!root.exists());
+                continue;
+            }
+            let output = format!("bin/{}", rename.unwrap_or("tool.exe"));
+            let command = root.join(&output);
+            assert!(!command.is_symlink());
+            let selected = if files.len() > 1 {
+                b"other".as_slice()
+            } else {
+                original
+            };
+            assert_eq!(std::fs::read(&command).unwrap(), selected);
+            assert_eq!(std::fs::read(root.join("doc/shared")).unwrap(), original);
+            let inventory = DynamicToolManifest::load(root).unwrap();
+            assert!(inventory.bins.iter().any(|entry| entry.path == output));
+            if rename.is_some() {
+                let retained = files.last().unwrap();
+                assert_eq!(std::fs::read(root.join(retained)).unwrap(), original);
+                assert!(inventory.bins.iter().any(|entry| entry.path == *retained));
+            }
+            let manifest = crate::store::manifest::Manifest::load(root).unwrap();
+            assert!(manifest.verify(root).unwrap().is_empty());
+            backend.install(&install, &version).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn static_catalog_locked_artifact_installs_offline_with_multiple_bins() {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("tool.tar.gz");
@@ -3143,6 +3352,7 @@ mod tests {
         std::fs::create_dir_all(install.join("release/pkg")).unwrap();
         std::fs::write(install.join("release/pkg/a"), b"a").unwrap();
         std::fs::write(install.join("release/pkg/b"), b"b").unwrap();
+        crate::store::manifest::Manifest::record_tree(install, backend.id(), "1.0.0").unwrap();
         let rules = AssetRules {
             regex: None,
             template: None,
@@ -3164,11 +3374,13 @@ mod tests {
         let bad_install = bad_locator.install_root();
         std::fs::create_dir_all(bad_install.join("release/pkg")).unwrap();
         std::fs::write(bad_install.join("release/pkg/a"), b"a").unwrap();
+        crate::store::manifest::Manifest::record_tree(bad_install, backend.id(), "2.0.0").unwrap();
         let bad = AssetRules {
             bins: vec!["pkg/a".into(), "pkg/missing".into()],
             ..rules.clone()
         };
-        assert!(postprocess_archive(&ctx, &bad_locator, &bad).is_err());
+        let error = postprocess_archive(&ctx, &bad_locator, &bad).unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
         assert!(!bad_install.exists());
         assert_eq!(normalize_executable_name("tool", Os::Windows), "tool.exe");
         assert_eq!(

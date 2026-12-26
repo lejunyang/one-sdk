@@ -237,6 +237,9 @@ osdk 用 `.osdk-install.json` schema 1 记录该身份，并把每个
 复用、activation、shim、`where`、`uninstall` 与 `reshim` 都只选择配置精确匹配的身份。旧
 `.osdk-tool.json` 只用于识别遗留状态，绝不会被复用或执行。
 
+如果 GitHub 发布包里同时有 `bin/tool.exe` 和 `dist/tool.exe`，可用 `-o bin=bin/tool.exe` 选择前者，
+或用 `-o bin=dist/tool.exe -o rename=mytool.exe` 为后者指定不同的命令名。
+
 指南：[项目工具链](site/guide/config/files.md) ·
 [锁文件与环境复现](site/guide/project/lockfiles.md)
 

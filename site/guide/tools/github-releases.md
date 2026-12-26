@@ -44,6 +44,10 @@ osdk use -g github:lejunyang/ai-auto-desktop@latest
 | `catalog-sha256=HEX` | 使用 `catalog-url` 时必填，验证其精确内容 |
 | `catalog-subdir=PATH` | 为锁定 artifact 记录/恢复 archive 内子目录 |
 
+选择 `bin=bin/tool.exe` 时，osdk 保留该文件的内容并补齐执行权限。如果选择
+`bin=dist/tool.exe`，而归档中另有 `bin/tool.exe`，安装会报错。单个命令可用
+`-o rename=mytool.exe` 避开冲突。用 `bins=` 选择多个命令时，输出文件名必须互不相同。
+
 `asset-regex` 与 `asset-template` 互斥。未给规则时，osdk 从文件名识别 OS、架构与
 libc（Rust triple、goreleaser 的 `linux_amd64` / `darwin_all`、`win64` 等常见写法都能
 识别），只在与本机（或 `os=` / `arch=` / `libc=` 指定的目标）相符的 asset 中挑选：
