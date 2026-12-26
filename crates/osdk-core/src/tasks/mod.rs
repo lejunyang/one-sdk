@@ -876,46 +876,64 @@ impl TaskSet {
     /// graph would turn an ordering hint into a prerequisite -- exactly the
     /// distinction the field exists to draw.
     ///
-    /// A target that is not in `order` is skipped, which is the documented
-    /// case. A cycle formed purely by `wait_for` is also skipped rather than
-    /// reported: these are hints, and refusing to run because two hints
-    /// disagree would be a worse outcome than running in the original order.
+    /// The input is already in dependency order. Use that order to break ties
+    /// between ready tasks and to break cycles in the optional ordering hints.
     pub fn apply_wait_for(&self, order: &mut Vec<String>) {
-        // Bounded by the number of tasks: each pass can only move one entry
-        // later, so `len` passes is enough to reach a fixed point or to
-        // conclude the constraints are unsatisfiable.
-        for _ in 0..order.len() {
-            let mut moved = false;
-            for index in 0..order.len() {
-                let name = order[index].clone();
-                let Some(def) = self.tasks.get(&name) else {
-                    continue;
-                };
-                for target in &def.wait_for {
-                    let Some(target) = self.resolve(target) else {
-                        continue;
-                    };
-                    let Some(target_index) = order.iter().position(|entry| entry == target) else {
-                        // Not scheduled: nothing to wait for.
-                        continue;
-                    };
-                    if target_index <= index {
+        if !order.iter().any(|name| {
+            self.tasks
+                .get(name)
+                .is_some_and(|def| !def.wait_for.is_empty())
+        }) {
+            return;
+        }
+
+        // Moving only the waiter can strand one of its dependents ahead of it.
+        // Sort the selected tasks with both kinds of edges, resolving aliases
+        // before looking up positions. Unscheduled targets add no edge.
+        let positions: BTreeMap<_, _> = order
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), index))
+            .collect();
+        let mut dependents = vec![Vec::new(); order.len()];
+        let mut pending = vec![0; order.len()];
+        for (index, name) in order.iter().enumerate() {
+            let Some(def) = self.tasks.get(name) else {
+                continue;
+            };
+            for reference in def.depends.iter().chain(&def.wait_for) {
+                if let Some(&before) = self.resolve(reference).and_then(|name| positions.get(name))
+                {
+                    if before == index {
                         continue;
                     }
-                    // The waiter currently runs first; move it after the target.
-                    let waiter = order.remove(index);
-                    order.insert(target_index, waiter);
-                    moved = true;
-                    break;
+                    dependents[before].push(index);
+                    pending[index] += 1;
                 }
-                if moved {
-                    break;
-                }
-            }
-            if !moved {
-                return;
             }
         }
+
+        let mut remaining: BTreeSet<_> = (0..order.len()).collect();
+        let mut ready: BTreeSet<_> = remaining
+            .iter()
+            .copied()
+            .filter(|&i| pending[i] == 0)
+            .collect();
+        let mut sorted = Vec::with_capacity(order.len());
+        while let Some(&first) = remaining.first() {
+            // If every task is blocked, only hints can be blocking the first
+            // remaining task: its hard dependencies all had smaller indices.
+            let next = ready.pop_first().unwrap_or(first);
+            remaining.remove(&next);
+            sorted.push(std::mem::take(&mut order[next]));
+            for &dependent in &dependents[next] {
+                pending[dependent] -= 1;
+                if pending[dependent] == 0 && remaining.contains(&dependent) {
+                    ready.insert(dependent);
+                }
+            }
+        }
+        *order = sorted;
     }
 
     fn visit(

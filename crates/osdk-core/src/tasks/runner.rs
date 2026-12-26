@@ -2450,6 +2450,44 @@ depends = ["serve", "migrate"]
         );
     }
 
+    #[test]
+    fn wait_for_keeps_shared_dependencies_ahead_of_both_consumers() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", alias = ["prep"], wait_for = ["db", "format", "missing"] }
+left = { run = "left", depends = ["prep"] }
+right = { run = "right", depends = ["prepare"] }
+db = { run = "db", wait_for = ["format"] }
+format = "format"
+ci = { run = "ci", depends = ["left", "right", "db", "format"] }
+"#,
+        );
+        let built = plan(&set, "ci").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "db", "prepare", "left", "right", "ci"]
+        );
+    }
+
+    #[test]
+    fn wait_for_cannot_reverse_a_hard_dependency_even_in_a_cycle() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["ci"] }
+build = { run = "build", depends = ["prepare"] }
+ci = { run = "ci", depends = ["build"] }
+"#,
+        );
+        let built = plan(&set, "ci").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        spawner.fail.insert("prepare".into(), 23);
+        let outcomes = execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["prepare"]);
+        assert_eq!(outcomes.last().unwrap().code, 23);
+    }
+
     /// `depends` still wins on membership: it schedules, `wait_for` only sorts.
     #[test]
     fn depends_schedules_while_wait_for_only_reorders() {

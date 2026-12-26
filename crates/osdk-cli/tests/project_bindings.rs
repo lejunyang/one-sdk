@@ -658,6 +658,58 @@ fn bundle_publication_failed_relocate_keeps_source_complete() {
 }
 
 #[test]
+fn task_deps_and_run_keep_waiting_prerequisites_before_their_dependents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let nested = project.join("apps/service");
+    std::fs::create_dir_all(&nested).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&nested)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", "../.."]);
+    assert!(add.status.success(), "{add:?}");
+    let config = only_bundle_dir(root).join("osdk.toml");
+    std::fs::write(
+        &config,
+        r#"[tasks]
+generate = { run = "echo generate", wait_for = ["fmt"] }
+build = { run = "echo build", depends = ["generate"] }
+format = { run = "echo format", alias = ["fmt"] }
+ci = { run = "echo ci", depends = ["build", "format"] }
+"#,
+    )
+    .unwrap();
+
+    let preview = cli(&["task", "deps", "ci"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&preview.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["1. format", "2. generate", "3. build", "4. ci"]
+    );
+    let run = cli(&["run", "ci"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["format", "generate", "build", "ci"]
+    );
+
+    let update = cli(&["task", "add", "generate", "--run", "exit 23"]);
+    assert!(update.status.success(), "{update:?}");
+    let failed = cli(&["run", "ci"]);
+    assert_eq!(failed.status.code(), Some(23), "{failed:?}");
+    assert_eq!(String::from_utf8_lossy(&failed.stdout).trim_end(), "format");
+}
+
+#[test]
 fn task_add_and_rm_edit_the_bundle_not_a_shadow_local_config() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

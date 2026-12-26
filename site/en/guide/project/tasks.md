@@ -726,6 +726,11 @@ Naming a task that does not exist is therefore **not an error**; it is the case
 the field exists for. The cost is that a typo is silent, so `osdk task info`
 prints the field for when the ordering does not come out as intended.
 
+A task always runs after its `depends` prerequisites. For example, if `build`
+depends on `generate` and `generate` waits for `format`, scheduling both
+`build` and `format` gives `format` → `generate` → `build`. If the ordering
+hints form a cycle, osdk gives `depends` priority.
+
 ## Windows variants
 
 ```toml
