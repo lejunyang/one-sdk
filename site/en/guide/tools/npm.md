@@ -365,8 +365,10 @@ osdk reshim
 
 Plain `where` follows the configured scope, preferring an isolated copy when
 there is no scope hint. Plain `uninstall` only removes isolated copies. The
-global installer's settings never select one. If only a global copy exists,
-osdk leaves it in place and suggests `--global`.
+global installer's settings never select one. If osdk can verify a global
+copy but no isolated copy, it reports that the global copy is unchanged.
+An isolated copy with a damaged lock can also trigger this message.
+`--global` targets the separate global installation.
 
 Project declarations and explicit options narrow the selection. Without
 either, osdk considers all valid isolated copies of the requested version.

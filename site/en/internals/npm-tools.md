@@ -383,7 +383,9 @@ It retains material options from the selected project declaration or explicit
 operand. Without either, it validates each candidate using the identity in
 its manifest, including the Node dependency and registry. Multiple matching
 identities for the chosen version block removal. Global options do not
-resolve that ambiguity. The global-only hint checks each scope independently.
+resolve that ambiguity. The diagnostic about an unchanged global installation
+requires a verified global copy and no verified isolated copy. Damaged
+isolated copies may still be on disk.
 
 In the current schema-4 lock bridge, the exact managed Node dependency is part
 of the install ID. A legacy frozen-graph digest participates when it is already

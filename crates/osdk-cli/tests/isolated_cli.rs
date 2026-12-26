@@ -14323,13 +14323,63 @@ node_version = "1.0.0"
         );
         assert!(command.exists(), "{case}: the global command is gone");
 
-        // Nothing isolated is left, and the global one needs to be asked for.
+        // Only the global install remains. A repeated request leaves it intact.
         let again = run(&project, &["--offline", "--yes", "uninstall", selector]);
         assert!(!again.status.success(), "{case}");
         let reason = String::from_utf8_lossy(&again.stderr).into_owned();
+        assert!(
+            reason.contains("The global installation is unchanged."),
+            "{case}: {reason}"
+        );
         assert!(reason.contains("--global"), "{case}: {reason}");
         assert!(global.join("bin/ni").is_file(), "{case}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_npm_uninstall_reports_an_unverified_copy_without_suggesting_global_removal() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    write_fixture_node(root);
+    let isolated = write_isolated_ni(root, "1.0.0", None);
+    let lock = isolated.join("project/package-lock.json");
+    std::fs::write(&lock, "{}").unwrap();
+    let reason = |lang| {
+        let out = run_isolated(
+            root,
+            &[
+                "--lang",
+                lang,
+                "--offline",
+                "--yes",
+                "uninstall",
+                "npm:@antfu/ni@1.0.0",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(!reason("en").contains("--global"));
+    let global = write_global_ni(root, "1.0.0");
+    let en = reason("en");
+    assert!(
+        en.contains(
+            "No verified isolated installation of npm:@antfu/ni matches this request. \
+             The global installation is unchanged. --global targets the global installation."
+        ),
+        "{en}"
+    );
+    let zh = reason("zh");
+    assert!(
+        zh.contains(
+            "未找到符合本次请求且通过校验的 npm:@antfu/ni 隔离安装。\
+             全局安装未改动。--global 用于卸载全局安装。"
+        ),
+        "{zh}"
+    );
+    assert_eq!(std::fs::read_to_string(lock).unwrap(), "{}");
+    assert!(global.join("bin/ni").is_file());
 }
 
 #[cfg(unix)]
