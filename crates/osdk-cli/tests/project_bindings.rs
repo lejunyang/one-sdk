@@ -658,6 +658,157 @@ fn bundle_publication_failed_relocate_keeps_source_complete() {
 }
 
 #[test]
+fn task_deps_and_run_keep_waiting_prerequisites_before_their_dependents() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let nested = project.join("apps/service");
+    std::fs::create_dir_all(&nested).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&nested)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", "../.."]);
+    assert!(add.status.success(), "{add:?}");
+    let config = only_bundle_dir(root).join("osdk.toml");
+    std::fs::write(
+        &config,
+        r#"[tasks]
+generate = { run = "echo generate", wait_for = ["fmt"] }
+build = { run = "echo build", depends = ["generate"] }
+format = { run = "echo format", alias = ["fmt"] }
+ci = { run = "echo ci", depends = ["build", "format"] }
+"#,
+    )
+    .unwrap();
+
+    let preview = cli(&["task", "deps", "ci"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&preview.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["1. format", "2. generate", "3. build", "4. ci"]
+    );
+    let run = cli(&["run", "ci"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["format", "generate", "build", "ci"]
+    );
+
+    let update = cli(&["task", "add", "generate", "--run", "exit 23"]);
+    assert!(update.status.success(), "{update:?}");
+    let failed = cli(&["run", "ci"]);
+    assert_eq!(failed.status.code(), Some(23), "{failed:?}");
+    assert_eq!(String::from_utf8_lossy(&failed.stdout).trim_end(), "format");
+}
+
+#[test]
+fn task_edits_validate_the_inherited_bundle_before_replacing_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&project)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", "."]);
+    assert!(add.status.success(), "{add:?}");
+    let parent = root.join("osdk.toml");
+    let base = r#"[tasks]
+ci = { run = "echo parent", alias = ["check"] }
+build = { file = "build.sh" }
+"#;
+    std::fs::write(&parent, base).unwrap();
+    let config = only_bundle_dir(root).join("osdk.toml");
+    let original = r#"extends = "../osdk.toml"
+tasks = { ci = { run = "echo child", alias = [] }, check = "echo check" }
+"#;
+    std::fs::write(&config, original).unwrap();
+
+    for (args, expected) in [
+        (
+            &["task", "add", "build", "--run", "echo replace"][..],
+            "`run` and `file`",
+        ),
+        (&["task", "rm", "ci"][..], "alias `check`"),
+    ] {
+        let rejected = cli(args);
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(expected),
+            "{rejected:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    }
+
+    // Once the conflicting child task is gone, removing the override can
+    // safely restore both the parent's body and its alias.
+    for name in ["check", "ci"] {
+        let removed = cli(&["task", "rm", name]);
+        assert!(removed.status.success(), "{removed:?}");
+    }
+    let alias = cli(&["run", "check"]);
+    assert!(alias.status.success(), "{alias:?}");
+    assert_eq!(String::from_utf8_lossy(&alias.stdout).trim_end(), "parent");
+    assert_eq!(std::fs::read_to_string(&parent).unwrap(), base);
+    assert!(!project.join("osdk.toml").exists());
+}
+
+#[test]
+fn task_rm_can_edit_an_inline_tasks_table_in_the_selected_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let project = root.join("project");
+    let nested = project.join("src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let cli = |args: &[&str]| {
+        isolated(root)
+            .args(args)
+            .current_dir(&nested)
+            .output()
+            .unwrap()
+    };
+    let add = cli(&["project", "add", ".."]);
+    assert!(add.status.success(), "{add:?}");
+    let config = only_bundle_dir(root).join("osdk.toml");
+    let original = r#"tasks = { build = "echo build", lint = { run = "echo lint", alias = ["check"] } } # tasks
+
+[settings]
+lang = "en"
+"#;
+    std::fs::write(&config, original).unwrap();
+    let removed = cli(&["task", "rm", "build"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let remaining = original.replace(r#" build = "echo build","#, "");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), remaining);
+    let missing = cli(&["task", "rm", "build"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), remaining);
+    let alias = cli(&["run", "check"]);
+    assert!(alias.status.success(), "{alias:?}");
+    assert_eq!(String::from_utf8_lossy(&alias.stdout).trim_end(), "lint");
+    let removed = cli(&["task", "rm", "lint"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let final_doc: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert!(!final_doc.contains_key("tasks"));
+    assert_eq!(final_doc["settings"]["lang"].as_str(), Some("en"));
+    assert!(!project.join("osdk.toml").exists());
+    assert!(!nested.join("osdk.toml").exists());
+}
+
+#[test]
 fn task_add_and_rm_edit_the_bundle_not_a_shadow_local_config() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -710,6 +861,18 @@ run = "echo lint"
             .output()
             .unwrap()
     };
+
+    // A new task named after an active alias would make the entire config
+    // unloadable. Reject it before writing, then allow the canonical update.
+    let conflict = run_cli(&["task", "add", "check", "--run", "echo replacement"]);
+    assert!(!conflict.status.success(), "{conflict:?}");
+    let error = String::from_utf8_lossy(&conflict.stderr);
+    assert!(
+        error.contains("alias `check`") && error.contains("`ci`"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&bundle_config).unwrap(), original);
+    assert!(!project.join("osdk.toml").exists());
 
     // Updating ci.run must write the bundle config in place.
     let updated = run_cli(&["task", "add", "ci", "--run", "echo ci-v2"]);

@@ -80,9 +80,15 @@ tolerated is not the same as unnoticed.
 ### Run in parallel
 
 Grouped tasks keep their own dependencies, nested groups, timeouts, freshness,
-and teardown. Shared prerequisites run once before the group. Independent
-branches run concurrently (at most eight workers per group); overlapping nested
-graphs run in order so the same task is not executed twice.
+and teardown. Shared prerequisites run once. If a prerequisite fails, its
+consumers are skipped and independent members can still finish. Independent
+branches run concurrently (up to eight workers per group). Overlapping nested
+graphs run in order to avoid duplicates.
+
+A `wait_for` between branches also orders the enclosing tasks, including
+their prerequisites and nested `run` or `run_post` groups. Steps within a task
+keep their declared order. A target outside the group and its dependencies
+does not force the group to run serially.
 
 ```toml
 [tasks.check]
@@ -725,6 +731,16 @@ the other's output.
 Naming a task that does not exist is therefore **not an error**; it is the case
 the field exists for. The cost is that a typo is silent, so `osdk task info`
 prints the field for when the ordering does not come out as intended.
+An alias in `wait_for` refers to the same task as `osdk run <alias>`, even
+inside a group. Changing the alias target invalidates the waiting task's
+freshness record. If the new target is not scheduled, the previous target
+does not take its place.
+
+A task always runs after its `depends` prerequisites. For example, if `build`
+depends on `generate` and `generate` waits for `format`, scheduling both
+`build` and `format` gives `format` → `generate` → `build`. If ordering hints
+create a cycle, osdk ignores only the `wait_for` hints on that cycle. All
+`depends` prerequisites still apply.
 
 ## Windows variants
 
@@ -838,19 +854,25 @@ commands, edit `run_windows` in TOML. `-d/--desc` replaces the
 description when supplied, and the repeated `--depends` values replace the
 entire prerequisite list. If the task is already defined in the TOML being
 edited, omitted options and other fields, including `alias` and `run_post`,
-retain their values. Edit `alias` in TOML. To update the original definition of
-an inherited task, edit the TOML that declares it.
+retain their values. Use the task's original name for updates. If a new name
+conflicts with an active alias, including an inherited alias, `add` reports the
+conflict and leaves the file unchanged. Edit `alias` in TOML. To update an
+inherited task at its source, edit the TOML that declares it.
 
 When the project uses an external binding (`osdk project add`), the TOML being
 edited is the one inside the binding directory: `add` and `rm` rewrite the
 binding file instead of creating a local `osdk.toml` in the project tree that
 would shadow it, so the binding's other tasks, tools and lock keep working.
 
+Both `add` and `rm` support `[tasks]` and inline tables such as
+`tasks = { build = "cargo build" }`.
 A new task with one command and no metadata is written as a shorthand string.
 Existing task tables keep their form. Updating a shorthand task expands it into
 a table. `add` and `rm` preserve the surrounding comments, indentation and
-ordering. `add` validates the updated definition before saving. To switch a
-`file` or `lua` task to `run`, edit its definition in TOML.
+ordering. Both commands validate the merged configuration before saving.
+For example, removing an override can restore an inherited alias that conflicts
+with a local task. To switch a `file` or `lua` task to `run`, edit the TOML
+where that body is defined.
 
 Note there is only `osdk run <name>`, never a bare `osdk <name>`: the bare form
 gets shadowed by any subcommand added later, a trap mise hit and now advises

@@ -299,7 +299,8 @@ osdk run ci --dry-run
 ```
 
 如果当前项目 TOML 已声明 `ci`，可以用 `osdk task add ci --run "cargo test"`
-替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。要修改 Windows 专用命令，
+替换它的 `run` 字段，保留原有依赖、别名和收尾步骤。更新任务请用原名。
+如果任务名与生效的别名冲突，`task add` 会拒绝写入。要修改 Windows 专用命令，
 请在 TOML 中编辑 `run_windows`。
 
 构建任务可声明 `sources` 和 `outputs` 启用增量执行。即使源文件没变，修改 `run`
@@ -307,9 +308,9 @@ osdk run ci --dry-run
 只要有一个正向输出模式匹配不到未被排除的文件，osdk 就会重跑任务。
 指向现有普通文件的符号链接也算匹配。
 
-数组里的命令依次执行、失败即停；`ignore_error` 表示容忍失败并继续（但会
-打印警告）；`{ tasks = [...] }` 并行执行并等待全部完成。不要用 shell 的
-`&`——它在 cmd、PowerShell 7 与 5.1 下含义各不相同。详见
+数组里的命令依次执行、失败即停。`ignore_error` 会打印警告并继续执行。
+`{ tasks = [...] }` 并行执行独立任务，等整组完成后再继续。`wait_for` 也适用于
+组内成员的前置任务。shell 的 `&` 在 cmd、PowerShell 7 与 5.1 下含义各不相同。详见
 [项目任务](site/guide/project/tasks.md)。
 
 用 `[task].roots` 声明子项目，通过 `osdk run //path:task` 调用；任务的工作目录

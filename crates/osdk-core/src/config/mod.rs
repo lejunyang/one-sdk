@@ -849,14 +849,17 @@ where
     deserialize_named_map(deserializer, |_, value| T::deserialize(value))
 }
 
-/// Quote TOML names that need escaping. A URL pasted as a name can carry
-/// credentials or a token, so never reproduce it in a diagnostic.
-fn diagnostic_key(name: &str) -> toml_edit::Key {
-    toml_edit::Key::new(if name.contains("://") {
+/// URL-shaped keys may carry credentials. Mask them only for display.
+pub(crate) fn redact_url_key(name: &str) -> &str {
+    if name.contains("://") {
         "<redacted>"
     } else {
         name
-    })
+    }
+}
+
+fn diagnostic_key(name: &str) -> toml_edit::Key {
+    toml_edit::Key::new(redact_url_key(name))
 }
 
 /// Serde buffers flattened entries without TOML's key-aware map access.
@@ -2020,6 +2023,33 @@ impl Config {
         load_layers_internal(user_config_file, None)
     }
 
+    /// Check a task-only edit before publishing the leaf. Rebuild the project
+    /// layer because removing an override can reveal a parent's alias, and
+    /// adding a command can conflict with an inherited file or Lua body.
+    #[cfg(feature = "install")]
+    pub fn validate_task_edit(&self, path: &Path, contents: &str) -> Result<()> {
+        let mut config = match self.global_config_path.as_deref() {
+            Some(user) => Self::load_user(user)?,
+            None => Self::default(),
+        };
+        let rel_base = self
+            .project
+            .as_ref()
+            .filter(|ctx| ctx.is_external())
+            .map(|ctx| ctx.root.as_path());
+        let leaf: toml::Value = toml::from_str(contents).map_err(sanitize_config_parse_error)?;
+        let root = if leaf.get("extends").is_some() {
+            inheritance::task_root(&inheritance::sources(path, rel_base)?, rel_base)
+        } else {
+            rel_base
+                .unwrap_or_else(|| path.parent().unwrap())
+                .to_path_buf()
+        };
+        let loaded = inheritance::load_with_leaf(path, rel_base, leaf)?;
+        let file = parse_config_file(path, loaded)?;
+        config.apply_file(file, false, Some(&root.join("osdk.toml")))
+    }
+
     fn apply_file(
         &mut self,
         file: ConfigFile,
@@ -2563,7 +2593,10 @@ fn warn_unknown_top_level_keys(path: &Path, value: &toml::Value) {
 }
 
 fn read_config_file(path: &Path, rel_base: Option<&Path>) -> Result<ConfigFile> {
-    let loaded = inheritance::load_with_skill_sources(path, rel_base)?;
+    parse_config_file(path, inheritance::load_with_skill_sources(path, rel_base)?)
+}
+
+fn parse_config_file(path: &Path, loaded: inheritance::LoadedConfig) -> Result<ConfigFile> {
     warn_unknown_top_level_keys(path, &loaded.value);
     let mut file: ConfigFile = loaded
         .value

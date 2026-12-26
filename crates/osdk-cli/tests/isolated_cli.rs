@@ -1279,6 +1279,13 @@ node = "20"
     );
     assert!(stderr.contains("did you mean `tools`?"), "{stderr}");
     assert!(!stderr.contains("private-value"), "{stderr}");
+
+    let denied = run_isolated(temp.path(), &["--offline", "deps", "--list"]);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("  magic -- "), "{stderr}");
+    assert!(stderr.contains("  <redacted> -- "), "{stderr}");
+    assert!(!stderr.contains("private-value"), "{stderr}");
 }
 
 #[test]
@@ -5610,6 +5617,45 @@ cmd = "echo finish"
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "new");
+}
+
+#[test]
+fn task_add_rejects_an_inherited_alias_before_writing_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let child = temp.path().join("child");
+    let nested = child.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let parent = temp.path().join("osdk.toml");
+    let base = "[tasks.ci]\nrun = \"echo ci\"\nalias = [\"check\"]\n";
+    let config = child.join("osdk.toml");
+    let original = "extends = \"../osdk.toml\"\n";
+    std::fs::write(&parent, base).unwrap();
+    std::fs::write(&config, original).unwrap();
+    let output = run_isolated_in(
+        temp.path(),
+        &nested,
+        &[
+            "task",
+            "add",
+            "check",
+            "--run",
+            "echo replacement",
+            "--desc",
+            "New",
+        ],
+    );
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("alias `check`") && error.contains("`ci`"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(std::fs::read_to_string(&parent).unwrap(), base);
+    assert!(!nested.join("osdk.toml").exists());
+    let alias = run_isolated_in(temp.path(), &nested, &["task", "deps", "check"]);
+    assert!(alias.status.success(), "{alias:?}");
+    assert_eq!(String::from_utf8_lossy(&alias.stdout).trim_end(), "1. ci");
 }
 
 #[test]

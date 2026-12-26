@@ -407,7 +407,7 @@ pub fn describe_requirements(requirements: &[TrustRequirement]) -> String {
         .map(|requirement| {
             format!(
                 "\n  {} -- {}",
-                requirement.key,
+                crate::config::redact_url_key(&requirement.key),
                 requirement.reason.describe()
             )
         })
@@ -1552,9 +1552,23 @@ mod tests {
 
         // The rendered message names each key and explains it.
         let described = describe_requirements(&found);
-        assert!(described.contains("settings.verify_signatures"));
+        assert!(described.contains("\n  settings.verify_signatures -- "));
         assert!(described.contains(&TrustReason::WeakensVerification.describe()));
         assert!(!described.contains("settings.jobs"));
+    }
+
+    #[test]
+    fn url_keys_are_hidden_only_when_describing_trust_requirements() {
+        let key = "https://user:private-value@example.org/index?token=private-value";
+        let value: toml::Value = toml::from_str(&format!("'{key}' = true")).unwrap();
+        let found = collect_requirements(&value, &[Scope::Deps]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, key);
+        assert!(affects_tool_dispatch(&found[0]));
+        assert_eq!(
+            describe_requirements(&found),
+            format!("\n  <redacted> -- {}", TrustReason::ExecutesCode.describe())
+        );
     }
 
     #[test]

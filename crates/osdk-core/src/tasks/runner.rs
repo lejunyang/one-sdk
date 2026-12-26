@@ -111,6 +111,8 @@ pub struct PlannedTask {
     pub standalone: bool,
     /// Ordered dependency closure, excluding this task.
     pub prerequisites: Vec<String>,
+    /// Whether this task declares a hint. It only affects groups in which
+    /// the target is also scheduled.
     pub has_ordering_constraint: bool,
 }
 
@@ -206,6 +208,47 @@ fn shell_for(def: &TaskDef, set: &TaskSet) -> Result<Vec<String>> {
     Ok(default_shell())
 }
 
+/// Resolve waits while the complete alias map is available. The plan may
+/// omit the winning alias owner, or visit a shadowed declaration last.
+/// Keep the written names too: both the declaration and its effective
+/// targets contribute to the freshness key.
+fn planned_definition(set: &TaskSet, name: &str, def: &TaskDef) -> String {
+    // A later layer may retire an alias even if the original task remains.
+    // Preserve any other aliases that are still owned by this task.
+    let active_alias: Vec<_> = def
+        .alias
+        .iter()
+        .map(String::as_str)
+        .filter(|alias| set.resolve(alias) == Some(name))
+        .collect();
+    let active_alias = (active_alias.len() != def.alias.len()).then_some(active_alias);
+    let resolved_wait_for: Vec<_> = def
+        .wait_for
+        .iter()
+        .filter_map(|name| set.resolve(name))
+        .collect();
+    let resolved_wait_for = (resolved_wait_for != def.wait_for).then_some(resolved_wait_for);
+    if resolved_wait_for.is_none() && active_alias.is_none() {
+        return toml::to_string(def).unwrap_or_default();
+    }
+
+    #[derive(serde::Serialize)]
+    struct Resolved<'a> {
+        #[serde(flatten)]
+        task: &'a TaskDef,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resolved_wait_for: Option<Vec<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_alias: Option<Vec<&'a str>>,
+    }
+    toml::to_string(&Resolved {
+        task: def,
+        active_alias,
+        resolved_wait_for,
+    })
+    .unwrap_or_default()
+}
+
 /// Build the execution plan for `root`.
 ///
 /// Validation happens here, before any process starts: unknown references and
@@ -231,6 +274,7 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
 
     let windows = cfg!(windows);
     let mut order = set.execution_order(root)?;
+    set.apply_wait_for(&mut order);
 
     // Tasks named by a `{ tasks = [...] }` step are not prerequisites, so
     // `execution_order` does not include them -- it only follows `depends`.
@@ -267,10 +311,6 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
             }
         }
     }
-
-    // Ordering hints apply once membership is settled: `wait_for` can only
-    // reorder what `depends` already pulled in.
-    set.apply_wait_for(&mut order);
 
     let mut steps = Vec::new();
     for name in order {
@@ -376,7 +416,7 @@ pub fn plan(set: &TaskSet, root: &str) -> Result<Plan> {
             // Serializing the whole definition is what makes "I edited the
             // command" count as a change; comparing only input files would keep
             // serving a stale result after the task itself was rewritten.
-            definition: toml::to_string(def).unwrap_or_default(),
+            definition: planned_definition(set, &name, def),
             name,
             tools: def.tools.clone(),
             dir: def.dir.clone().or_else(|| set.config.dir.clone()),
@@ -949,12 +989,107 @@ pub fn execute_full(
         state,
         values,
         has_spec,
-        &mut ExecutionMemo::default(),
+        &mut ExecutionMemo {
+            ordered_groups: std::sync::Arc::new(group_orders(plan)),
+            ..ExecutionMemo::default()
+        },
     )
+}
+
+type GroupOrders = BTreeMap<Vec<String>, Vec<String>>;
+
+fn task_groups(task: &PlannedTask) -> impl Iterator<Item = &Vec<String>> {
+    task.commands
+        .iter()
+        .chain(&task.post)
+        .filter_map(|step| match step {
+            PlannedStep::Parallel { tasks } => Some(tasks),
+            _ => None,
+        })
+}
+
+/// Plan is publicly constructible. Recover only the ordering fields not
+/// stored separately on PlannedTask, once per execution with grouped waits.
+/// Commands and prerequisite names are already resolved for this platform.
+fn group_orders(plan: &Plan) -> GroupOrders {
+    let mut ordered = BTreeMap::new();
+    if !plan.steps.iter().any(|task| task.has_ordering_constraint) {
+        return ordered;
+    }
+    let groups: std::collections::BTreeSet<_> = plan.steps.iter().flat_map(task_groups).collect();
+    if groups.is_empty() {
+        return ordered;
+    }
+
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Hints {
+        alias: Vec<String>,
+        active_alias: Option<Vec<String>>,
+        wait_for: Vec<String>,
+        resolved_wait_for: Option<Vec<String>>,
+    }
+    let mut set = TaskSet::default();
+    let mut complete = true;
+    for task in &plan.steps {
+        let Ok(hints) = toml::from_str::<Hints>(&task.definition) else {
+            complete = false;
+            break;
+        };
+        if task.definition.is_empty() || (task.has_ordering_constraint && hints.wait_for.is_empty())
+        {
+            complete = false;
+            break;
+        }
+        for alias in hints.active_alias.unwrap_or(hints.alias) {
+            set.aliases.insert(alias, task.name.clone());
+        }
+        let nested = task_groups(task)
+            .map(|tasks| RunStep::Parallel {
+                tasks: tasks.clone(),
+            })
+            .collect();
+        set.tasks.insert(
+            task.name.clone(),
+            TaskDef {
+                depends: task.prerequisites.clone(),
+                wait_for: hints.resolved_wait_for.unwrap_or(hints.wait_for),
+                run: Some(super::RunSpec::Many(nested)),
+                ..TaskDef::default()
+            },
+        );
+    }
+
+    let by_name: BTreeMap<_, _> = plan.steps.iter().map(|task| (&task.name, task)).collect();
+    for members in groups {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut scope = Vec::new();
+        for member in members {
+            let dependencies = by_name
+                .get(member)
+                .into_iter()
+                .flat_map(|task| &task.prerequisites);
+            for name in dependencies.chain(std::iter::once(member)) {
+                if seen.insert(name) {
+                    scope.push(name.clone());
+                }
+            }
+        }
+        if !complete {
+            // A hand-built plan may have no definition. Keep the supplied
+            // serial order rather than treating its hints as absent.
+            scope.sort_by_key(|name| plan.steps.iter().position(|task| &task.name == name));
+        } else if !set.order_branches(&mut scope) {
+            continue;
+        }
+        ordered.insert(members.clone(), scope);
+    }
+    ordered
 }
 
 #[derive(Clone, Default)]
 struct ExecutionMemo {
+    ordered_groups: std::sync::Arc<GroupOrders>,
     completed: BTreeMap<String, i32>,
     running: std::collections::BTreeSet<String>,
 }
@@ -969,12 +1104,17 @@ fn execute_group(
     state: &mut Option<&mut crate::tasks::freshness::FreshnessState>,
     memo: &mut ExecutionMemo,
 ) -> Result<i32> {
-    let mut ordered_tasks = tasks.to_vec();
-    let has_ordering_constraint = plan.steps.iter().any(|task| task.has_ordering_constraint);
-    if has_ordering_constraint {
-        ordered_tasks.sort_by_key(|name| plan.steps.iter().position(|task| &task.name == name));
+    let orders = std::sync::Arc::clone(&memo.ordered_groups);
+    if let Some(ordered) = orders.get(tasks) {
+        let mut first = 0;
+        for name in ordered {
+            let code = execute_group_task(name, plan, root, spawner, state, memo)?;
+            if first == 0 {
+                first = code;
+            }
+        }
+        return Ok(first);
     }
-    let tasks = &ordered_tasks;
     for name in tasks {
         let task = plan
             .steps
@@ -1009,7 +1149,7 @@ fn execute_group(
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut branches = Vec::new();
-    let mut independent = tasks.len() > 1 && !has_ordering_constraint;
+    let mut independent = tasks.len() > 1;
     for name in tasks {
         let mut names = std::collections::BTreeSet::new();
         reachable(name, plan, memo, &mut names);
@@ -1171,12 +1311,8 @@ fn execute_full_inner(
             continue;
         }
 
-        if !memo.running.insert(task.name.clone()) {
-            return Err(Error::config(format!(
-                "task reference cycle at `{}`",
-                task.name
-            )));
-        }
+        // Each consumer sees a shared failure. A cached result must never
+        // leave the failed prerequisite marked as running for the next one.
         if let Some(code) = memo.completed.get(&task.name).copied() {
             return Ok(vec![TaskOutcome {
                 name: task.name.clone(),
@@ -1184,6 +1320,12 @@ fn execute_full_inner(
                 tolerated_failures: Vec::new(),
                 skipped: false,
             }]);
+        }
+        if !memo.running.insert(task.name.clone()) {
+            return Err(Error::config(format!(
+                "task reference cycle at `{}`",
+                task.name
+            )));
         }
         let inputs = plan.freshness_inputs(task, config_root, values);
         if let Some(state) = state.as_deref() {
@@ -1583,6 +1725,239 @@ run = [{ tasks = ["left", "right"] }]
             spawner.ran,
             ["prepare", "left", "left-post", "right", "nested"]
         );
+    }
+
+    #[test]
+    fn grouped_tasks_honor_wait_for_between_members_and_their_prerequisites() {
+        for members in [
+            r#""build", "format""#,
+            r#""format", "build""#,
+            r#""pipeline""#,
+        ] {
+            let set = set_from(
+                &r#"
+generate = { run = "generate", wait_for = ["format"] }
+format = "format"
+build = { run = "build", depends = ["generate"] }
+pipeline = { run = "pipeline", depends = ["build", "format"] }
+all = { run = [{ tasks = [MEMBERS] }, "after"] }
+"#
+                .replace("MEMBERS", members),
+            );
+            let built = plan(&set, "all").unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            let mut expected = vec!["format", "generate", "build"];
+            if members == r#""pipeline""# {
+                expected.push("pipeline");
+            }
+            expected.push("after");
+            assert_eq!(spawner.ran, expected, "{members}");
+        }
+    }
+
+    #[test]
+    fn wait_for_uses_the_active_alias_even_when_the_previous_owner_is_planned_last() {
+        let set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt"] }
+z = { run = "z", alias = ["fmt"], wait_for = ["a"] }
+waiter = { run = "waiter", wait_for = ["fmt"] }
+direct = { run = "done", depends = ["waiter", "z", "a"] }
+group = { run = [{ tasks = ["waiter", "z", "a"] }, "done"] }
+unselected = { run = [{ tasks = ["waiter", "a"] }, "done"] }
+"#,
+        );
+        assert_eq!(set.resolve("fmt"), Some("z"));
+        let run = |root| {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            spawner.ran
+        };
+        assert_eq!(run("direct"), ["a", "z", "waiter", "done"]);
+        assert_eq!(run("group"), ["a", "z", "waiter", "done"]);
+        assert_eq!(run("unselected"), ["waiter", "a", "done"]);
+    }
+
+    #[test]
+    fn wait_for_does_not_revive_a_shadowed_alias_when_a_real_task_takes_its_name() {
+        let mut set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt", "other"] }
+z = { run = "z", alias = ["fmt"] }
+"#,
+        );
+        set.apply(
+            toml::from_str(
+                r#"
+z = "z"
+fmt = "fmt"
+waiter = { run = "waiter", wait_for = ["fmt", "missing"] }
+group = { run = [{ tasks = ["waiter", "a"] }] }
+included = { run = [{ tasks = ["waiter", "fmt", "a"] }] }
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(set.resolve("fmt"), Some("fmt"));
+        assert_eq!(set.resolve("other"), Some("a"));
+        let run = |set: &TaskSet, name| {
+            let mut spawner = RecordingSpawner::default();
+            execute(&plan(set, name).unwrap(), Path::new("."), &mut spawner).unwrap();
+            spawner.ran
+        };
+        assert_eq!(run(&set, "group"), ["waiter", "a"]);
+        assert_eq!(run(&set, "included"), ["fmt", "waiter", "a"]);
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["fmt".into()];
+        assert_eq!(run(&set, "group"), ["waiter", "a"]);
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["other".into()];
+        assert_eq!(run(&set, "group"), ["a", "waiter"]);
+    }
+
+    #[test]
+    fn wait_for_alias_and_resolved_target_both_affect_freshness() {
+        let temp = tempfile::tempdir().unwrap();
+        write_file(temp.path(), "input", "stable");
+        let mut state = crate::tasks::freshness::FreshnessState::default();
+        let mut set = set_from(
+            r#"
+a = { run = "a", alias = ["fmt"] }
+z = "z"
+waiter = { run = "waiter", wait_for = ["fmt"], sources = ["input"], freshness = "hash" }
+"#,
+        );
+        let mut skipped = |set: &TaskSet| {
+            let built = plan(set, "waiter").unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute_with_freshness(&built, temp.path(), &mut spawner, &mut Some(&mut state))
+                .unwrap()[0]
+                .skipped
+        };
+        assert!(!skipped(&set));
+        assert!(skipped(&set));
+        set.apply(toml::from_str(r#"z = { run = "z", alias = ["fmt"] }"#).unwrap())
+            .unwrap();
+        assert!(!skipped(&set), "alias now resolves to a different task");
+        assert!(skipped(&set));
+        set.tasks.get_mut("waiter").unwrap().wait_for = vec!["z".into()];
+        assert!(!skipped(&set), "the written definition changed");
+    }
+
+    #[test]
+    fn wait_for_orders_the_branch_that_would_first_run_a_shared_child() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["fmt"] }
+format = { run = "format", alias = ["fmt"] }
+build = { run = "build", depends = ["fmt", "prepare"] }
+wrapper = { run = ["start", { tasks = ["prepare"] }, "finish"] }
+outer = { run = [{ tasks = ["wrapper", "build"] }, "outer"] }
+"#,
+        );
+        let built = plan(&set, "outer").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "start", "prepare", "finish", "build", "outer"]
+        );
+    }
+
+    #[test]
+    fn wait_for_prefers_a_scheduled_target_even_if_the_waiter_also_calls_it() {
+        let set = set_from(
+            r#"
+format = { run = "format", alias = ["fmt"] }
+wrapper = { wait_for = ["fmt"], run = ["wrapper", { tasks = ["format"] }] }
+direct = { run = "done", depends = ["wrapper", "format"] }
+group = { run = [{ tasks = ["wrapper", "format"] }, "done"] }
+"#,
+        );
+        for root in ["direct", "group"] {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            assert_eq!(spawner.ran, ["format", "wrapper", "done"], "{root}");
+        }
+    }
+
+    #[test]
+    fn wait_for_can_use_a_shared_target_from_an_independent_branch() {
+        let set = set_from(
+            r#"
+format = "format"
+waiter = { run = "waiter", wait_for = ["format"] }
+late = { run = [{ tasks = ["format"] }, "late"], depends = ["waiter"] }
+early = { run = [{ tasks = ["format"] }, "early"] }
+all = { run = "done", depends = ["waiter", "late", "early"] }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["format", "early", "waiter", "late", "done"]);
+    }
+
+    #[test]
+    fn wait_for_keeps_nested_bodies_and_teardown_in_their_own_branches() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["fmt"] }
+format = { run = "format", alias = ["fmt"] }
+build = { run = "build", depends = ["prepare"] }
+left = { run = ["start-left", { tasks = ["build"] }, "end-left"] }
+right = { run = "start-right", run_post = [{ tasks = ["format"] }, "end-right"] }
+group = { run = [{ tasks = ["left", "right"] }, "done"] }
+direct = { run = "done", depends = ["left", "right"] }
+"#,
+        );
+        for root in ["direct", "group"] {
+            let built = plan(&set, root).unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            assert_eq!(
+                spawner.ran,
+                [
+                    "start-right",
+                    "format",
+                    "end-right",
+                    "start-left",
+                    "prepare",
+                    "build",
+                    "end-left",
+                    "done"
+                ],
+                "{root}"
+            );
+        }
+        let mut preview = set.execution_order("direct").unwrap();
+        set.apply_wait_for(&mut preview);
+        assert_eq!(preview, ["right", "left", "direct"]);
+    }
+
+    #[test]
+    fn grouped_tasks_skip_all_consumers_of_a_failed_waiting_prerequisite() {
+        let set = set_from(
+            r#"
+generate = { run = "generate", wait_for = ["format"], run_post = "cleanup" }
+format = "format"
+build = { run = "build", depends = ["generate"], run_post = "build-post" }
+test = { run = "test", depends = ["generate"] }
+audit = "audit"
+all = { run = [{ tasks = ["build", "test", "format", "audit"] }, "after"], run_post = "all-post" }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        spawner.fail.insert("generate".into(), 23);
+        let outcomes = execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "generate", "cleanup", "audit", "all-post"]
+        );
+        assert_eq!(outcomes.last().unwrap().code, 23);
     }
 
     /// Separator the RecordingSpawner joins argv entries with, so tests can
@@ -2450,6 +2825,44 @@ depends = ["serve", "migrate"]
         );
     }
 
+    #[test]
+    fn wait_for_keeps_shared_dependencies_ahead_of_both_consumers() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", alias = ["prep"], wait_for = ["db", "format", "missing"] }
+left = { run = "left", depends = ["prep"] }
+right = { run = "right", depends = ["prepare"] }
+db = { run = "db", wait_for = ["format"] }
+format = "format"
+ci = { run = "ci", depends = ["left", "right", "db", "format"] }
+"#,
+        );
+        let built = plan(&set, "ci").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "db", "prepare", "left", "right", "ci"]
+        );
+    }
+
+    #[test]
+    fn wait_for_cannot_reverse_a_hard_dependency_even_in_a_cycle() {
+        let set = set_from(
+            r#"
+prepare = { run = "prepare", wait_for = ["ci"] }
+build = { run = "build", depends = ["prepare"] }
+ci = { run = "ci", depends = ["build"] }
+"#,
+        );
+        let built = plan(&set, "ci").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        spawner.fail.insert("prepare".into(), 23);
+        let outcomes = execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["prepare"]);
+        assert_eq!(outcomes.last().unwrap().code, 23);
+    }
+
     /// `depends` still wins on membership: it schedules, `wait_for` only sorts.
     #[test]
     fn depends_schedules_while_wait_for_only_reorders() {
@@ -2469,6 +2882,22 @@ wait_for = ["ghost"]
         // `a` is present because of depends; `ghost` does not exist at all and
         // that is not an error.
         assert_eq!(names, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn wait_for_preserves_constraints_outside_a_cycle() {
+        let set = set_from(
+            r#"
+waiter = { run = "waiter", wait_for = ["second"] }
+first = { run = "first", wait_for = ["second"] }
+second = { run = "second", wait_for = ["first"] }
+all = { run = "all", depends = ["waiter", "first", "second"] }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(spawner.ran, ["first", "second", "waiter", "all"]);
     }
 
     /// Two hints that contradict each other must not hang or refuse to run.

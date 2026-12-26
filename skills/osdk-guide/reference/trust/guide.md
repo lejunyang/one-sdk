@@ -22,5 +22,6 @@ osdk trust prune [--dry-run]
 
 `osdk config list` 遇到未知顶层键或配置段时会警告并忽略。先检查拼写，尤其是
 `[toolz]` 这类近似名称。需要检查信任的命令仍会要求批准未知键和配置段。
+看到 `<redacted>` 时，在配置文件中核对含 `://` 的键，不要将其中的凭据贴进回复。
 
 CLI 与 shim 共用同一份批准。在 macOS 和 Windows 上，新增仅含 Linux 软件包的 `[sys.pkg]` 段后，原有 registry 批准仍可用于启动工具。

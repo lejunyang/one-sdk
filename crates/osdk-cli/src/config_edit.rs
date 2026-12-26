@@ -5,10 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use osdk_core::backend::Ctx;
-use osdk_core::config::PROJECT_CONFIG_NAMES;
-use osdk_core::config::{StructuredToolConfig, ToolConfigValue};
-use osdk_core::tasks::{TaskEntry, TaskSet};
-use serde::{de::IntoDeserializer, Deserialize};
+use osdk_core::config::{Config, StructuredToolConfig, ToolConfigValue, PROJECT_CONFIG_NAMES};
 
 static NEXT_CONFIG_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +21,7 @@ static NEXT_CONFIG_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 /// config file. Creating a local `osdk.toml` instead would shadow the binding
 /// and silently hide every other task, tool and lock it declares.
 pub fn set_project_task(
+    config: &Config,
     name: &str,
     run: &[String],
     description: Option<&str>,
@@ -32,8 +30,10 @@ pub fn set_project_task(
     if run.iter().any(|command| command.trim().is_empty()) {
         anyhow::bail!("task `{name}`: empty command in `--run`");
     }
-    let cwd = std::env::current_dir()?;
-    let path = project_task_config_path(&cwd)?;
+    let path = match &config.project_config_path {
+        Some(path) => path.clone(),
+        None => std::env::current_dir()?.join("osdk.toml"),
+    };
     let mut doc = load_doc(&path)?;
 
     let tasks = doc.entry("tasks").or_insert_with(|| {
@@ -52,8 +52,10 @@ pub fn set_project_task(
     } else {
         toml_edit::Value::Array(run.iter().map(String::as_str).collect())
     };
-    let entry = match tasks.entry(name) {
-        toml_edit::Entry::Vacant(entry) if shorthand => entry.insert(toml_edit::Item::Value(run)),
+    match tasks.entry(name) {
+        toml_edit::Entry::Vacant(entry) if shorthand => {
+            entry.insert(toml_edit::Item::Value(run));
+        }
         entry => {
             let entry = entry.or_insert_with(|| {
                 if inline_tasks {
@@ -93,15 +95,10 @@ pub fn set_project_task(
                 let depends = depends.iter().map(String::as_str).collect();
                 set_task_field(table, "depends", toml_edit::Value::Array(depends));
             }
-            entry
         }
-    };
+    }
 
-    // Validate the edited definition, including fields retained from disk.
-    let value = entry.clone().into_value().expect("task value or table");
-    let task = TaskEntry::deserialize(value.into_deserializer())
-        .with_context(|| format!("{}: task `{name}`", path.display()))?;
-    TaskSet::default().apply([(name.to_owned(), task)].into())?;
+    config.validate_task_edit(&path, &doc.to_string())?;
     save_doc(&path, &doc)?;
     Ok(path)
 }
@@ -115,35 +112,21 @@ fn set_task_field(table: &mut dyn toml_edit::TableLike, key: &str, value: toml_e
     }
 }
 
-/// Resolve the project config a task edit must write to.
-///
-/// External bindings own their config under the osdk config directory, so an
-/// edit there must follow `project::discover` to the binding file instead of
-/// creating a local `osdk.toml` that shadows it. Local and unbound projects
-/// keep the nearest-file walk, creating `osdk.toml` in the cwd when there is
-/// none. This mirrors `set_project_tool`.
-fn project_task_config_path(cwd: &Path) -> Result<PathBuf> {
-    match osdk_core::project::discover(cwd, &osdk_core::dirs::Dirs::resolve()?.config)? {
-        Some(ctx) if ctx.is_external() => Ok(ctx.config_path),
-        _ => Ok(find_project_config(cwd).unwrap_or_else(|| cwd.join("osdk.toml"))),
-    }
-}
-
 /// Remove a task from the nearest project config.
 ///
 /// Returns the path and whether anything was removed, so the caller can tell
 /// "deleted" from "was not there" instead of reporting success either way.
-pub fn remove_project_task(name: &str) -> Result<(PathBuf, bool)> {
-    let cwd = std::env::current_dir()?;
-    let path = match osdk_core::project::discover(&cwd, &osdk_core::dirs::Dirs::resolve()?.config)?
-    {
-        Some(ctx) if ctx.is_external() => ctx.config_path,
-        _ => find_project_config(&cwd)
-            .ok_or_else(|| anyhow::anyhow!("no osdk project config found"))?,
-    };
+pub fn remove_project_task(config: &Config, name: &str) -> Result<(PathBuf, bool)> {
+    let path = config
+        .project_config_path
+        .clone()
+        .context("no osdk project config found")?;
     let mut doc = load_doc(&path)?;
 
-    let Some(tasks) = doc.get_mut("tasks").and_then(toml_edit::Item::as_table_mut) else {
+    let Some(tasks) = doc
+        .get_mut("tasks")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
         return Ok((path, false));
     };
     let removed = tasks.remove(name).is_some();
@@ -153,6 +136,7 @@ pub fn remove_project_task(name: &str) -> Result<(PathBuf, bool)> {
         doc.remove("tasks");
     }
     if removed {
+        config.validate_task_edit(&path, &doc.to_string())?;
         save_doc(&path, &doc)?;
     }
     Ok((path, removed))

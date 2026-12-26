@@ -70,6 +70,10 @@ them. For example, a warning about `[toolz]` suggests checking whether you meant
 sections. The install scope also requires approval for unregistered `settings`
 keys.
 
+A refusal lists each key that needs review and explains why. Warnings and
+refusals show `<redacted>` for keys containing `://` to avoid exposing
+credentials. Check the configuration file for the original key.
+
 ## What the gate covers: command scopes decide
 
 - **Read-only inspection**: `list`, `current`, `where`, `doctor`, `completions`,
