@@ -361,8 +361,8 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
-可用 `osdk doctor --verify --tool npm` 检查独立 npm 的启动脚本。
-如需重建改动过的脚本，按原版本运行 `osdk install --force npm@<版本>`。
+`osdk doctor --verify` 会检查独立安装的 npm 和 pnpm 的启动脚本。
+如需重建脚本，按原工具名和版本重装，例如 `osdk install --force npm@11.5.2`。
 
 如果选中的 Node 没有自带 `corepack`，可用 `npm install -g corepack@<version>` 安装。
 `corepack` shim 会用选中的 Node 运行这个包。切到无版本声明的目录时，shim 可以

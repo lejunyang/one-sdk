@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use crate::backend::{Backend, Ctx, InstallCtx};
 use crate::error::{Error, Result};
 use crate::pipeline::{self, ArchiveKind, InstallPlan, PipelineCtx};
-use crate::platform::Os;
 use crate::source::Source;
 use crate::version::{ToolVersion, VersionInfo};
 
@@ -81,8 +80,7 @@ impl Backend for PnpmBackend {
             offline: ctx.config.settings.offline,
             require_checksums: ctx.config.settings.require_checksums,
         };
-        let install_dir = pipeline::run(&plan, &pctx).await?;
-        write_launchers(&install_dir.join("bin"), ctx.platform.os)?;
+        super::node_launchers::install(&plan, &pctx, write_launchers).await?;
         Ok(())
     }
 
@@ -135,11 +133,14 @@ fn cache_mapping(version: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn launcher_module(bin_dir: &std::path::Path, name: &str) -> Result<(PathBuf, &'static str)> {
+fn launcher_module(bin_dir: &std::path::Path, name: &str) -> Result<PathBuf> {
     for extension in ["mjs", "cjs"] {
         let module = bin_dir.join(format!("{name}.{extension}"));
         if module.is_file() {
-            return Ok((module, extension));
+            // Keep Windows launchers relative to their own directory.
+            #[cfg(windows)]
+            let module = PathBuf::from(format!("%~dp0{name}.{extension}"));
+            return Ok(module);
         }
     }
     Err(Error::other(format!(
@@ -149,27 +150,15 @@ fn launcher_module(bin_dir: &std::path::Path, name: &str) -> Result<(PathBuf, &'
     )))
 }
 
-#[cfg(unix)]
-fn write_launchers(bin_dir: &std::path::Path, _os: Os) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "install")]
+fn write_launchers(
+    root: &std::path::Path,
+    manifest: &mut crate::store::manifest::Manifest,
+) -> Result<()> {
+    let bin = root.join("bin");
     for name in ["pnpm", "pnpx"] {
-        let path = bin_dir.join(name);
-        let (module, _) = launcher_module(bin_dir, name)?;
-        let script = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", module.display());
-        std::fs::write(&path, script).map_err(|error| Error::io(&path, error))?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| Error::io(&path, error))?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_launchers(bin_dir: &std::path::Path, _os: Os) -> Result<()> {
-    for name in ["pnpm", "pnpx"] {
-        let (_, extension) = launcher_module(bin_dir, name)?;
-        let path = bin_dir.join(format!("{name}.cmd"));
-        let script = format!("@echo off\r\nnode \"%~dp0{name}.{extension}\" %*\r\n");
-        std::fs::write(&path, script).map_err(|error| Error::io(&path, error))?;
+        let module = launcher_module(&bin, name)?;
+        super::node_launchers::publish(root, manifest, name, &module)?;
     }
     Ok(())
 }
@@ -229,7 +218,10 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::fs::write(bin.join(format!("pnpm.{extension}")), b"module").unwrap();
             std::fs::write(bin.join(format!("pnpx.{extension}")), b"module").unwrap();
-            write_launchers(&bin, Os::Linux).unwrap();
+            let mut manifest = crate::store::manifest::Manifest::new("pnpm", "1", "copy");
+            write_launchers(temporary.path(), &mut manifest).unwrap();
+            assert_eq!(manifest.files.len(), 2);
+            assert!(manifest.verify(temporary.path()).unwrap().is_empty());
             #[cfg(unix)]
             {
                 let pnpm = std::fs::read_to_string(bin.join("pnpm")).unwrap();

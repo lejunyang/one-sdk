@@ -334,6 +334,11 @@ async fn standalone_npm_launchers_leave_shared_files_intact() {
     check_launchers("npm", [("npm", "npm-cli.js"), ("npx", "npx-cli.js")]).await;
 }
 
+#[tokio::test]
+async fn standalone_pnpm_launchers_leave_shared_files_intact() {
+    check_launchers("pnpm", [("pnpm", "pnpm.mjs"), ("pnpx", "pnpx.mjs")]).await;
+}
+
 async fn check_launchers(tool: &str, commands: [(&str, &str); 2]) {
     use crate::store::link::LinkMode;
     use crate::store::manifest::Manifest;
