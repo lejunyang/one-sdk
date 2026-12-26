@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use crate::backend::{Backend, Ctx, InstallCtx};
 use crate::error::{Error, Result};
 use crate::pipeline::{self, ArchiveKind, InstallPlan, PipelineCtx};
-use crate::platform::Os;
 use crate::source::Source;
 use crate::version::{ToolVersion, VersionInfo};
 
@@ -119,18 +118,7 @@ impl Backend for YarnBackend {
             offline: ctx.config.settings.offline,
             require_checksums: ctx.config.settings.require_checksums,
         };
-        let install_dir = pipeline::run(&plan, &pctx).await?;
-
-        // Generate node launchers pointing at the extracted CLI entry. Both
-        // `yarn` (classic) and `@yarnpkg/cli-dist` (berry) ship `bin/yarn.js`.
-        let entry = if install_dir.join("bin/yarn.js").is_file() {
-            install_dir.join("bin/yarn.js")
-        } else {
-            install_dir.join("lib/cli.js")
-        };
-        let bin_dir = install_dir.join("bin");
-        crate::dirs::create_dir_all(&bin_dir)?;
-        write_launcher(&bin_dir, &entry, ctx.platform.os)?;
+        super::node_launchers::install(&plan, &pctx, write_launchers).await?;
         Ok(())
     }
 
@@ -181,24 +169,23 @@ fn yarn_major(version: &str) -> u64 {
         .unwrap_or(1)
 }
 
-#[cfg(unix)]
-fn write_launcher(bin_dir: &std::path::Path, js: &std::path::Path, _os: Os) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+#[cfg(feature = "install")]
+fn write_launchers(
+    root: &std::path::Path,
+    manifest: &mut crate::store::manifest::Manifest,
+) -> Result<()> {
+    let entry = if root.join("bin/yarn.js").is_file() {
+        root.join("bin/yarn.js")
+    } else if root.join("lib/cli.js").is_file() {
+        root.join("lib/cli.js")
+    } else {
+        return Err(Error::other(format!(
+            "yarn {} archive is missing both bin/yarn.js and lib/cli.js",
+            manifest.version
+        )));
+    };
     for name in ["yarn", "yarnpkg"] {
-        let p = bin_dir.join(name);
-        let script = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", js.display());
-        std::fs::write(&p, script).map_err(|e| Error::io(&p, e))?;
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn write_launcher(bin_dir: &std::path::Path, js: &std::path::Path, _os: Os) -> Result<()> {
-    for name in ["yarn", "yarnpkg"] {
-        let p = bin_dir.join(format!("{name}.cmd"));
-        let script = format!("@echo off\r\nnode \"{}\" %*\r\n", js.display());
-        std::fs::write(&p, script).map_err(|e| Error::io(&p, e))?;
+        super::node_launchers::publish(root, manifest, name, &entry)?;
     }
     Ok(())
 }
@@ -206,6 +193,39 @@ fn write_launcher(bin_dir: &std::path::Path, js: &std::path::Path, _os: Os) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_entry_does_not_replace_an_archived_launcher() {
+        let temporary = tempfile::tempdir().unwrap();
+        let bin = temporary.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let file = bin.join(if cfg!(windows) { "yarn.cmd" } else { "yarn" });
+        std::fs::write(&file, b"original").unwrap();
+        let mut manifest = crate::store::manifest::Manifest::new("yarn", "1", "copy");
+        assert!(write_launchers(temporary.path(), &mut manifest).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"original");
+        assert!(manifest.files.is_empty());
+    }
+
+    #[test]
+    fn launchers_support_the_legacy_lib_entry_without_a_bin_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        std::fs::create_dir(root.join("lib")).unwrap();
+        let entry = root.join("lib/cli.js");
+        std::fs::write(&entry, b"module").unwrap();
+        let mut manifest = crate::store::manifest::Manifest::new("yarn", "1", "copy");
+        write_launchers(root, &mut manifest).unwrap();
+        assert_eq!(manifest.files.len(), 2);
+        assert!(manifest.verify(root).unwrap().is_empty());
+        let suffix = if cfg!(windows) { ".cmd" } else { "" };
+        for command in ["yarn", "yarnpkg"] {
+            let file = root.join(format!("bin/{command}{suffix}"));
+            assert!(std::fs::read_to_string(file)
+                .unwrap()
+                .contains(entry.to_str().unwrap()));
+        }
+    }
 
     #[test]
     fn routes_classic_vs_berry_to_npm_package() {

@@ -408,7 +408,7 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
-Use `osdk doctor --verify` to check standalone npm and pnpm launchers.
+Use `osdk doctor --verify` to check standalone npm, pnpm, and Yarn launchers.
 To rebuild one, run `osdk install --force` with the manager and version,
 for example `osdk install --force npm@11.5.2`.
 

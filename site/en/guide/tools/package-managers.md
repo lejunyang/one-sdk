@@ -61,7 +61,7 @@ project discovery and falls back to `latest`. This also applies to explicit tool
 lists. Manager bins precede the managed Node bin, so they do not depend on a
 user-global Node.
 
-New standalone npm and pnpm installs record the generated launchers for
+New standalone npm, pnpm, and Yarn installs record the generated launchers for
 `osdk doctor --verify`. Reusing an existing install leaves its launchers
 alone. If a launcher was changed or an older install lacks that record,
 rebuild the selected version with `osdk install --force npm@11.5.2`,

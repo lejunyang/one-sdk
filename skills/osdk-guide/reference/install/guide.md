@@ -30,7 +30,7 @@ osdk install --include-lazy        # 连同 lazy 工具一起安装
 原始 npm、未激活 shell 时也默认使用 `data/global/npm`。升级后可用 `reshim`
 补齐已有版本；这不会迁移旧包，也不改用户 `.npmrc`。
 
-独立安装的 npm 和 pnpm 会登记生成的启动脚本。复用旧安装时不会重写脚本或补登记，
+独立安装的 npm、pnpm 和 Yarn 会登记生成的启动脚本。复用旧安装时不会重写脚本或补登记，
 可用 `osdk doctor --verify --tool npm` 等命令检查，确认需要修复后按原工具名和版本 `install --force`。
 
 下载在单条带名称的进度行更新，并发下载各占一行；未知总大小时显示已下载字节，

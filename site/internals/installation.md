@@ -47,9 +47,10 @@ lock upsert 放进同一个项目元数据事务；lock 失败会恢复配置，
 6. 校验计划提供或缓存持久化的 checksum；有 attestation 时验证证明及其认证 digest。`require_checksums=true` 且两者都没有时失败。
 7. 解包到 cache 下的 scratch 目录，并验证可选 subdirectory 不绝对、不含 `..`、不含平台前缀且仍位于 scratch 内。
 8. 将文件 ingest 到 BLAKE3 CAS，再按配置用 reflink、hardlink 或 copy 物化安装树。
-   独立安装的 npm 和 pnpm 在各自版本的安装锁内生成启动脚本，用独立文件替换同名目录项，
-   保留共享文件的内容和权限。新清单只调整启动脚本对应的记录。
-   生成失败时不写完成标记。
+   独立安装的 npm、pnpm 和 Yarn 在各自版本的安装锁内生成启动脚本。
+   安装器用独立文件替换同名启动脚本，保留共享文件的内容和权限，只调整新清单中对应的记录。
+   Yarn 使用 `bin/yarn.js` 或旧版的 `lib/cli.js`，缺少这两个入口时拒绝安装。
+   启动脚本生成失败时不写完成标记。
 9. 写 `.osdk-artifact.json`。固定工具将回执的字节摘要写入安装清单，最后才写 `.osdk-complete`。
 
 物化前检查选中目录的根层，拒绝与回执、清单或完成标记同名的归档项。动态归档还要为

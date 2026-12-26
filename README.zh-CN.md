@@ -361,7 +361,7 @@ osdk install pnpm@9
 osdk install yarn@4
 ```
 
-`osdk doctor --verify` 会检查独立安装的 npm 和 pnpm 的启动脚本。
+`osdk doctor --verify` 会检查独立安装的 npm、pnpm 和 Yarn 的启动脚本。
 如需重建脚本，按原工具名和版本重装，例如 `osdk install --force npm@11.5.2`。
 
 如果选中的 Node 没有自带 `corepack`，可用 `npm install -g corepack@<version>` 安装。
