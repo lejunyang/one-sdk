@@ -167,13 +167,22 @@ mod tests {
             std::fs::create_dir_all(object.parent().unwrap()).unwrap();
             std::fs::write(&object, b"payload").unwrap();
             let link = temp.path().join(format!("tool-{index}"));
-            match std::os::windows::fs::symlink_file(&object, &link) {
+            match store.materialize_object(&hash, &link, crate::store::link::LinkMode::Symlink) {
                 Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(1314) => return, // No symlink privilege.
-                Err(e) => panic!("{e}"),
+                // Only the first link can establish that this account lacks
+                // symlink privilege. A failure on a later long path must fail.
+                Err(crate::error::Error::Io { path, source })
+                    if index == 0 && path == link && source.raw_os_error() == Some(1314) =>
+                {
+                    return;
+                }
+                Err(e) => panic!("could not materialize case {index}: {e}"),
             }
+            assert_eq!(std::fs::read(&link).unwrap(), b"payload");
             let file = store.open_linked_object(&link, &hash).unwrap().unwrap();
             assert_eq!(std::io::read_to_string(file).unwrap(), "payload");
+            let other = blake3::hash(b"other").to_hex().to_string();
+            assert!(store.open_linked_object(&link, &other).unwrap().is_none());
         }
     }
 }

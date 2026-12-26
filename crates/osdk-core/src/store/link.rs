@@ -238,7 +238,39 @@ fn symlink_file(src: &Path, dst: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn symlink_file(src: &Path, dst: &Path) -> Result<()> {
-    std::os::windows::fs::symlink_file(src, dst).map_err(|e| Error::io(dst, e))
+    let target = windows_symlink_target(src).map_err(|e| Error::io(src, e))?;
+    std::os::windows::fs::symlink_file(target, dst).map_err(|e| Error::io(dst, e))
+}
+
+// Rust passes the target to CreateSymbolicLinkW verbatim. Normalize separators
+// before adding an extended prefix, without resolving any links in the store.
+#[cfg(windows)]
+fn windows_symlink_target(src: &Path) -> std::io::Result<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Foundation::MAX_PATH;
+
+    // A relative target is interpreted from the link's parent.
+    if !src.is_absolute() {
+        return Ok(src.to_owned());
+    }
+    let target = std::path::absolute(src)?;
+    let Some(Component::Prefix(prefix)) = target.components().next() else {
+        return Ok(target);
+    };
+    let (start, skip) = match prefix.kind() {
+        Prefix::Disk(_) => (r"\\?\", 0),
+        Prefix::UNC(..) => (r"\\?\UNC\", 2),
+        _ => return Ok(target),
+    };
+    let wide: Vec<_> = target.as_os_str().encode_wide().collect();
+    if wide.len() < MAX_PATH as usize {
+        return Ok(target);
+    }
+    let mut extended = OsString::from(start);
+    extended.push(OsString::from_wide(&wide[skip..]));
+    Ok(extended.into())
 }
 
 #[cfg(test)]
@@ -283,6 +315,32 @@ mod tests {
         let used = materialize(&src, &dst, LinkMode::Copy).unwrap();
         assert_eq!(used, LinkMode::Copy);
         assert_eq!(std::fs::read(&dst).unwrap(), b"data");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_symlink_targets_are_native_before_creation() {
+        for (input, expected) in [
+            ("C:/store/file", r"C:\store\file"),
+            (r"..\file", r"..\file"),
+            (r"\\?\C:\store\file", r"\\?\C:\store\file"),
+        ] {
+            assert_eq!(
+                windows_symlink_target(Path::new(input))
+                    .unwrap()
+                    .as_os_str(),
+                expected
+            );
+        }
+        let tail = "path/".repeat(60) + "file";
+        for (base, expected) in [
+            ("C:/", r"\\?\C:\"),
+            ("//server/share/", r"\\?\UNC\server\share\"),
+        ] {
+            let target = windows_symlink_target(Path::new(&format!("{base}{tail}"))).unwrap();
+            let expected = format!("{expected}{}", tail.replace('/', r"\"));
+            assert_eq!(target.as_os_str(), std::ffi::OsStr::new(&expected));
+        }
     }
 
     #[cfg(windows)]
