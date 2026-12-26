@@ -14840,6 +14840,30 @@ fn deps_without_a_declaration_reports_candidates_without_installing() {
 }
 
 #[test]
+fn deps_compares_same_root_manifests_before_suggesting_a_provider() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname='demo'\n").unwrap();
+    std::fs::write(root.join("requirements.txt"), "").unwrap();
+    for locked in [false, true] {
+        if locked {
+            std::fs::write(root.join("uv.lock"), "").unwrap();
+        }
+        let out = run_isolated(root, &["deps", "--list"]);
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("candidates: pip-requirements"), "{text}");
+        assert!(text.contains("candidates: uv"), "{text}");
+        assert!(!text.contains("[deps.pip-requirements]"), "{text}");
+        assert_eq!(
+            text.matches("[deps.uv]").count(),
+            usize::from(locked),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn deps_lists_disabled_candidates_without_recommending_them() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -14853,6 +14877,7 @@ fn deps_lists_disabled_candidates_without_recommending_them() {
         let text = String::from_utf8(out.stdout).unwrap();
         assert!(text.contains("bun, npm, pnpm, yarn"), "{text}");
         assert!(text.contains("deps.disable"), "{text}");
+        assert!(!text.contains("no `[deps]` section"), "{text}");
         assert!(!text.contains("[deps.pnpm]"), "{text}");
         assert!(text.contains("[deps.go]"), "{text}");
     }

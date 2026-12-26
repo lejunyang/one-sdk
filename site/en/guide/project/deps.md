@@ -73,6 +73,10 @@ The report suggests a configuration only for an unambiguous owner. In a Node pro
 `packageManager` declaration or a single native lockfile can establish ownership. An invalid declaration,
 ambiguous ownership or conflicting locks prompt a manual check and still exit successfully.
 Providers disabled by `deps.disable` stay in the candidate list without an enablement suggestion.
+If a directory has both `pyproject.toml` and `requirements.txt`, the report lists both.
+It suggests only `[deps.uv]` when `uv.lock` exists and leaves the choice open otherwise.
+Suggestions apply to the directory of the listed manifest. If you configure a subproject
+from a parent directory, include its path in `[deps].roots`.
 After enabling the provider, use `osdk deps --dry-run --explain` to check the plan.
 
 ## Supported providers

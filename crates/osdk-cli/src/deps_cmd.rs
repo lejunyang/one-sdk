@@ -2826,19 +2826,38 @@ fn report_undeclared(cwd: &Path, disabled: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    println!("no `[deps]` section; found manifests osdk could manage:");
+    if disabled.is_empty() {
+        println!("no `[deps]` section; found manifests osdk could manage:");
+    } else {
+        println!("no deps providers enabled; found manifests osdk could manage:");
+    }
     for (manifest, projects) in by_manifest {
         let providers: Vec<_> = projects.iter().map(|project| &*project.provider).collect();
         println!("  {}", manifest.display());
         println!("    candidates: {}", providers.join(", "));
-        let suggestion = match projects.as_slice() {
+        // Ownership spans all manifests of the ecosystem at this root. A
+        // requirements.txt next to pyproject.toml is not an independent root.
+        let peers: Vec<_> = detected
+            .iter()
+            .filter(|p| p.root == projects[0].root && p.ecosystem == projects[0].ecosystem)
+            .collect();
+        let suggestion = match peers.as_slice() {
             [first, ..] if first.ecosystem == deps::Ecosystem::Node => {
-                deps::node::suggested_provider(&projects)
+                deps::node::suggested_provider(&peers)
             }
             [only] => Some(&*only.provider),
-            _ => None,
+            _ => {
+                let mut locked = peers.iter().filter(|p| p.native_lock.is_some());
+                match (locked.next(), locked.next()) {
+                    (Some(owner), None) => Some(&*owner.provider),
+                    _ => None,
+                }
+            }
         };
         if let Some(provider) = suggestion {
+            if !providers.contains(&provider) {
+                continue;
+            }
             if disabled.iter().any(|id| id == provider) {
                 println!(
                     "    {}",

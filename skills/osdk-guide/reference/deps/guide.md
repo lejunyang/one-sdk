@@ -5,6 +5,8 @@
 
 没有 `[deps]` 时只列清单和候选，能确认唯一提供者时才建议配置。Node 项目需有精确的
 `packageManager` 声明或唯一的原生锁文件。声明无效或锁有冲突时提示核对，仍成功退出。
+同目录有 `pyproject.toml` 和 `requirements.txt` 时，有 `uv.lock` 只建议 uv，无锁时不作建议。
+建议适用于清单所在目录。上层配置需将子项目目录列入 `[deps].roots`。
 被 `deps.disable` 禁用的提供者仍列为候选，不建议启用。启用提供者后再用
 `osdk deps --dry-run --explain` 验证计划。
 

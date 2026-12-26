@@ -68,6 +68,9 @@ no `[deps]` section; found manifests osdk could manage:
 只在能确定唯一提供者时才给配置建议。Node 项目可凭精确版本声明或唯一的原生锁文件确认归属。
 声明无效、归属不明或锁文件冲突时，命令提示核对清单和锁文件，仍成功退出。
 被 `deps.disable` 禁用的提供者仍在候选列表中，报告不会建议启用它。
+同一目录有 `pyproject.toml` 和 `requirements.txt` 时，两份清单都会列出。
+有 `uv.lock` 时只建议 `[deps.uv]`，无锁时请自行选择。
+建议适用于所列清单的目录。若在上层配置启用子项目，请把子目录列入 `[deps].roots`。
 启用提供者后，用 `osdk deps --dry-run --explain` 检查实际计划。
 
 ## 支持的 provider
