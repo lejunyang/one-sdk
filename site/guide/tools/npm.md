@@ -294,7 +294,7 @@ osdk reshim
 
 普通 `where` 按显式/当前配置作用域解析，没有作用域信号时保留 isolated-first 兼容行为；
 在该作用域内，两条命令都会选择配置精确匹配的安装身份。普通 `uninstall` 只删除该隔离
-身份，`--global` 则操作匹配的用户级身份；同一包版本的其他身份仍然保留。加入真实项目的
+身份，不改用户级的选择和命令；只有全局安装时它会报错，提示加 `--global`。`--global` 则操作匹配的用户级身份；同一包版本的其他身份仍然保留。加入真实项目的
 包仍由项目及其包管理器所有。激活命令来自筛选 generation，其中的 launcher
 指向 `node_modules/<package>` 下已配置包通过校验的声明文件。
 `osdk list-remote npm:prettier [FILTER]` 可列出 Registry 中的稳定版本。

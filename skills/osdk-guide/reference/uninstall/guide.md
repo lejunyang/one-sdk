@@ -28,6 +28,8 @@ osdk uninstall node@20.11.1
 osdk uninstall -g npm:prettier@3
 ```
 
+`npm:` 工具不带 `-g` 时只删除隔离安装，用户级的选择和命令不变；只有全局安装时会报错。
+
 删除前确认请求解析到了预期身份。脚本核对 Rust 卸载目标时，应在 `where` 和
 `uninstall` 中都使用实际工具链名，不要用 `rust@latest` 代替。仍被项目 lock/config
 引用的工具以后执行 `install` 可能再次被物化。

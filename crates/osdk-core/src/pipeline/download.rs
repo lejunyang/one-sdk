@@ -740,6 +740,22 @@ mod tests {
     // timeout were absent the read would hang, the outer guard would elapse, and
     // `outcome` would be `Err`, failing the test. The server thread is detached
     // (never joined) precisely because it is meant to stay blocked.
+    #[test]
+    fn a_definite_refusal_is_not_retried() {
+        use crate::error::NetworkErrorKind;
+        let transient = |kind| {
+            is_transient(&Error::Network {
+                kind,
+                url: "https://example.test/archive".into(),
+                status: None,
+            })
+        };
+        assert!(transient(NetworkErrorKind::Connect));
+        assert!(transient(NetworkErrorKind::Timeout));
+        assert!(!transient(NetworkErrorKind::Refused));
+        assert!(!transient(NetworkErrorKind::Forbidden));
+    }
+
     #[tokio::test]
     async fn read_timeout_fails_a_stalled_stream_instead_of_hanging() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

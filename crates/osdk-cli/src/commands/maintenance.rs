@@ -982,7 +982,8 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
             println!("{}", toml::to_string_pretty(def).unwrap_or_default());
         }
         TaskCommand::Deps { task } => {
-            let order = set.execution_order(&task)?;
+            let mut order = set.execution_order(&task)?;
+            set.apply_wait_for(&mut order);
             for (index, name) in order.iter().enumerate() {
                 println!("{}. {name}", index + 1);
             }
@@ -1027,7 +1028,9 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
                         "vi".to_string()
                     }
                 });
-            let status = std::process::Command::new(&editor)
+            let (program, arguments) = editor_command(&editor);
+            let status = std::process::Command::new(program)
+                .args(arguments)
                 .arg(&path)
                 .status()
                 .map_err(|error| anyhow!("cannot launch `{editor}`: {error}"))?;
@@ -1037,6 +1040,54 @@ pub fn task(app: &mut App, command: crate::cli::TaskCommand) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `$EDITOR` may carry arguments (`code --wait`), with quotes around a part
+/// that has spaces. A value that is itself a file is a plain, unquoted path.
+fn editor_command(editor: &str) -> (String, Vec<String>) {
+    if std::path::Path::new(editor).is_file() {
+        return (editor.to_string(), Vec::new());
+    }
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for character in editor.chars() {
+        match quote {
+            Some(open) if character == open => quote = None,
+            None if matches!(character, '"' | '\'') => {
+                quote = Some(character);
+                word.get_or_insert_default();
+            }
+            None if character.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(character),
+        }
+    }
+    words.extend(word);
+    let mut words = words.into_iter();
+    (
+        words.next().unwrap_or_else(|| editor.to_string()),
+        words.collect(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn an_editor_may_carry_arguments_and_spaces() {
+    let split = |editor: &str| {
+        let (program, arguments) = editor_command(editor);
+        [vec![program], arguments].concat()
+    };
+    assert_eq!(split("vi"), ["vi"]);
+    assert_eq!(split("code  --wait"), ["code", "--wait"]);
+    assert_eq!(
+        split(r#""C:\Program Files\Editor\ed.exe" -n 'two words' """#),
+        [r"C:\Program Files\Editor\ed.exe", "-n", "two words", ""]
+    );
+    let temporary = tempfile::tempdir().unwrap();
+    let program = temporary.path().join("my editor");
+    std::fs::write(&program, "").unwrap();
+    let program = program.to_string_lossy().into_owned();
+    assert_eq!(split(&program), std::slice::from_ref(&program));
 }
 
 pub async fn cache(app: &App, command: crate::cli::CacheCommand) -> Result<()> {

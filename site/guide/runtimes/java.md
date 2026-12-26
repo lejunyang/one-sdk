@@ -68,6 +68,9 @@ Maven 与 Kotlin 的上游没有同类的可机读索引，仍是固定集合：
 source URL；Gradle 会逐源读取 index，并把 index 中的绝对 distribution URL 重映射到
 每个排序 source，因此 index 可读但该源缺少目标 zip 时仍会回退。
 
+这三个工具都需要 JDK。项目没有选定 Java、你也没有自己设置 `JAVA_HOME` 时，osdk 用已安装的
+最新 JDK；同时装有 JRE 时不会选它，只装了 JRE 才用 JRE。
+
 ::: tip 与 Gradle Wrapper 的关系
 项目里已有 `gradle/wrapper/gradle-wrapper.properties` 时，**wrapper 仍是权威来源** ——
 它的 `distributionSha256Sum` 是比版本 pin 更强的保障。osdk 的 gradle pin 适用于没有

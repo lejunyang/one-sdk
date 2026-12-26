@@ -12,7 +12,8 @@ osdk exec --tool zig -- zig version
 放在一起，因此每次安装都经过校验、也可被锁定。Zig 的 GitHub release 只提供源码和
 bootstrap 归档，所以通用 `github:` backend 无法安装它。index 中虽然写的是绝对
 tarball URL，osdk 仍会按相对发布路径把它重映射到每个排序 source；镜像 index 正常但
-目标归档缺失、损坏或无法解包时会继续后备源。
+目标归档缺失、损坏或无法解包时会继续后备源。镜像的 index 只列出某个版本的部分平台时，
+缺少的平台由后面 source 的 index 补上。
 
 `master` 是滚动 nightly 而非发布版本，按预发布处理：`zig@latest` 只会选中带 tag 的
 版本；需要 nightly 时在允许预发布的[策略](../tools/github-releases)下显式执行

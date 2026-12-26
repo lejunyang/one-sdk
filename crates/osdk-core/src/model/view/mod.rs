@@ -293,6 +293,11 @@ impl ViewStore {
         self.models.link_mode
     }
 
+    /// Why a model of a view could not be rendered: its snapshot cannot be read.
+    pub fn unavailable(&self, name: &str) -> Option<Error> {
+        self.models.current(name).err()
+    }
+
     /// Whether a model has a current snapshot pulled locally.
     pub fn model_exists(&self, name: &str) -> Result<bool> {
         match self.models.current(name) {

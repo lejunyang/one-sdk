@@ -135,12 +135,21 @@ fn generate_shims_for_global_bins(
 }
 
 pub(crate) fn reconcile_managed_shims(app: &App) -> Result<()> {
-    let owners = installed_shim_owners(app)?;
-    let expected = owners
-        .iter()
-        .filter(|(name, owner_ids)| !is_real_shim_conflict(name, owner_ids))
-        .map(|(name, _)| name.clone())
-        .collect::<std::collections::BTreeSet<_>>();
+    let mut expected = std::collections::BTreeSet::new();
+    let mut expect = |app: &App| -> Result<()> {
+        let owners = installed_shim_owners(app)?;
+        let kept = owners
+            .iter()
+            .filter(|(name, owner_ids)| !is_real_shim_conflict(name, owner_ids));
+        expected.extend(kept.map(|(name, _)| name.clone()));
+        Ok(())
+    };
+    expect(app)?;
+    // The directory serves every project: what this one selects or excludes
+    // must not take away a command that is available outside it.
+    if app.ctx.config.project_config_path.is_some() {
+        expect(&user_level_app(app)?)?;
+    }
     let shims = app.ctx.dirs.shims();
     let read_dir = match std::fs::read_dir(&shims) {
         Ok(read_dir) => read_dir,

@@ -376,6 +376,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     );
     m.insert("msg.uninstalled", ("uninstalled {tool}", "已卸载 {tool}"));
     m.insert(
+        "err.view_members_missing",
+        (
+            "{count} model(s) could not be restored to their view; pull or import them again, then rebuild",
+            "有 {count} 个模型没能恢复到视图里；重新拉取或导入后再重建",
+        ),
+    );
+    m.insert(
         "msg.model_env_enabled",
         (
             "enabled global {provider} model environment{mode}",
@@ -721,6 +728,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "osdk: {dir}: not installed: {tools}; the other tools are active. Run `osdk install` to install them",
             "osdk：{dir}：未安装 {tools}；其余工具已激活。运行 `osdk install` 安装",
+        ),
+    );
+    m.insert(
+        "warn.lock_archive_other_arch",
+        (
+            "{tool}: only its {host} archive is known here, so {platform} is locked to the version without an archive",
+            "{tool}：这里只有它的 {host} 归档，{platform} 只锁定版本，不记录归档",
         ),
     );
     m.insert(
@@ -2132,6 +2146,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "specify an exact version to uninstall (got `{spec}`)",
             "请指定要卸载的确切版本（收到 `{spec}`）",
+        ),
+    );
+    m.insert(
+        "err.npm_installed_globally",
+        (
+            "{tool} has no isolated installation; pass --global to remove the global one",
+            "{tool} 没有隔离安装；要删除全局安装请加 --global",
         ),
     );
     m.insert(

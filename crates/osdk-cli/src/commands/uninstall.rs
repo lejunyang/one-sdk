@@ -70,10 +70,23 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
             requested_spec_literal(&tool).is_some(),
         )?)
     } else if let Some(npm) = npm_backend.as_ref() {
-        let hint = npm_scope_hint(&req, false);
+        // Without --global only isolated installs are eligible, whatever the
+        // user-level configuration selects for the same package.
+        let mut hint = npm_scope_hint(&req, false);
+        hint.options.insert(
+            osdk_core::npm_tools::LOCKED_NPM_SCOPE_OPTION.into(),
+            osdk_core::npm_tools::ToolScope::Project.as_str().into(),
+        );
         let installed = npm.list_installed_identities_for(&app.ctx, &hint)?;
+        if installed.is_empty()
+            && !npm
+                .list_installed_identities_for(&app.ctx, &npm_scope_hint(&req, true))?
+                .is_empty()
+        {
+            anyhow::bail!(t!("err.npm_installed_globally", tool = req.backend));
+        }
         let spec = match &req.spec {
-            VersionSpec::Exact(_) | VersionSpec::Prefix(_) => &req.spec,
+            VersionSpec::Exact(_) | VersionSpec::Pinned(_) | VersionSpec::Prefix(_) => &req.spec,
             other => return Err(anyhow!(t!("err.specify_exact", spec = other))),
         };
         Some(select_installed_npm_identity(
@@ -191,7 +204,8 @@ pub async fn uninstall(app: &App, tool: String, global: bool) -> Result<()> {
     if tv.options.is_empty() {
         tv.options = req.options.clone();
     }
-    let global_selections = if !global && req.backend.contains(':') {
+    // An isolated npm install never backs a user-level selection.
+    let global_selections = if !global && req.backend.contains(':') && npm_backend.is_none() {
         matching_global_selections(app, &req, &version)?
     } else {
         Vec::new()
@@ -449,7 +463,7 @@ pub(crate) fn select_installed_version(
     spec: &VersionSpec,
     installed: Vec<String>,
 ) -> Result<String> {
-    if let VersionSpec::Exact(version) = spec {
+    if let VersionSpec::Exact(version) | VersionSpec::Pinned(version) = spec {
         if installed.iter().any(|candidate| candidate == version) {
             return Ok(version.clone());
         }
@@ -1059,10 +1073,25 @@ pub(crate) fn global_npm_uninstall_lock_entry(
 
 pub(crate) fn refreshed_global_npm_app(app: &App) -> Result<App> {
     let cwd = std::env::current_dir()?;
+    with_config(
+        app,
+        osdk_core::config::Config::load(&app.ctx.dirs.user_config_file(), &cwd)?,
+    )
+}
+
+/// The same installation as seen from outside any project.
+pub(crate) fn user_level_app(app: &App) -> Result<App> {
+    with_config(
+        app,
+        osdk_core::config::Config::load_user(&app.ctx.dirs.user_config_file())?,
+    )
+}
+
+fn with_config(app: &App, config: osdk_core::config::Config) -> Result<App> {
     let ctx = osdk_core::backend::Ctx {
         dirs: app.ctx.dirs.clone(),
         platform: app.ctx.platform,
-        config: osdk_core::config::Config::load(&app.ctx.dirs.user_config_file(), &cwd)?,
+        config,
         client: app.ctx.client.clone(),
         cas: app.ctx.cas.clone(),
         show_progress: app.ctx.show_progress,

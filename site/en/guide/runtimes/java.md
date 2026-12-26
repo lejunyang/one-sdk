@@ -81,6 +81,10 @@ ranked effective source URLs. Gradle tries each source index and rebases the
 index's absolute distribution URL across all ranked download roots, so a source
 with a readable index but a missing target zip can still fall through.
 
+All three need a JDK. When the project selects no Java and you have not set
+`JAVA_HOME` yourself, osdk uses the newest installed JDK. An installed JRE is
+passed over and serves only when there is no JDK.
+
 ::: tip Relationship to the Gradle wrapper
 When a project has `gradle/wrapper/gradle-wrapper.properties`, **the wrapper
 remains authoritative** -- its `distributionSha256Sum` is a stronger guarantee

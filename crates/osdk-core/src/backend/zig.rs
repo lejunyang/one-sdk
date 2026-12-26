@@ -14,7 +14,7 @@
 //! versions. Zig's GitHub releases carry only source and bootstrap archives, so
 //! the generic `github:` backend cannot install it.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -67,10 +67,23 @@ impl ZigBackend {
         index: BTreeMap<String, IndexEntry>,
     ) {
         // Sources are ranked best-first. Preserve the first definition of a
-        // version, while admitting releases absent from a healthy but stale
-        // mirror index.
-        for (version, entry) in index {
-            combined.entry(version).or_insert(entry);
+        // version on each platform, while admitting what is absent from a
+        // healthy but stale or partial mirror index.
+        for (name, entry) in index {
+            match combined.entry(name) {
+                Entry::Vacant(slot) => {
+                    slot.insert(entry);
+                }
+                // Two `master` entries may be different nightlies, whose
+                // builds must not end up under one version.
+                Entry::Occupied(mut slot) if slot.get().version == entry.version => {
+                    let platforms = &mut slot.get_mut().platforms;
+                    for (platform, value) in entry.platforms {
+                        platforms.entry(platform).or_insert(value);
+                    }
+                }
+                Entry::Occupied(_) => {}
+            }
         }
     }
 
@@ -533,6 +546,27 @@ mod tests {
             PlatformValue::Other(_) => unreachable!(),
         };
         assert_eq!(merged_checksum, &preferred_checksum);
+    }
+
+    #[test]
+    fn later_indexes_fill_platforms_missing_from_a_partly_synced_version() {
+        let mut preferred = index();
+        for name in ["0.16.0", "master"] {
+            let entry = preferred.get_mut(name).unwrap();
+            entry.platforms.remove("x86_64-linux");
+        }
+        let mut fallback = index();
+        fallback.get_mut("master").unwrap().version = Some("0.17.0-dev.9999+ffffffff".into());
+
+        ZigBackend::merge_index(&mut preferred, fallback);
+
+        let versions = ZigBackend::versions_from_index(&preferred, "x86_64-linux");
+        let names: Vec<&str> = versions.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(names.contains(&"0.16.0"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.contains("-dev.")),
+            "a nightly of the fallback was offered under the preferred one: {names:?}"
+        );
     }
 
     #[test]

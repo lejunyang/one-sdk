@@ -366,8 +366,9 @@ osdk reshim
 Plain `where` follows the explicit/current configuration scope and otherwise
 retains its isolated-first compatibility behavior. Within that scope, both
 commands select the exact configured install identity; plain `uninstall` removes
-only that isolated identity, while `--global` targets the matching user-wide
-identity. Other identities of the same package version remain installed. A
+only that isolated identity and leaves the user-level selection and commands
+alone, failing with a hint to add `--global` when only a global installation
+exists. `--global` targets the matching user-wide identity. Other identities of the same package version remain installed. A
 package added to a real project remains owned by that project and its package
 manager. Activated commands come from the curated
 generation, whose launchers target the configured package's validated declared

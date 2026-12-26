@@ -25,7 +25,7 @@ as noted below.
 | `OSDK_INSTALL_DIR` | SDK installations | `<data>/installs` |
 
 The installer asks for the first three and writes them into your shell startup
-files, so they rarely need to be set by hand. Derived directories and the CAS are
+files, so they rarely need to be set by hand. An empty value counts as unset. Derived directories and the CAS are
 described in [Directories and Storage](./storage).
 
 ## Behavior settings

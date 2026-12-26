@@ -14,7 +14,9 @@ and can be locked. Zig's GitHub releases carry only source and bootstrap
 archives, so the generic `github:` backend cannot install it. Although the index
 contains absolute tarball URLs, osdk rebases their relative release path across
 the ranked source download roots. A mirror whose index works but whose target
-archive is missing, corrupt, or not extractable therefore falls through.
+archive is missing, corrupt, or not extractable therefore falls through. When a
+mirror's index lists a version for only some platforms, later sources supply the
+missing ones.
 
 `master` is a rolling nightly, not a release. It is treated as a prerelease, so
 `zig@latest` always selects a tagged version; request it explicitly with

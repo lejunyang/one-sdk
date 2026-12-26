@@ -2874,6 +2874,55 @@ replay = "version-only"
     }
 
     #[test]
+    fn a_host_archive_is_not_locked_for_another_architecture() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(LOCKFILE_NAME);
+        let dirs = test_dirs(temp.path());
+        let resolved = |backend: &str, version: &str, file: &str| {
+            let mut resolved = ToolVersion::new(backend, version);
+            for (key, value) in [
+                (
+                    osdk_core::pipeline::LOCKED_ARTIFACT_URL_OPTION,
+                    format!("https://example.test/{file}"),
+                ),
+                (
+                    osdk_core::pipeline::LOCKED_ARTIFACT_FILE_OPTION,
+                    file.to_string(),
+                ),
+            ] {
+                resolved.options.insert(key.into(), value);
+            }
+            let request = ToolRequest::parse(&format!("{backend}@{version}")).unwrap();
+            (request, resolved)
+        };
+        let mut node = resolved("node", "20.20.0", "node-v20.20.0-linux-arm64.tar.gz");
+        node.1.options.insert("arch".into(), "arm64".into());
+        let tools = [
+            node,
+            resolved("go", "1.24.3", "go1.24.3.linux-amd64.tar.gz"),
+            resolved("maven", "3.9.9", "apache-maven-3.9.9-bin.tar.gz"),
+        ];
+        let target = platform_for_resolved(linux(), &tools);
+
+        merge_resolved_for_target(&path, linux(), target, &dirs, &tools).unwrap();
+
+        let locked = &load(&path).unwrap().platforms["linux-arm64"].tools;
+        assert!(locked["node"].artifact.is_some());
+        assert!(locked["maven"].artifact.is_some());
+        assert_eq!(locked["go"].version, "1.24.3");
+        assert!(
+            locked["go"].artifact.is_none(),
+            "{:?}",
+            locked["go"].artifact
+        );
+
+        // On the machine's own architecture the archive is recorded.
+        merge_resolved(&path, linux(), &dirs, &tools[1..]).unwrap();
+        let locked = &load(&path).unwrap().platforms["linux-x64"].tools;
+        assert!(locked["go"].artifact.is_some());
+    }
+
+    #[test]
     fn unresolved_catalog_artifact_is_persisted_with_subdir() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(LOCKFILE_NAME);

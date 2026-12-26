@@ -236,6 +236,9 @@ impl Dirs {
     /// Resolve using a custom env lookup (used by tests).
     pub fn resolve_from(getenv: impl Fn(&str) -> Option<String>) -> Result<Dirs> {
         let proj = directories::ProjectDirs::from("", "", "osdk");
+        // An empty value would name the current directory. It means unset, as
+        // the XDG variables define it.
+        let getenv = |key: &str| getenv(key).filter(|value| !value.is_empty());
 
         let data = match getenv(env_keys::DATA_DIR) {
             Some(v) => PathBuf::from(v),
@@ -576,6 +579,17 @@ mod tests {
             d.install_path("node", "20.1.0"),
             PathBuf::from("/x/data/installs/node/20.1.0")
         );
+    }
+
+    #[test]
+    fn an_empty_override_means_unset_not_the_current_directory() {
+        let unset = Dirs::resolve_from(|_| None).unwrap();
+        let empty = Dirs::resolve_from(|_| Some(String::new())).unwrap();
+        assert_eq!(empty.data, unset.data);
+        assert_eq!(empty.cache, unset.cache);
+        assert_eq!(empty.config, unset.config);
+        assert_eq!(empty.store, unset.store);
+        assert_eq!(empty.installs, unset.installs);
     }
 
     #[test]

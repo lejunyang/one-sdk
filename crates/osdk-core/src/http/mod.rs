@@ -1132,6 +1132,9 @@ mod tests {
             ("403 Forbidden", NetworkErrorKind::Forbidden),
             ("429 Too Many Requests", NetworkErrorKind::RateLimited),
             ("503 Service Unavailable", NetworkErrorKind::Server),
+            ("404 Not Found", NetworkErrorKind::Refused),
+            ("410 Gone", NetworkErrorKind::Refused),
+            ("408 Request Timeout", NetworkErrorKind::Timeout),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();

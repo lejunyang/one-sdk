@@ -29,7 +29,8 @@ Node 随附的 npm 和独立安装的 npm 都默认把全局包写入 `data/glob
 `npm_config_prefix` 注入。直接执行原始 npm 后，运行 `osdk reshim` 发布新命令。
 
 `arch` 可用于生成其他架构的 lock 区段，但 osdk 没有只下载模式；实际安装会拒绝
-不能在当前 host 执行的 Node artifact。
+不能在当前 host 执行的 Node artifact。同一次解析的其他工具跟着写进该区段；本机安装的归档
+若只适用于 host 架构，则只锁定版本、不记录归档，由目标机器自己选。
 
 Node 版本列表会合并所有可达 source 的 index，并保留排序靠前来源对重复版本的 LTS
 标记；因此一个响应正常但同步落后的镜像不会隐藏后续 source 已发布的版本。下载阶段再

@@ -19,7 +19,7 @@ osdk 读取的 `OSDK_*` 变量都列在本页，按用途分组。总体优先�
 | `OSDK_STORE_DIR` | 内容寻址存储 | `<data>/store` |
 | `OSDK_INSTALL_DIR` | SDK 安装目录 | `<data>/installs` |
 
-安装脚本会询问前三项并写进 shell 启动文件，通常不必手工设置。派生目录与 CAS 见
+安装脚本会询问前三项并写进 shell 启动文件，通常不必手工设置。设成空值等于没有设置。派生目录与 CAS 见
 [目录与存储](./storage)。
 
 ## 行为设置

@@ -99,6 +99,8 @@ pub enum NetworkErrorKind {
     Timeout,
     Interrupted,
     Connect,
+    /// A definite answer that asking again will not change, such as 404 or 410.
+    Refused,
     InvalidMetadata,
 }
 
@@ -133,6 +135,7 @@ impl std::fmt::Display for NetworkErrorKind {
             Self::Timeout => "timeout",
             Self::Interrupted => "interrupted",
             Self::Connect => "connect-error",
+            Self::Refused => "refused",
             Self::InvalidMetadata => "invalid-metadata",
         })
     }
@@ -161,6 +164,8 @@ impl Error {
             Some(reqwest::StatusCode::FORBIDDEN) => NetworkErrorKind::Forbidden,
             Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => NetworkErrorKind::RateLimited,
             Some(status) if status.is_server_error() => NetworkErrorKind::Server,
+            Some(reqwest::StatusCode::REQUEST_TIMEOUT) => NetworkErrorKind::Timeout,
+            Some(status) if status.is_client_error() => NetworkErrorKind::Refused,
             _ if error.is_timeout() => NetworkErrorKind::Timeout,
             _ if error.is_body() || error.is_decode() => NetworkErrorKind::Interrupted,
             _ => NetworkErrorKind::Connect,

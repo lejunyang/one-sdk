@@ -493,7 +493,16 @@ pub fn managed_jdk_env(
         let spec = active.choose_installed(|candidate| matching(candidate).is_some());
         matching(&spec)
     })
-    .or_else(|| installed.last().cloned())?;
+    // Build tools need a compiler, so a JRE is offered only when nothing else is.
+    .or_else(|| {
+        let jdk = |identity: &&String| !crate::backend::java::parse_identity(identity).jre;
+        installed
+            .iter()
+            .rev()
+            .find(jdk)
+            .or(installed.last())
+            .cloned()
+    })?;
     let version = ToolVersion::new(java.id(), selected);
     let env = java.exec_env(ctx, &version).ok()?;
     let paths = java.bin_paths(ctx, &version).ok()?;
@@ -2096,6 +2105,19 @@ mod tests {
             )
         );
         assert!(!paths.is_empty());
+
+        // A JRE beside it cannot compile, whatever its version sorts as.
+        for version in ["jre-21.0.2+13", "jre-25.0.1+8"] {
+            let home = ctx.dirs.install_path(java.id(), version);
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            std::fs::write(home.join(".osdk-complete"), b"").unwrap();
+        }
+        let (env, _) = super::managed_jdk_env(&ctx, &registry, &project).unwrap();
+        assert!(
+            env["JAVA_HOME"].ends_with("21.0.2+13") && !env["JAVA_HOME"].contains("jre-"),
+            "{}",
+            env["JAVA_HOME"]
+        );
 
         // An explicit selection wins over the newest install, so a project
         // pinned to an older JDK builds against that one.

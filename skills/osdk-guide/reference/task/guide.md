@@ -9,7 +9,7 @@
 | `deps <TASK>` | 任务名/alias | 打印依赖执行顺序 |
 | `add <NAME>` | `-r/--run <CMD>` 必填可重复；`-d/--desc`；`--depends` 可重复 | 在项目配置中新增或更新任务 |
 | `rm <NAME>` | 任务名 | 从项目配置删除 |
-| `edit <NAME>` | 任务名 | 用 `$EDITOR` 定位并打开配置 |
+| `edit <NAME>` | 任务名 | 用 `$EDITOR`（可带参数）定位并打开配置 |
 
 ```bash
 osdk task list --hidden
