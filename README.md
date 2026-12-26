@@ -344,10 +344,11 @@ the source files are unchanged. With `freshness = "hash"`, each positive output
 pattern must match a file that passes the exclusions for the task to be
 skipped. A symlink to an existing regular file counts.
 
-Array entries run in order and stop at the first failure; `ignore_error`
-tolerates one and continues (printing a warning); `{ tasks = [...] }` runs them
-together and waits for all. Do not reach for the shell's `&` -- it means
-something different in cmd, PowerShell 7, and PowerShell 5.1. See
+Array entries run in order and stop at the first failure. `ignore_error`
+prints a warning and continues. `{ tasks = [...] }` runs independent tasks
+concurrently and waits for the group. `wait_for` also applies to the group's
+prerequisites. The shell's `&` has different meanings in cmd, PowerShell 7,
+and PowerShell 5.1. See
 [Project tasks](site/en/guide/project/tasks.md).
 
 Declare sub-projects with `[task].roots` and invoke their tasks as

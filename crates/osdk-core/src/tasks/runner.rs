@@ -969,21 +969,38 @@ fn execute_group(
     state: &mut Option<&mut crate::tasks::freshness::FreshnessState>,
     memo: &mut ExecutionMemo,
 ) -> Result<i32> {
-    let mut ordered_tasks = tasks.to_vec();
     let has_ordering_constraint = plan.steps.iter().any(|task| task.has_ordering_constraint);
-    if has_ordering_constraint {
-        ordered_tasks.sort_by_key(|name| plan.steps.iter().position(|task| &task.name == name));
-    }
-    let tasks = &ordered_tasks;
+    let mut ordered = std::collections::BTreeSet::new();
     for name in tasks {
         let task = plan
             .steps
             .iter()
             .find(|task| &task.name == name)
             .ok_or_else(|| Error::config(format!("unknown grouped task `{name}`")))?;
-        for dependency in &task.prerequisites {
-            execute_group_task(dependency, plan, root, spawner, state, memo)?;
+        if has_ordering_constraint {
+            // A prerequisite may itself be waiting for another member. Running
+            // all prerequisites up front would reverse that order.
+            ordered.insert(name);
+            ordered.extend(&task.prerequisites);
+        } else {
+            for dependency in &task.prerequisites {
+                execute_group_task(dependency, plan, root, spawner, state, memo)?;
+            }
         }
+    }
+    if has_ordering_constraint {
+        let mut first = 0;
+        for task in plan
+            .steps
+            .iter()
+            .filter(|task| ordered.contains(&task.name))
+        {
+            let code = execute_group_task(&task.name, plan, root, spawner, state, memo)?;
+            if first == 0 {
+                first = code;
+            }
+        }
+        return Ok(first);
     }
     fn reachable(
         name: &str,
@@ -1009,7 +1026,7 @@ fn execute_group(
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut branches = Vec::new();
-    let mut independent = tasks.len() > 1 && !has_ordering_constraint;
+    let mut independent = tasks.len() > 1;
     for name in tasks {
         let mut names = std::collections::BTreeSet::new();
         reachable(name, plan, memo, &mut names);
@@ -1171,12 +1188,8 @@ fn execute_full_inner(
             continue;
         }
 
-        if !memo.running.insert(task.name.clone()) {
-            return Err(Error::config(format!(
-                "task reference cycle at `{}`",
-                task.name
-            )));
-        }
+        // Each consumer sees a shared failure. A cached result must never
+        // leave the failed prerequisite marked as running for the next one.
         if let Some(code) = memo.completed.get(&task.name).copied() {
             return Ok(vec![TaskOutcome {
                 name: task.name.clone(),
@@ -1184,6 +1197,12 @@ fn execute_full_inner(
                 tolerated_failures: Vec::new(),
                 skipped: false,
             }]);
+        }
+        if !memo.running.insert(task.name.clone()) {
+            return Err(Error::config(format!(
+                "task reference cycle at `{}`",
+                task.name
+            )));
         }
         let inputs = plan.freshness_inputs(task, config_root, values);
         if let Some(state) = state.as_deref() {
@@ -1583,6 +1602,58 @@ run = [{ tasks = ["left", "right"] }]
             spawner.ran,
             ["prepare", "left", "left-post", "right", "nested"]
         );
+    }
+
+    #[test]
+    fn grouped_tasks_honor_wait_for_between_members_and_their_prerequisites() {
+        for members in [
+            r#""build", "format""#,
+            r#""format", "build""#,
+            r#""pipeline""#,
+        ] {
+            let set = set_from(
+                &r#"
+generate = { run = "generate", wait_for = ["format"] }
+format = "format"
+build = { run = "build", depends = ["generate"] }
+pipeline = { run = "pipeline", depends = ["build", "format"] }
+all = { run = [{ tasks = [MEMBERS] }, "after"] }
+"#
+                .replace("MEMBERS", members),
+            );
+            let built = plan(&set, "all").unwrap();
+            let mut spawner = RecordingSpawner::default();
+            execute(&built, Path::new("."), &mut spawner).unwrap();
+            let mut expected = vec!["format", "generate", "build"];
+            if members == r#""pipeline""# {
+                expected.push("pipeline");
+            }
+            expected.push("after");
+            assert_eq!(spawner.ran, expected, "{members}");
+        }
+    }
+
+    #[test]
+    fn grouped_tasks_skip_all_consumers_of_a_failed_waiting_prerequisite() {
+        let set = set_from(
+            r#"
+generate = { run = "generate", wait_for = ["format"], run_post = "cleanup" }
+format = "format"
+build = { run = "build", depends = ["generate"], run_post = "build-post" }
+test = { run = "test", depends = ["generate"] }
+audit = "audit"
+all = { run = [{ tasks = ["build", "test", "format", "audit"] }, "after"], run_post = "all-post" }
+"#,
+        );
+        let built = plan(&set, "all").unwrap();
+        let mut spawner = RecordingSpawner::default();
+        spawner.fail.insert("generate".into(), 23);
+        let outcomes = execute(&built, Path::new("."), &mut spawner).unwrap();
+        assert_eq!(
+            spawner.ran,
+            ["format", "generate", "cleanup", "audit", "all-post"]
+        );
+        assert_eq!(outcomes.last().unwrap().code, 23);
     }
 
     /// Separator the RecordingSpawner joins argv entries with, so tests can
