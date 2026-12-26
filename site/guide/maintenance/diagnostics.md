@@ -1,6 +1,6 @@
 # 诊断与安装校验
 
-`osdk doctor` 报告环境状态；`osdk doctor --verify` 重新哈希已安装文件，找出安装之后被改动过的内容。
+`osdk doctor` 报告环境状态。加上 `--verify` 可以检查安装清单和清单列出的文件。
 
 普通 `doctor` 还会只读列出 Node 版本目录中的旧 npm 全局包（包名、版本、路径），
 并指出共享 npm prefix 中的重复安装。使用输出中的 `node migrate-packages --from VERSION
@@ -37,7 +37,7 @@ osdk registry test [MANAGER]
 | 命令 | 输出 |
 | --- | --- |
 | `doctor` | 平台、data/store/install 目录、store 与 install 是否同文件系统、shim 路径及是否在 PATH、backend ID、代理状态 |
-| `doctor --verify` | 以上全部，并重新哈希每个已安装文件，指出不再匹配的部分 |
+| `doctor --verify` | 还会核对安装清单里的工具名和版本，并重新哈希清单列出的文件 |
 | `doctor --verify --tool` | 同样的检查但只针对单个工具；完整校验会读取每个字节，耗时数分钟 |
 | `config path` | 配置目录、用户配置文件、当前项目配置 |
 | `config list` | 部分最终设置与目录、registry、模型环境、tools、alias.tools |
@@ -62,8 +62,9 @@ osdk 在下载时校验字节，但在重新检查之前，安装完成之后的
 有三类：工具自己原地更新、手工改动、备份只恢复了一半或磁盘位翻转。这几种情况下 osdk 仍然报告
 它当初安装的版本，实际运行的却是另一个二进制。
 
-`osdk doctor --verify` 会按各安装目录下 `.osdk-manifest.json` 的记录重新哈希每个文件，
-并报告不再匹配的部分：
+`osdk doctor --verify` 会核对 `.osdk-manifest.json` 中的 `tool` 和 `version`。
+即使清单里的文件都完好，工具名或版本与实际安装不符也会单独列出。文件检查仍会继续，
+两类差异会出现在同一份报告里。清单外新增的文件（如运行时缓存）不计入变化。
 
 ```text
 osdk doctor --verify
@@ -79,7 +80,7 @@ osdk doctor --verify
     osdk install --force node@20.11.1
 ```
 
-它区分五类漂移：内容变化、文件缺失、文件类型变化（文件被换成链接，或反之）、链接指向已改变，
+文件检查区分五类漂移：内容变化、文件缺失、文件类型变化（文件被换成链接，或反之）、链接指向已改变，
 以及 zip 里的符号链接被解压成了普通文件（`symlink extracted as a plain file`）。最后一类是
 osdk 0.0.9 及更早版本的解压缺陷：例如 Linux 上 Android NDK 的 `clang` 成了内容为 `clang-21` 的
 文本文件。清单当时记录的就是这个坏文件，所以只能拿下载缓存里的原归档比对；归档已被清理时无法判断，

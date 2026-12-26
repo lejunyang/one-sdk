@@ -1960,6 +1960,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     );
     m.insert("doctor.verify_item_ok", ("ok", "正常"));
     m.insert(
+        "doctor.verify_manifest_mismatch",
+        (
+            "{field} mismatch (expected {expected}, found {actual})",
+            "{field} 不匹配（安装值为 {expected}，清单中为 {actual}）",
+        ),
+    );
+    m.insert(
         "doctor.verify_item_drift",
         ("{count} changed", "{count} 处变化"),
     );

@@ -1797,7 +1797,7 @@ pub(crate) fn doctor_proxy_section() {
     }
 }
 
-/// Re-hash every installed file and report drift.
+/// Check each manifest against its installation, then verify the listed files.
 ///
 /// Downloads are verified on the way in, but nothing looked at the bytes again
 /// afterwards, so a tool that rewrites itself in place, a manual edit or a
@@ -1871,7 +1871,8 @@ pub(crate) fn doctor_verify(app: &App, only: Option<&str>) -> Result<()> {
             // reading it rather than leaving the terminal silent for minutes.
             print!("    {label} ... ");
             let _ = std::io::Write::flush(&mut std::io::stdout());
-            let mut drift = manifest.verify(&root)?;
+            let mut drift =
+                manifest.verify_install(&root, backend.id(), &version, backend.aliases())?;
             // The manifest hashed what was extracted, so a zip symlink that an
             // older osdk wrote out as a plain file matches it. Only the
             // archive can tell.

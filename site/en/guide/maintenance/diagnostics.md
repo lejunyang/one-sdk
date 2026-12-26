@@ -1,6 +1,6 @@
 # Diagnostics and Install Verification
 
-`osdk doctor` reports the state of the environment; `osdk doctor --verify` re-hashes installed files to find anything changed after installation.
+`osdk doctor` reports the state of the environment. Add `--verify` to check install manifests and the files they list.
 
 Plain `doctor` also reads legacy npm globals inside each Node version and lists
 their names, versions and paths, including duplicates in the shared prefix.
@@ -46,7 +46,7 @@ osdk registry test [MANAGER]
 | Command | Output |
 | --- | --- |
 | `doctor` | Platform, data/store/install directories, whether store and installs share a filesystem, shim path and PATH presence, backend IDs, and proxy state |
-| `doctor --verify` | Everything above, then re-hashes every installed file and names what no longer matches |
+| `doctor --verify` | Also checks the tool and version in each manifest and re-hashes the listed files |
 | `doctor --verify --tool` | The same check limited to one tool; a full pass reads every byte and takes minutes |
 | `config path` | Config directory, user file, and current project configuration |
 | `config list` | Selected effective settings/directories, registry, model environment, tools, and alias.tools |
@@ -77,8 +77,10 @@ that updates itself in place, a manual edit, and a half-restored backup or bit
 rot. In each case osdk keeps reporting the version it installed while a
 different binary actually runs.
 
-`osdk doctor --verify` re-hashes every file recorded in each install's
-`.osdk-manifest.json` and reports what no longer matches:
+`osdk doctor --verify` checks that `tool` and `version` in `.osdk-manifest.json`
+match the installation. It reports discrepancies even if all recorded files
+are intact. It also checks those files, so both kinds of changes appear in
+the same report. Extra files such as runtime caches do not count as changes.
 
 ```text
 osdk doctor --verify
@@ -94,7 +96,7 @@ osdk doctor --verify
     osdk install --force node@20.11.1
 ```
 
-It reports five kinds of drift: contents changed, missing, file type changed
+File checks cover five kinds of drift: contents changed, missing, file type changed
 (a file replaced by a link, or the reverse), a link that now points somewhere
 else, and a zip symlink that was extracted as a plain file (`symlink extracted
 as a plain file`). The last one is an extraction bug in osdk 0.0.9 and earlier:

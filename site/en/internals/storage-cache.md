@@ -49,6 +49,13 @@ Archive backends enter [`pipeline::run_with_attestation`](https://github.com/lej
 
 The lock covers download, verification, extraction, CAS writes, materialization, and the complete marker. Fixed backends serialize the same **tool/version**; dynamic backends serialize only the same full install identity, so sibling identities can proceed independently. [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) is held until the function returns and released on drop. Delegate backends that invoke an upstream manager do not necessarily enter this shared archive pipeline, so this lock is not an unconditional guarantee for every backend.
 
+`doctor --verify` compares `tool` and `version` in `.osdk-manifest.json` with
+the backend ID and decoded directory version for fixed tools. Registered
+aliases are accepted. For each dynamic install, the comparison uses the
+identity in `.osdk-install.json` validated against its path, since the root
+directory name is a fingerprint. File checks still use the installed tool's
+rules after a mismatch. Unlisted files do not count as drift.
+
 ## CAS writes and materialization
 
 Each regular file is addressed by its BLAKE3 content hash under a two-level fan-out path. SDK `ingest_file` first tries to rename the extracted source to the final object. Across filesystems it copies to `.tmp` and then renames. Concurrent ingests rely on final-object existence and rename races rather than per-object locks. One implementation detail is that the SDK path shares the `<hash>.tmp` name: a failed final rename is ignored, and if no winner actually produced the object, the code proceeds until materialization reports a missing object or I/O failure rather than returning a dedicated ingest-race error.

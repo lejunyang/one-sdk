@@ -16010,6 +16010,67 @@ fn a_broken_manifest_inside_a_root_fails_closed() {
 }
 
 #[test]
+fn doctor_verifies_manifest_identity_even_when_recorded_files_match() {
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let installs = temp.path().join("installs/node");
+    let root = installs.join("99.0.0");
+    let version = "Release/2026";
+    let encoded = installs.join(osdk_core::dirs::sanitize_version_component(version));
+    for install in [&root, &encoded, &installs.join("1.0.0")] {
+        std::fs::create_dir_all(install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    }
+    std::fs::write(root.join("node"), b"original").unwrap();
+    Manifest::record_tree(&root, "node", "99.0.0").unwrap();
+    Manifest::record_tree(&encoded, "nodejs", version).unwrap();
+    std::fs::write(root.join("runtime-cache"), b"generated").unwrap();
+    let verify = || {
+        let output = run_isolated(temp.path(), &["doctor", "--verify", "--tool", "nodejs"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = verify();
+    assert!(clean.contains("checked 2 install(s), 0 changed"), "{clean}");
+    assert!(clean.contains("node@Release/2026 ... ok"), "{clean}");
+    assert!(
+        clean.contains("node@1.0.0 : no manifest recorded"),
+        "{clean}"
+    );
+
+    let mut manifest = Manifest::load(&root).unwrap();
+    manifest.version = "99.0.1".into();
+    manifest.save(&root).unwrap();
+    let report = verify();
+    assert!(
+        report.contains("checked 2 install(s), 1 changed"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            r#".osdk-manifest.json: version mismatch (expected "99.0.0", found "99.0.1")"#
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("osdk install --force node@99.0.0"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("osdk install --force node@99.0.1"),
+        "{report}"
+    );
+
+    manifest.files[0].path = "node-renamed".into();
+    manifest.save(&root).unwrap();
+    let report = verify();
+    assert!(report.contains("node@99.0.0 ... 2 changed"), "{report}");
+    assert!(report.contains("version mismatch"), "{report}");
+    assert!(report.contains("node-renamed: missing"), "{report}");
+}
+
+#[test]
 fn doctor_verifies_all_dynamic_identity_roots() {
     use osdk_core::{
         dirs::{Dirs, InstallLocator},
@@ -16082,6 +16143,30 @@ fn doctor_verifies_all_dynamic_identity_roots() {
         "{report}"
     );
     assert!(report.contains("payload.py: contents changed"), "{report}");
+
+    let mut manifest = Manifest::load(&roots[0]).unwrap();
+    manifest.tool = "pypi:other".into();
+    manifest.version = "6.2".into();
+    manifest.save(&roots[0]).unwrap();
+    let report = verify();
+    assert!(
+        report.contains("checked 2 install(s), 2 changed"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            r#".osdk-manifest.json: tool mismatch (expected "pypi:cowsay", found "pypi:other")"#
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#"version mismatch (expected "6.1", found "6.2")"#),
+        "{report}"
+    );
+    assert!(
+        report.contains("osdk install --force pypi:cowsay@6.1"),
+        "{report}"
+    );
 }
 
 /// An install extracted by osdk 0.0.9 holds each zip symlink as a plain file

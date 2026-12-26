@@ -120,6 +120,12 @@ impl Manifest {
 /// What a manifest check found wrong with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftKind {
+    /// The manifest describes a different tool or version.
+    ManifestMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
     /// The file the manifest recorded is gone.
     Missing,
     /// The bytes on disk hash to something else.
@@ -145,6 +151,21 @@ pub struct Drift {
 impl std::fmt::Display for Drift {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
+            DriftKind::ManifestMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{}: {}",
+                self.path,
+                crate::t!(
+                    "doctor.verify_manifest_mismatch",
+                    field = field,
+                    expected = format_args!("{expected:?}"),
+                    actual = format_args!("{actual:?}")
+                )
+            ),
             DriftKind::Missing => write!(f, "{}: missing", self.path),
             DriftKind::Modified { .. } => write!(f, "{}: contents changed", self.path),
             DriftKind::KindChanged => write!(f, "{}: file type changed", self.path),
@@ -163,8 +184,8 @@ impl std::fmt::Display for Drift {
 }
 
 impl Manifest {
-    /// Re-hash everything this manifest recorded and report what no longer
-    /// matches.
+    /// Check recorded files only. Use [`Self::verify_install`] when the
+    /// installed tool and version are known independently.
     ///
     /// osdk verifies bytes as they are downloaded, but nothing re-checked them
     /// afterwards, so anything that rewrote an install in place -- a tool's own
@@ -176,9 +197,47 @@ impl Manifest {
     /// Reads every file, so it belongs behind an explicit command rather than
     /// on the execution path.
     pub fn verify(&self, install_dir: &Path) -> Result<Vec<Drift>> {
+        self.verify_files(install_dir, &self.tool, Vec::new())
+    }
+
+    /// Compare against the backend and version discovered independently of
+    /// this manifest. The install directory itself may be a fingerprint.
+    pub fn verify_install(
+        &self,
+        install_dir: &Path,
+        tool: &str,
+        version: &str,
+        aliases: &[&str],
+    ) -> Result<Vec<Drift>> {
         let mut drift = Vec::new();
+        let mut mismatch = |field, expected: &str, actual: &str| {
+            drift.push(Drift {
+                path: MANIFEST_FILE.into(),
+                kind: DriftKind::ManifestMismatch {
+                    field,
+                    expected: expected.into(),
+                    actual: actual.into(),
+                },
+            });
+        };
+        if self.tool != tool && !aliases.contains(&self.tool.as_str()) {
+            mismatch("tool", tool, &self.tool);
+        }
+        if self.version != version {
+            mismatch("version", version, &self.version);
+        }
+        self.verify_files(install_dir, tool, drift)
+    }
+
+    fn verify_files(
+        &self,
+        install_dir: &Path,
+        tool: &str,
+        mut drift: Vec<Drift>,
+    ) -> Result<Vec<Drift>> {
         for entry in &self.files {
-            if is_python_runtime_cache(&self.tool, &entry.path) {
+            // A changed manifest must not change which files we ignore.
+            if is_python_runtime_cache(tool, &entry.path) {
                 continue;
             }
             // The manifest stores forward slashes; rebuild the path component
@@ -307,10 +366,19 @@ mod tests {
 
     #[test]
     fn bytecode_named_files_remain_strict_for_non_python_tools() {
-        let (dir, manifest) = install_with(&[("lib/__pycache__/tool.pyc", b"initial")]);
+        let (dir, mut manifest) = install_with(&[("lib/__pycache__/tool.pyc", b"initial")]);
         std::fs::write(dir.path().join("lib/__pycache__/tool.pyc"), b"tampered").unwrap();
         let drift = manifest.verify(dir.path()).unwrap();
         assert_eq!(drift.len(), 1, "{drift:?}");
+
+        // Changing the header must not grant a non-Python tool cache exclusions.
+        manifest.tool = "python".into();
+        let drift = manifest
+            .verify_install(dir.path(), "demo", "1.0.0", &[])
+            .unwrap();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        assert_eq!(drift[0].path, MANIFEST_FILE);
+        assert!(matches!(drift[1].kind, DriftKind::Modified { .. }));
     }
 
     #[test]
