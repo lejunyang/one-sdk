@@ -514,7 +514,7 @@ Cargo 的 `sources = []` 关闭新鲜度判定。
 
 ## npm 工作区锁归属
 
-npm 成员自己没有 `package-lock.json` 时，原生 npm 会用最近的、在 `package.json` 的
+npm 成员没有自己的 npm 锁时，原生 npm 会用最近的、在 `package.json` 的
 `workspaces` 里声明了它的祖先的根锁。osdk 在规划阶段静态解析这条链：从成员目录向上，
 停在配置 `osdk.toml` 所在目录，找到第一个声明了该成员的祖先即停。`workspaces` 支持
 数组和 `{ "packages": [...] }` 两种写法。npm 先按声明顺序把模式串折叠成最终的包含
@@ -525,7 +525,8 @@ npm 成员自己没有 `package-lock.json` 时，原生 npm 会用最近的、�
 `matcher` / `expand` / `check_boundary`，不另写目录扫描。整个判定不起进程，所以 `--dry-run` 和 `--no-install-tools` 与实跑
 得到同一个结论。祖先清单存在但解析失败时报错并指出文件，不静默跳过——跳过会把它
 错误地接到更外层的锁上。没被任何祖先声明过的子目录不借用祖先锁；成员自己带锁时
-保留自己的锁。
+保留自己的锁。项目检测和祖先查找都按 npm 的顺序先找 `npm-shrinkwrap.json`，再找
+`package-lock.json`。两者并存时，指纹、锁记录和校验都用前者。
 
 归属只决定“哪把锁有效”，不决定“装什么”：命令、cwd、安装范围和 `osdk.lock` 里的
 manifest 仍是成员的。`npm ci` 在成员目录执行，装的是这个成员的范围，不会像 pnpm/uv

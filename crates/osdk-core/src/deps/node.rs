@@ -31,7 +31,8 @@ pub static NPM: DepsProviderSchema = DepsProviderSchema {
     id: "npm",
     ecosystem: Ecosystem::Node,
     manifests: &["package.json"],
-    native_locks: &["package-lock.json", "npm-shrinkwrap.json"],
+    // npm reads the shrinkwrap first, including when both files exist.
+    native_locks: &["npm-shrinkwrap.json", "package-lock.json"],
     default_sources: &["package.json", "package-lock.json"],
     default_outputs: &[NODE_MODULES],
     // npm ships with node, so the runtime is the only tool to install.

@@ -610,7 +610,8 @@ when using `--no-install-tools`. For a standalone crate with a committed
 
 An npm workspace member behaves the same way for the lock, without widening the
 install: `osdk deps //packages/web:npm --frozen` uses the root
-`package-lock.json` of the nearest ancestor that lists it under `workspaces`,
+`npm-shrinkwrap.json` or `package-lock.json` (in that order) of the nearest
+ancestor that lists it under `workspaces`,
 runs `npm ci` in the member directory, and installs only that member's scope. A
 member with its own lock keeps it, and a directory no ancestor lists under
 `workspaces` does not borrow the ancestor lock. The search stops at the directory holding the effective `osdk.toml`; when the root lock is above that directory, declare the member in the workspace root's configuration. Selecting several members of one root installs them together in a single `npm ci` and keeps only the selected range; because they share the root `node_modules`, installing a different member marks the previous one stale and selecting it again reinstalls. Members selected together must also agree on npm settings (build scripts, environment, sources, resolved tool versions such as a `.nvmrc` Node pin, and timeout); a mismatch is refused instead of running one member's build scripts for another.

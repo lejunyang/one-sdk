@@ -56,9 +56,9 @@ Rust 尚未安装时，本地锁可以用于暂定预览。实际调用若允许
 共享 rustup 代理使用 osdk 选中的链接工具链执行冻结拉取，无需设置 rustup 默认工具链。
 
 npm 工作区成员在锁的归属上同理，但安装范围不扩大：成员没有自己的
-`package-lock.json` 时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
-根锁（`package-lock.json` 或 `npm-shrinkwrap.json`）。`npm ci` 仍在成员目录执行，只装
-这个成员的范围，不会扩成整个工作区。判定在规划期静态解析祖先清单，不起进程，
+npm 锁时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声明了它的
+根锁。无论成员或根，同目录优先用 `npm-shrinkwrap.json`，其次用 `package-lock.json`。
+`npm ci` 仍在成员目录执行，只装这个成员的范围，不会扩成整个工作区。判定在规划期静态解析祖先清单，不起进程，
 `--dry-run` 与 `--no-install-tools` 结论一致；`workspaces` 支持数组和 `{ "packages": [...] }`，
 `!` 为排除，搜索上界是配置 `osdk.toml` 所在目录。成员自己带锁时用自己的锁；没被任何
 祖先 `workspaces` 声明的子目录不借用祖先锁；祖先清单解析失败时报错并指出文件。根锁被

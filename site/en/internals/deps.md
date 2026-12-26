@@ -644,7 +644,7 @@ in that case, so Cargo can validate the lock.
 
 ## npm workspace lock ownership
 
-When an npm member has no `package-lock.json` of its own, native npm uses the root
+When an npm member has no npm lock of its own, native npm uses the root
 lock of the nearest ancestor that lists it under `workspaces`. osdk resolves that
 chain statically at planning time: it walks up from the member directory, stops at
 the directory holding the configured `osdk.toml`, and stops at the first ancestor
@@ -662,7 +662,9 @@ helpers instead of a second directory scan. The decision starts no process, so
 ancestor manifest that exists but will not parse is an error naming the file
 rather than a silent skip, which would attach the member to an outer lock. A
 subdirectory that no ancestor declares does not borrow an ancestor lock, and a
-member with its own lock keeps it.
+member with its own lock keeps it. Both project detection and ancestor lookup
+prefer `npm-shrinkwrap.json` over `package-lock.json`, so fingerprinting, recording
+and verification use the same lock npm reads.
 
 Ownership decides only *which lock is effective*, not *what gets installed*: the
 command, cwd, install scope and recorded manifest stay the member's. `npm ci` runs

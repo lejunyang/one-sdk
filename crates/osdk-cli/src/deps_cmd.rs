@@ -1300,11 +1300,10 @@ fn verify(app: &App, resolved: &[Resolved]) -> anyhow::Result<()> {
 
 /// The lock file to read for L1, and the spelling to report.
 ///
-/// A relative record already follows the project, so it is resolved against the
-/// member's `osdk.lock`. An npm member that recorded the ancestor root lock as
-/// an absolute path is the one exception: that path names the checkout the
-/// install happened in, not necessarily the current one. Re-anchor it to the
-/// lock the current tree resolves, which is what L2 also reads.
+/// Resolve relative records against `osdk.lock`. For npm, a legacy absolute
+/// record can name a different checkout, and a newly added shrinkwrap can
+/// supersede a still-present package-lock. L1 and L2 must check the lock that
+/// npm would actually use in this checkout.
 fn effective_native_lock_path(
     item: &Resolved,
     native: &crate::lockfile::LockedDepsNativeLock,
@@ -1312,13 +1311,17 @@ fn effective_native_lock_path(
 ) -> (PathBuf, String) {
     use osdk_core::deps::verify as deep;
 
-    let legacy_absolute =
-        &*item.project.provider == "npm" && deep::is_absolute_recorded_path(&native.path);
-    if legacy_absolute {
-        if let Some(owner) = &item.native_lock {
-            if let Some(lock) = &owner.lock {
+    if let Some(owner) = item
+        .native_lock
+        .as_ref()
+        .filter(|_| item.project.provider == "npm")
+    {
+        let absolute = deep::is_absolute_recorded_path(&native.path);
+        if let Some(lock) = &owner.lock {
+            if absolute || deps::native_lock_kind(lock) != Some(native.kind.as_str()) {
                 return (lock.clone(), display_path(lock));
             }
+        } else if absolute {
             // The effective lock is gone, which is a real failure: report the
             // path this checkout expects rather than the stale absolute one.
             let missing = owner.root.join("package-lock.json");

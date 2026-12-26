@@ -1320,6 +1320,68 @@ roots = [\"tools/deploy\"]
     );
 }
 #[test]
+fn npm_shrinkwrap_takes_precedence_in_the_owner_and_its_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write(root, "osdk.toml", "[deps]\nroots=['apps/*']\n[deps.npm]\n");
+    write(root, "package.json", r#"{"workspaces":["apps/*"]}"#);
+    write(root, "apps/local/package.json", r#"{"name":"local"}"#);
+    write(root, "apps/shared/package.json", r#"{"name":"shared"}"#);
+    for dir in [root.to_path_buf(), root.join("apps/local")] {
+        write(&dir, "package-lock.json", r#"{"lockfileVersion":2}"#);
+        write(&dir, "npm-shrinkwrap.json", r#"{"lockfileVersion":3}"#);
+    }
+    for (project, expected) in [
+        ("//:npm", "/npm-shrinkwrap.json"),
+        ("//apps/shared:npm", "/npm-shrinkwrap.json"),
+        ("//apps/local:npm", "/apps/local/npm-shrinkwrap.json"),
+    ] {
+        let output = run(
+            root,
+            root,
+            &["deps", project, "--frozen", "--dry-run", "--explain"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout).replace('\\', "/");
+        let root = dunce::canonicalize(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            text.lines().any(|line| line.contains("native lock:")
+                && line.ends_with(&format!("{root}{expected}"))),
+            "{text}"
+        );
+    }
+
+    // A relative record must not let the old package-lock hide a new shrinkwrap.
+    write(
+        root,
+        "apps/shared/osdk.lock",
+        &format!(
+            "schema = 4\n[deps.npm]\ninstaller='npm'\nmanifest='package.json'\n\
+             manifest_sha256='{}'\nrun='npm ci'\n[deps.npm.native_lock]\n\
+             kind='package-lock'\npath='../../package-lock.json'\nsha256='{}'\n",
+            sha256_file(&root.join("apps/shared/package.json")),
+            sha256_file(&root.join("package-lock.json")),
+        ),
+    );
+    write(
+        root,
+        "node_modules/.package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{}}"#,
+    );
+    let output = run(root, root, &["deps", "//apps/shared:npm", "--verify"]);
+    assert!(!output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.lines()
+            .any(|line| line.contains("L1") && line.contains("npm-shrinkwrap.json")),
+        "{text}"
+    );
+}
+
+#[test]
 fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

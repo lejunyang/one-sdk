@@ -188,8 +188,8 @@ If `packageManager` names an unsupported manager, the ownership error identifies
 It omits the raw value and makes no configuration suggestion.
 
 Two contradictions are refused rather than guessed: a declaration of `pnpm`
-next to nothing but a `yarn.lock`, and two lockfiles of the same ecosystem in one
-directory. Both name the specific files so you can decide which to keep.
+next to nothing but a `yarn.lock`, and lockfiles from two installers for the same
+ecosystem in one directory. Both name the specific files so you can decide which to keep.
 The one exception is a member of a native pnpm/uv workspace: there the shared
 installation at the workspace root owns the member, so a lockfile of a different
 installer inside it (a `package-lock.json` kept for a separate npm deployment,
@@ -199,9 +199,9 @@ installer rather than counting as ambiguous when several providers are enabled.
 
 An npm native workspace member is different: it is not folded into a shared
 installation. It still runs in the member directory with the member's scope, and
-only takes the root `package-lock.json` (or `npm-shrinkwrap.json`) of the nearest
-ancestor that lists it under `workspaces` as the lock that governs a frozen
-install. A member with its own lock keeps it. The ancestor search stops at the
+uses the root lock of the nearest ancestor that lists it under `workspaces` for
+a frozen install. A member with its own lock keeps it. In either directory, npm
+prefers `npm-shrinkwrap.json` over `package-lock.json`. The ancestor search stops at the
 directory holding the effective `osdk.toml`; when the root lock is above that
 directory, declare the member in the workspace root's configuration instead.
 

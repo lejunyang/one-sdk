@@ -164,15 +164,15 @@ provider 直接由 `[deps.<provider>]` 选择，归属由清单和锁文件校�
 如果 `packageManager` 指定了不支持的管理器，归属错误只标出文件和字段，不回显原值，也不据此生成配置建议。
 
 两处矛盾会被拒绝而不是猜测：声明了 `pnpm` 却只有 `yarn.lock`，或同一目录里
-同时存在两个生态相同的 lockfile。二者都会报出具体是哪两个，让你自己决定留哪个。
+存在同一生态下两个不同安装器的 lockfile。二者都会报出具体是哪两个，让你自己决定留哪个。
 唯一的例外是 pnpm/uv 原生 workspace 的成员：成员归 workspace 根的共享安装所有，
 成员里另一个安装器的 lockfile（例如为单独 npm 部署保留的 `package-lock.json`）
 会被搁置并以 note 列出，而不是让整个 workspace 报错。
 同理，什么都没声明的成员在启用了多个 provider 时也归 workspace 的安装器，不算歧义。
 
 npm 原生 workspace 的成员是另一回事：它不并入共享安装，仍在成员目录、按成员范围执行，
-只是用最近的、在 `workspaces` 里声明了它的祖先的根 `package-lock.json`（或
-`npm-shrinkwrap.json`）判断冻结。成员自己带锁时用自己的锁。祖先搜索不越过有效
+只是用最近的、在 `workspaces` 里声明了它的祖先的根锁判断冻结。成员自己带锁时用自己的锁。
+同一目录有两份 npm 锁时，优先用 `npm-shrinkwrap.json`，其次用 `package-lock.json`。祖先搜索不越过有效
 `osdk.toml` 所在目录；根锁在这个目录上方时，改在工作区根目录的配置里声明成员。
 
 清单本身无法解析时同样报错而不跳过——静默走过一个坏 `package.json`，
