@@ -177,6 +177,17 @@ pub fn locked_artifact(version: &ToolVersion) -> Result<Option<ArtifactReceipt>>
 /// Marker file written at the install root once an install is complete.
 const COMPLETE_MARKER: &str = ".osdk-complete";
 
+/// Some backends derive the filename from the end of a URL. Never display
+/// signed queries or fragments, and keep control characters out of logs.
+/// Use the original name for cache keys, verification and receipts.
+pub(crate) fn diagnostic_filename(value: &str) -> String {
+    let name = value.split(['?', '#']).next().unwrap_or_default();
+    if name.is_empty() {
+        return "[redacted]".into();
+    }
+    name.escape_debug().to_string()
+}
+
 /// Identify the local artifact, never the candidate URL or its credentials.
 pub(crate) fn offline_artifact_cache_miss(name: impl std::fmt::Display) -> Error {
     Error::other(crate::t!("err.offline_artifact_cache_miss", name = name))
@@ -273,7 +284,7 @@ async fn run_with_attestation_inner_at(
     if ctx.offline && !cached {
         return Err(offline_artifact_cache_miss(format_args!(
             "{label} ({})",
-            plan.file_name
+            diagnostic_filename(&plan.file_name)
         )));
     }
     // A checksum discovered during an earlier online install remains the
@@ -311,7 +322,7 @@ async fn run_with_attestation_inner_at(
             Err(error) => {
                 tracing::warn!(
                     tool = %label,
-                    file = %plan.file_name,
+                    file = %diagnostic_filename(&plan.file_name),
                     error = %error,
                     "cached artifact failed validation; retrying candidate sources"
                 );
@@ -372,11 +383,11 @@ async fn run_with_attestation_inner_at(
     write_cached_source_url(&archive_path, &selected_url);
     if let Some(checksum) = verified_checksum {
         write_cached_checksum(&archive_path, checksum);
-        tracing::info!(file = %plan.file_name, "{}", crate::i18n::tr("log.checksum_verified"));
+        tracing::info!(file = %diagnostic_filename(&plan.file_name), "{}", crate::i18n::tr("log.checksum_verified"));
     } else if let Some(checksum) = verification.authenticated_checksum.as_ref() {
         write_cached_checksum(&archive_path, checksum);
     } else {
-        tracing::debug!(file = %plan.file_name, "no checksum available; skipping verification");
+        tracing::debug!(file = %diagnostic_filename(&plan.file_name), "no checksum available; skipping verification");
     }
 
     let materialize_root = match plan.subdir.as_deref() {
@@ -433,7 +444,12 @@ async fn prepare_archive_candidate(
     scratch: &Path,
     expected_checksum: Option<&Checksum>,
 ) -> Result<ArtifactVerification> {
-    let name = format!("{}@{} ({})", plan.tool, plan.version, plan.file_name);
+    let name = format!(
+        "{}@{} ({})",
+        plan.tool,
+        plan.version,
+        diagnostic_filename(&plan.file_name)
+    );
     let verification = verify_artifact(
         archive_path,
         &name,
@@ -807,10 +823,10 @@ async fn install_single_binary_inner_at(
     let bin_dir = install_dir.join("bin");
     create_dir_all(&bin_dir)?;
 
+    let file = diagnostic_filename(download_name);
+    let name = format!("{tool}@{version} ({file})");
     if offline && !cached.exists() {
-        return Err(offline_artifact_cache_miss(format_args!(
-            "{tool}@{version} ({download_name})"
-        )));
+        return Err(offline_artifact_cache_miss(name));
     }
     let persisted_checksum = if checksum.is_none() {
         read_cached_checksum(&cached)
@@ -827,7 +843,7 @@ async fn install_single_binary_inner_at(
             .unwrap_or_default();
         let verification = verify_artifact(
             &cached,
-            &format!("{tool}@{version} ({download_name})"),
+            &name,
             verified_checksum,
             &ArtifactVerifier {
                 client,
@@ -857,7 +873,7 @@ async fn install_single_binary_inner_at(
                 .await?;
                 verify_artifact(
                     &cached,
-                    &format!("{tool}@{version} ({download_name})"),
+                    &name,
                     verified_checksum,
                     &ArtifactVerifier {
                         client,
@@ -902,7 +918,7 @@ async fn install_single_binary_inner_at(
     write_cached_source_url(&cached, &selected_url);
     if let Some(checksum) = verified_checksum {
         write_cached_checksum(&cached, checksum);
-        tracing::info!(file = %download_name, "{}", crate::i18n::tr("log.checksum_verified"));
+        tracing::info!(%file, "{}", crate::i18n::tr("log.checksum_verified"));
     } else if let Some(checksum) = verification.authenticated_checksum.as_ref() {
         write_cached_checksum(&cached, checksum);
     }
@@ -1030,7 +1046,10 @@ pub fn validate_safe_filename(label: &str, value: &str) -> Result<()> {
         || path.components().count() != 1
         || !matches!(path.components().next(), Some(Component::Normal(_)))
     {
-        return Err(Error::config(format!("unsafe {label} `{value}`")));
+        return Err(Error::config(format!(
+            "unsafe {label} `{}`",
+            diagnostic_filename(value)
+        )));
     }
     Ok(())
 }
@@ -1276,7 +1295,7 @@ mod tests {
             "1.0.0",
             &["https://example.test/download?token=secret".into()],
             "tool",
-            "tool.bin",
+            "tool.bin#secret",
             crate::platform::Os::Linux,
             None,
             false,
@@ -1340,6 +1359,14 @@ mod tests {
                 .url,
             successful_url
         );
+    }
+
+    #[test]
+    fn diagnostic_filenames_hide_url_suffixes_and_escape_control_characters() {
+        assert_eq!(diagnostic_filename("sdk.zip?key=secret#v"), "sdk.zip");
+        assert_eq!(diagnostic_filename("sdk.zip#secret"), "sdk.zip");
+        assert_eq!(diagnostic_filename("sdk\n.zip"), r"sdk\n.zip");
+        assert_eq!(diagnostic_filename("?key=secret"), "[redacted]");
     }
 
     #[test]

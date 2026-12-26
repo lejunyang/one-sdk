@@ -6327,6 +6327,48 @@ fn offline_node_extraction_failure_names_the_archive_and_keeps_the_cache() {
 }
 
 #[test]
+fn offline_locked_archive_hides_url_suffixes_without_changing_cache_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let platform = platform_key();
+    // Windows cannot store '?' in a filename, but accepts a URL fragment.
+    let marker = if cfg!(windows) { '#' } else { '?' };
+    let name = format!("fixture.zip{marker}token=private-name&filename=fixture.zip");
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"22.11.0\"\n").unwrap();
+    std::fs::write(
+        root.join("osdk.lock"),
+        format!(
+            r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "22.11.0"
+version = "22.11.0"
+[platforms.{platform}.tools.node.artifact]
+url = "https://example.test/fixture.zip?token=private-url"
+file_name = "{name}"
+"#
+        ),
+    )
+    .unwrap();
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let archive = downloads.join(&name);
+    for (cached, expected) in [(false, "offline artifact cache miss"), (true, "zip open")] {
+        if cached {
+            std::fs::write(&archive, b"incomplete").unwrap();
+        }
+        let output = run_isolated(root, &["--offline", "-v", "install"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("node@22.11.0 (fixture.zip)"), "{error}");
+        assert!(!error.contains("private-"), "{error}");
+        assert!(!downloads.join("fixture.zip").exists());
+        assert_eq!(archive.exists(), cached);
+    }
+    assert_eq!(std::fs::read(archive).unwrap(), b"incomplete");
+}
+
+#[test]
 fn node_cross_arch_lock_uses_target_platform_and_install_rejects_execution() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path().join("project");

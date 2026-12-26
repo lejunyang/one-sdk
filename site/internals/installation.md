@@ -41,6 +41,8 @@ lock upsert 放进同一个项目元数据事务；lock 失败会恢复配置，
 2. 若直接调用 pipeline 且安装目录已有 `.osdk-complete`，它会提前返回；该次调用带 attestation 时会重新验证并合并证据。普通 CLI 安装通常更早在 `install_one_without_shims` 短路，只执行 `ensure_post_install`。
 3. 删除没有完成标记的陈旧安装目录。
 4. 检查安装计划对应的缓存文件。离线时缺少文件就报出工具、版本、文件名和联网补取方法，保留下载残片供续传。
+   从 URL 截取的文件名可能带签名参数。显示文件名时隐藏查询串和片段，转义控制字符。
+   查找缓存和写入安装记录时仍用原文件名。
 5. 按计划 URL 顺序下载。单个 URL 内先做最多三次瞬时错误重试，仍失败才切换下一个 source。
 6. 校验计划提供或缓存持久化的 checksum；有 attestation 时验证证明及其认证 digest。`require_checksums=true` 且两者都没有时失败。
 7. 解包到 cache 下的 scratch 目录，并验证可选 subdirectory 不绝对、不含 `..`、不含平台前缀且仍位于 scratch 内。
