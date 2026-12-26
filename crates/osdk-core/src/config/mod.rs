@@ -849,14 +849,17 @@ where
     deserialize_named_map(deserializer, |_, value| T::deserialize(value))
 }
 
-/// Quote TOML names that need escaping. A URL pasted as a name can carry
-/// credentials or a token, so never reproduce it in a diagnostic.
-fn diagnostic_key(name: &str) -> toml_edit::Key {
-    toml_edit::Key::new(if name.contains("://") {
+/// URL-shaped keys may carry credentials. Mask them only for display.
+pub(crate) fn redact_url_key(name: &str) -> &str {
+    if name.contains("://") {
         "<redacted>"
     } else {
         name
-    })
+    }
+}
+
+fn diagnostic_key(name: &str) -> toml_edit::Key {
+    toml_edit::Key::new(redact_url_key(name))
 }
 
 /// Serde buffers flattened entries without TOML's key-aware map access.

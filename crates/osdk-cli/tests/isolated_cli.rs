@@ -1279,6 +1279,13 @@ node = "20"
     );
     assert!(stderr.contains("did you mean `tools`?"), "{stderr}");
     assert!(!stderr.contains("private-value"), "{stderr}");
+
+    let denied = run_isolated(temp.path(), &["--offline", "deps", "--list"]);
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(denied.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("  magic -- "), "{stderr}");
+    assert!(stderr.contains("  <redacted> -- "), "{stderr}");
+    assert!(!stderr.contains("private-value"), "{stderr}");
 }
 
 #[test]
