@@ -691,9 +691,10 @@ async fn prepare_cached_artifact(
 ) -> Result<()> {
     let _cache_lease = crate::cache::downloads::Lease::acquire(&ctx.dirs)?;
     crate::cache::downloads::record(&ctx.dirs, cached, false)?;
+    let display_name = pipeline::diagnostic_filename(file_name);
     if cached.exists() {
         let validation = validate_cached_artifact(cached).and_then(|()| {
-            pipeline::verify::verify_file(cached, &checksum.hex, checksum.algo, file_name)
+            pipeline::verify::verify_file(cached, &checksum.hex, checksum.algo, &display_name)
         });
         match validation {
             Ok(()) => return Ok(()),
@@ -706,10 +707,9 @@ async fn prepare_cached_artifact(
             },
         }
     } else if ctx.config.settings.offline {
-        return Err(Error::other(format!(
-            "offline artifact cache miss for {}",
-            cached.display()
-        )));
+        return Err(pipeline::offline_artifact_cache_miss(
+            cached.with_file_name(display_name).display(),
+        ));
     }
     let client = secure_client(url, HTTP_REQUEST_TIMEOUT).await?;
     let response = client
@@ -1242,6 +1242,31 @@ mod tests {
         ]);
         let error = backend.artifact(&version).unwrap_err();
         assert!(error.to_string().contains("public sha256"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn offline_http_cache_miss_identifies_the_cache_entry_and_how_to_fetch_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = test_ctx(temp.path());
+        ctx.config.settings.offline = true;
+        let cached = ctx.dirs.downloads().join("tool.zip#secret");
+        let error = prepare_cached_artifact(
+            &ctx,
+            "https://does-not-resolve.invalid/tool.zip",
+            "tool.zip#secret",
+            &Checksum {
+                algo: HashAlgo::Sha256,
+                hex: "a".repeat(64),
+            },
+            &cached,
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("tool.zip"), "{message}");
+        assert!(message.contains("without --offline"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!message.contains("does-not-resolve.invalid"), "{message}");
     }
 
     #[tokio::test]

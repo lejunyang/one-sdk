@@ -41,18 +41,24 @@ impl ActiveVersion {
         }
     }
 
+    /// The declaration and its ordered asdf or pyenv fallbacks.
+    pub fn candidates(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.spec)
+            .chain(&self.fallbacks)
+            .map(String::as_str)
+    }
+
     /// The spec to run: the declared one when `installed` accepts it, else
     /// the first fallback that it accepts, else the declared one (which is
     /// then reported as not installed, naming what the file asked for first).
     pub fn choose_installed(&self, installed: impl Fn(&str) -> bool) -> String {
-        if self.fallbacks.is_empty() || installed(&self.spec) {
+        if self.fallbacks.is_empty() {
             return self.spec.clone();
         }
-        self.fallbacks
-            .iter()
-            .find(|fallback| installed(fallback))
+        self.candidates()
+            .find(|candidate| installed(candidate))
             .unwrap_or(&self.spec)
-            .clone()
+            .to_owned()
     }
 }
 

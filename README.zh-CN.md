@@ -130,7 +130,7 @@ osdk use -g node@20
 # 为当前项目固定版本。
 osdk use python@3.12
 
-# 查看当前目录实际使用的版本。
+# 查看当前目录选用的运行时，缺少的版本会标出 [未安装]。
 osdk current
 
 # 启用按目录自动切换。
@@ -957,6 +957,8 @@ osdk --require-checksums install github:sharkdp/fd
 osdk --attestations required install github:cli/cli@latest
 ```
 
+离线安装 SDK 时，如果归档缺失或解压失败，报错会列出文件名。处理方法见[离线模式](site/guide/sources/offline.md)。
+
 每个命令只按它实际能做的事请求审阅：`install`/`use`/`upgrade` 看校验设置与
 下载来源，`osdk run` 看 `[task]`，`pkg apply` 只看在本机适用的
 `[sys.pkg]` 条目——model 配置在任何情况下都不要求信任。仅声明安装哪些工具或包
@@ -1121,10 +1123,9 @@ osdk doctor --verify --tool node
 osdk install --force node@20.11.1
 ```
 
-`doctor --verify` 会重新哈希每个已安装文件，指出安装之后被改动的那些——工具自更新、手工改动、
-备份只恢复一半都会留下这种痕迹。普通 `install` 把已存在的安装视为已完成，不会修复它；`--force`
-会用锁定的版本覆盖重装。校验会读取每个文件，因此需显式开启——普通 `doctor` 仍然很快，执行路径上
-也不做任何哈希。
+`doctor --verify` 会核对安装清单中的工具名和版本，再重新哈希清单列出的文件。
+工具自更新、手工改动或备份恢复不完整造成的差异都会列出来。普通 `install` 会跳过已有安装，
+可用 `--force` 重装受影响的版本。只有开启 `--verify` 才会逐个读取文件，不影响普通诊断和工具启动。
 
 动态工具按每个安装身份的实际目录校验。新安装的 PyPI 工具会记录完整性基线；旧安装需用 `--force` 重装后建立基线。Python 字节码缓存不参与校验。
 

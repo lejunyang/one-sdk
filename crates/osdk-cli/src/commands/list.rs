@@ -1,6 +1,8 @@
 //! `list` command handlers (split from commands.rs).
 
 use super::*;
+use osdk_core::backend::Ctx;
+use osdk_core::version::resolver::ActiveVersion;
 
 pub fn completions(shell: crate::cli::CompletionShell) -> Result<()> {
     let shell = clap_complete::Shell::from(shell);
@@ -158,65 +160,40 @@ pub fn current(app: &App, tool: Option<String>) -> Result<()> {
     for backend in backends {
         let selection = osdk_core::execution::resolve(&app.ctx, backend.as_ref(), &cwd)?;
         let overridden = overridden_declarations(&selection.evidence);
-        if let Some(osdk_core::execution::ExecutionTarget::System(system)) = &selection.target {
-            any = true;
-            println!(
+        match selection.target {
+            Some(osdk_core::execution::ExecutionTarget::System(system)) => println!(
                 "{} {} (system: {})",
                 backend.id(),
                 system.version.as_deref().unwrap_or("unknown; not probed"),
                 system.executable.display()
-            );
-            print_overridden(&overridden);
-            continue;
-        }
-        if let Some(av) = selection
-            .target
-            .and_then(|target| match target {
-                osdk_core::execution::ExecutionTarget::Managed(active) => Some(active),
-                osdk_core::execution::ExecutionTarget::System(_) => None,
-            })
-            .map(|active| {
-                // An asdf / pyenv fallback runs when the first entry is not
-                // installed; show the one that runs.
-                let spec = if active.fallbacks.is_empty() {
-                    active.spec.clone()
+            ),
+            Some(osdk_core::execution::ExecutionTarget::Managed(active)) => {
+                let (spec, missing) = current_spec(&app.ctx, backend.as_ref(), &active);
+                let suffix = if missing {
+                    format!(" [{}]", t!("label.not_installed"))
                 } else {
-                    let installed = backend.list_installed(&app.ctx).unwrap_or_default();
-                    active.choose_installed(|spec| {
-                        osdk_core::version::installed_match(
-                            &app.ctx,
-                            backend.id(),
-                            spec,
-                            active.is_range,
-                            &installed,
-                        )
-                        .is_some()
-                    })
+                    String::new()
                 };
-                (spec, Some(active.source))
-            })
-            .or_else(|| {
-                osdk_core::shim::dynamic_request_from_config(&app.ctx, backend.id())
-                    .map(|request| (request.spec.to_string(), None))
-            })
-        {
-            any = true;
-            println!(
-                "{} {} ({})",
-                backend.id(),
-                av.0,
-                av.1.as_ref()
-                    .map(describe_origin)
-                    .unwrap_or_else(|| "config value".to_string())
-            );
-            print_overridden(&overridden);
-        } else if !overridden.is_empty() {
-            // Declarations exist but none applies; say why rather than staying
-            // silent about a file the user can see.
-            any = true;
-            println!("{} (no applicable declaration)", backend.id());
-            print_overridden(&overridden);
+                println!(
+                    "{} {spec} ({}){suffix}",
+                    backend.id(),
+                    describe_origin(&active.source)
+                );
+            }
+            None => {
+                if let Some(request) =
+                    osdk_core::shim::dynamic_request_from_config(&app.ctx, backend.id())
+                {
+                    println!("{} {} (config value)", backend.id(), request.spec);
+                } else if !overridden.is_empty() {
+                    println!("{} (no applicable declaration)", backend.id());
+                } else {
+                    continue;
+                }
+            }
         }
+        any = true;
+        print_overridden(&overridden);
     }
     // Excluded entries are reported here rather than omitted. A tool that is
     // in the config yet absent from `current` otherwise looks like a mistake in
@@ -233,6 +210,59 @@ pub fn current(app: &App, tool: Option<String>) -> Result<()> {
         println!("{}", t!("msg.no_active"));
     }
     Ok(())
+}
+
+/// Keep both the declared spelling for `current` and the concrete version for
+/// `where`. Matching a Rust registration can require a rustup lookup.
+fn choose_installed_spec(
+    ctx: &Ctx,
+    active: &ActiveVersion,
+    installed: &[String],
+) -> (String, Option<String>) {
+    for candidate in active.candidates() {
+        let spec = active
+            .expand_alias(&ctx.config, candidate)
+            .unwrap_or_else(|_| candidate.to_string());
+        if let Some(version) = osdk_core::version::installed_match(
+            ctx,
+            &active.tool,
+            &spec,
+            active.is_range,
+            installed,
+        ) {
+            return (candidate.to_owned(), Some(version));
+        }
+    }
+    (active.spec.clone(), None)
+}
+
+/// Keep the selected spelling, even when an alias or prefix matches a concrete install.
+/// A completion marker counts for tools without launchers (e.g. Android platforms).
+fn current_spec(ctx: &Ctx, backend: &dyn Backend, active: &ActiveVersion) -> (String, bool) {
+    // A dynamic package can belong to the project and have no managed inventory.
+    // Only list its versions if an asdf fallback already requires the lookup.
+    let dynamic = backend.id().contains(':');
+    if dynamic && active.fallbacks.is_empty() {
+        return (active.spec.clone(), false);
+    }
+    let Ok(installed) = backend.list_installed(ctx) else {
+        return (active.spec.clone(), false);
+    };
+    let (spec, version) = choose_installed_spec(ctx, active, &installed);
+    // A config key can itself stand for a dynamic request. LTS membership
+    // needs catalogue metadata, which this local listing does not fetch.
+    let missing = version.is_none()
+        && !dynamic
+        && active
+            .expand_alias(&ctx.config, &spec)
+            .is_ok_and(|selector| {
+                !selector.contains(':')
+                    && !matches!(
+                        VersionSpec::parse(&selector),
+                        VersionSpec::System | VersionSpec::Lts(_)
+                    )
+            });
+    (spec, missing)
 }
 
 /// The declarations that lost to the selected one, as readable lines.
@@ -411,37 +441,23 @@ pub fn where_cmd(app: &App, tool: String, global: bool, bins: bool) -> Result<()
                 &app.ctx.config,
                 backend.idiomatic_files(),
             )?;
-            let resolved = if let Some(active) = active {
-                let expand = |spec: &str| active.expand_alias(&app.ctx.config, spec);
-                let spec = active.choose_installed(|candidate| {
-                    let candidate = expand(candidate).unwrap_or_else(|_| candidate.to_string());
-                    osdk_core::version::installed_match(
-                        &app.ctx,
-                        backend.id(),
-                        &candidate,
-                        active.is_range,
-                        &installed,
-                    )
-                    .is_some()
-                });
-                Some((expand(&spec)?, active.is_range))
-            } else {
-                dynamic_request.map(|request| (request.spec.to_string(), false))
-            };
-            match resolved {
-                Some((spec, is_range)) => osdk_core::version::installed_match(
+            let selected = if let Some(active) = active {
+                let (spec, version) = choose_installed_spec(&app.ctx, &active, &installed);
+                // Preserve alias errors on the chosen declaration.
+                active.expand_alias(&app.ctx.config, &spec)?;
+                version
+            } else if let Some(request) = dynamic_request {
+                osdk_core::version::installed_match(
                     &app.ctx,
                     backend.id(),
-                    &spec,
-                    is_range,
+                    &request.spec.to_string(),
+                    false,
                     &installed,
                 )
-                .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
-                None => installed
-                    .into_iter()
-                    .last()
-                    .ok_or_else(|| anyhow!("{} is not installed", req.backend))?,
-            }
+            } else {
+                installed.into_iter().last()
+            };
+            selected.ok_or_else(|| anyhow!("{} is not installed", req.backend))?
         }
     };
     let dir = if let Some(npm) = npm_backend {

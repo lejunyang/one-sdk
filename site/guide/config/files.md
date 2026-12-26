@@ -24,6 +24,11 @@ osdk config migrate [--dry-run] [-g]
 `config path` 显示配置目录、用户配置文件和当前发现的项目配置。`config list` 显示
 部分解析结果而非原始 TOML；它不会列出 `yes`、`lang`、所有 source 细节等全部字段。
 
+如果 `config list` 报配置错误，先看文件名和字段路径。例如，`settings.jobs` 指
+`[settings]` 下的 `jobs`，应写 `jobs = 8`。`sources.node.custom[1].kind` 指第二个
+`[[sources.node.custom]]` 的 `kind`。下标从 0 开始。使用 `extends` 时，字段路径对应
+合并后的配置，也要检查继承的文件。
+
 `get` / `set` / `unset` 默认作用于**项目配置**，`-g` 才是用户配置——与 `git config`、
 `npm config` 一致。`get` 默认返回合并后的生效值（含默认值与环境变量覆盖），`-g` 只读
 用户那一层。

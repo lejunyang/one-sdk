@@ -1,13 +1,15 @@
 # `osdk current`
 
-显示当前目录实际生效的工具版本。
+显示当前目录选中的工具版本和来源。
 
 ```bash
 osdk current [TOOL]
 ```
 
-不带参数列全部选择；带参数只查一个工具。结果来自配置分层与版本解析，不等同于
-“本机安装了什么”（后者用 `list`）。
+不带参数列全部选择，带参数只查一个工具。托管运行时没有匹配的本地版本时，
+行尾会显示 `[未安装]`（英文 `[not installed]`），命令仍成功退出，不会触发安装。
+锁文件选定具体版本时按该版本检查。动态包、`system` 和未锁定的 LTS 选择器不加此标记。
+需要确认安装状态时，用 `list` 看本地版本，或用 `where` 定位安装目录。
 
 ```bash
 osdk current
@@ -39,7 +41,8 @@ osdk current pnpm --sources --probe
 
 严格策略需要 system 验证时，`resolution_status=verification-required` 和 `candidate`
 表示临时排序结果。`--probe` 才允许有界原生版本探测（JS 管理器可能探测选中的 Node），
-经过配置 trust 门禁，不安装缺失运行时。现有不带 `--sources` 的 current 行为保持不变。
+经过配置 trust 门禁，不安装缺失运行时。对托管版本，`selected.executable` 始终为 `null`，
+不能用它判断版本是否已安装。
 
 JSON 为单个 `schema_version=1` 对象，包含 tool/project/configured_order/effective_order/
 tool_conflicts/inventory_complete/sources/evidence/selected/resolution_status/error/notes。

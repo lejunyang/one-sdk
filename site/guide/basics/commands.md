@@ -123,14 +123,16 @@ osdk reshim
 | --- | --- |
 | `list [TOOL]` | 列出带完成标记的本地版本；无参数时包括全部已注册 backend 和磁盘上发现的 inventory 型动态工具，包括 GitHub、Cargo 与 Go command 工具 |
 | `list-remote TOOL [FILTER]` | 列出远端稳定版本；可选 `FILTER` 是字符串前缀，不列预发布版本 |
-| `current [TOOL]` | 显示当前目录解析到的原始版本请求和来源；不保证版本已安装，也不是远端解析后的精确版本。多个声明竞争时，在该工具下缩进列出落选的声明（`shadowed`/`ignored` 及原因）；完整结构化记录用 `current TOOL --sources --json` |
+| `current [TOOL]` | 显示当前目录选中的版本或选择器及来源。托管运行时找不到匹配的本地版本时，行尾会标出 `[未安装]`。落选的声明（`shadowed`/`ignored` 及原因）缩进列在下方。结构化来源诊断用 `current TOOL --sources --json`。 |
 | `where TOOL[@VERSION]` | 带显式选择器（含 `21`、`21.0.12` 这类前缀或省略 build 号的版本）时，只按与安装相同的匹配规则在已安装版本中选择，选不到即报错，不读取项目当前版本；Rust 的 `@latest` 例外：存在同名登记时查询该登记，否则像裸 `rust` 一样解析当前选择；裸工具名解析当前激活版本（项目生态文件、配置、动态 shim 请求），都没有时取已安装列表最后一项 |
 | `reshim` | 为所有已安装的内置及 inventory 型动态工具重新生成 shim，并协调 npm/npx 路由 |
 
-因此，`osdk current node` 与 `osdk where node` 回答的是不同问题：前者显示项目
-选择（不要求已安装），后者给出一个已安装目录——裸工具名跟随当前激活版本，显式
-`where node@<选择器>` 则严格按选择器在已安装版本中定位。脚本需要确定路径时应写
-明选择器；涉及 Rust 卸载时应写实际工具链名，因为没有同名登记的 `rust@latest` 在
+例如项目声明 Node 20，锁文件选定了本机缺少的 20.11.1。即使装了其他 20.x 版本，
+`osdk current node` 仍会显示 `node 20.11.1 (project …/osdk.toml) [未安装]`，
+成功退出，不会安装工具。`npm:prettier` 这类动态包不加此标记。
+
+用 `where node` 查看当前选中版本的安装目录，脚本要找指定版本时写
+`where node@<选择器>`。卸载 Rust 时应写实际工具链名，因为没有同名登记的 `rust@latest` 在
 `where` 与 `uninstall` 中采用不同回退规则。
 
 ## 临时执行

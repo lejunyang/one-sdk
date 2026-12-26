@@ -43,7 +43,12 @@ PowerShell 的包装会保留你已有的 `prompt`：激活时捕获当前 `prom
 
 活跃版本由共享 `resolve_active_config` / `resolve_selection` 路径选择。`settings.precedence.tool_order` 按来源类型排序，同类选最近声明；`tool_conflicts` 控制冲突检查。项目 `extends`、原生文件与全局配置的完整规则见[版本解析](./resolution#可配置的声明优先级)。显式版本与锁重放不参与重新排序。
 
-激活、shim 和 `osdk where` 共用已安装版本匹配。Java 和 Python 按各自的发行版
+普通 `osdk current` 应用锁定版本后，按托管运行时的本地版本列表检查安装状态。
+匹配时展开别名，asdf 或 pyenv 有多个候选时按原写法显示首个匹配项。工具没有启动命令也可以算已安装。
+动态包、`system`、未锁定的 LTS 选择器以及读不到本地列表时都不标缺失。
+`--sources --json` 对托管版本始终返回 `executable: null`，已安装的也一样。
+
+激活、shim、`osdk current` 和 `osdk where` 共用已安装版本匹配。Java 和 Python 按各自的发行版
 或实现身份查找。Rust 按完整登记名查找自定义工具链，包括 `1.98.0-local.1` 这类
 看起来像版本号的名字。数字版本回退只匹配发行版本。其他工具先用完整
 选择器匹配，找不到时再尝试去掉发行版前缀。

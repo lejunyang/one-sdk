@@ -1253,6 +1253,35 @@ fn android_license_export_skips_managed_root_and_directory_aliases() {
 }
 
 #[test]
+fn config_warnings_distinguish_unknown_keys_from_sections() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("osdk.toml"),
+        r#"
+magic = "private-value"
+"https://private-value@example.org/" = true
+[toolz]
+node = "20"
+"#,
+    )
+    .unwrap();
+
+    let output = run_isolated(temp.path(), &["config", "list"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("`magic` is not an osdk config key"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`toolz` is not an osdk config section"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("did you mean `tools`?"), "{stderr}");
+    assert!(!stderr.contains("private-value"), "{stderr}");
+}
+
+#[test]
 fn config_list_uses_only_isolated_directories() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated(temp.path(), &["config", "list"]);
@@ -3575,7 +3604,11 @@ fn model_import_rejects_conflicting_project_state_and_non_reproducible_views() {
 /// count as rebuilt.
 #[test]
 fn rebuilding_a_view_names_the_models_it_could_not_restore() {
-    let temporary = tempfile::tempdir().unwrap();
+    // Both names also appear in the error path. Only the model field counts.
+    let temporary = tempfile::Builder::new()
+        .prefix("baseline-addon-")
+        .tempdir()
+        .unwrap();
     let root = temporary.path();
     for name in ["base", "addon"] {
         let input = root.join(format!("{name}.safetensors"));
@@ -3611,9 +3644,13 @@ fn rebuilding_a_view_names_the_models_it_could_not_restore() {
     std::fs::remove_file(root.join("data/models/addon/current.json")).unwrap();
     let partial = rebuild();
     assert!(!partial.status.success());
-    let reasons = String::from_utf8_lossy(&partial.stderr).into_owned();
-    assert!(reasons.contains("addon"), "{reasons}");
-    assert!(!reasons.contains("base"), "{reasons}");
+    let reasons = String::from_utf8_lossy(&partial.stderr);
+    let missing: Vec<_> = reasons
+        .lines()
+        .filter_map(|line| line.strip_prefix("[comfyui/default] "))
+        .map(|entry| entry.split_once(": ").expect("model and reason").0)
+        .collect();
+    assert_eq!(missing, ["addon"], "{reasons}");
     assert!(view.join("base.safetensors").is_file());
 }
 
@@ -6244,6 +6281,128 @@ fn python_find_reports_managed_path_and_system_layers() {
     assert!(stdout.contains(&managed.display().to_string()));
     assert!(stdout.contains("path\t-\t"));
     assert!(stdout.contains(&path_python.display().to_string()));
+}
+
+#[test]
+fn offline_node_cache_miss_names_the_archive_and_explains_how_to_fetch_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let name = node_archive_name("22.11.0");
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    let partial = downloads.join(format!("{name}.partial"));
+    let metadata = downloads.join(format!("{name}.partial.json"));
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(&partial, b"partial").unwrap();
+    std::fs::write(
+        &metadata,
+        br#"{"url":"https://example.test/?token=secret"}"#,
+    )
+    .unwrap();
+
+    for (lang, hint) in [("en", "without --offline"), ("zh", "去掉 --offline")] {
+        let output = run_isolated(
+            root,
+            &["--lang", lang, "--offline", "install", "node@22.11.0"],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        for detail in ["node@22.11.0", &name, hint, "OSDK_OFFLINE=false"] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(!error.contains("secret"), "{error}");
+        assert!(!downloads.join(&name).exists());
+        assert!(!root.join("installs/node/22.11.0").exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), b"partial");
+        assert!(metadata.exists());
+    }
+}
+
+fn node_archive_name(version: &str) -> String {
+    let platform = osdk_core::platform::Platform::current();
+    let os = platform.os.node_token();
+    let arch = platform.arch.node_token();
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    format!("node-v{version}-{os}-{arch}.{extension}")
+}
+
+#[test]
+fn offline_node_extraction_failure_names_the_archive_and_keeps_the_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let name = node_archive_name("22.11.0");
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    let archive = downloads.join(&name);
+    let source = downloads.join(format!("{name}.source-url"));
+    let url = b"https://example.test/archive?token=secret";
+    std::fs::create_dir_all(&downloads).unwrap();
+    std::fs::write(&source, url).unwrap();
+
+    for (bytes, lang, state, hint) in [
+        (&b""[..], "en", "did not download", "without --offline"),
+        (&[0x41; 300][..], "zh", "不会重新下载", "去掉 --offline"),
+    ] {
+        std::fs::write(&archive, bytes).unwrap();
+        let output = run_isolated(
+            root,
+            &["--lang", lang, "-v", "--offline", "install", "node@22.11.0"],
+        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        let cause = if cfg!(windows) {
+            "zip open"
+        } else {
+            "failed to iterate over archive"
+        };
+        for detail in ["node@22.11.0", &name, state, hint, cause] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(!error.contains("secret"), "{error}");
+        assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), url);
+        assert!(!root.join("installs/node/22.11.0").exists());
+    }
+}
+
+#[test]
+fn offline_locked_archive_hides_url_suffixes_without_changing_cache_identity() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let platform = platform_key();
+    // Windows cannot store '?' in a filename, but accepts a URL fragment.
+    let marker = if cfg!(windows) { '#' } else { '?' };
+    let name = format!("fixture.zip{marker}token=private-name&filename=fixture.zip");
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode = \"22.11.0\"\n").unwrap();
+    std::fs::write(
+        root.join("osdk.lock"),
+        format!(
+            r#"schema = 4
+[platforms.{platform}.tools.node]
+request = "22.11.0"
+version = "22.11.0"
+[platforms.{platform}.tools.node.artifact]
+url = "https://example.test/fixture.zip?token=private-url"
+file_name = "{name}"
+"#
+        ),
+    )
+    .unwrap();
+    let downloads = root.join("cache/downloads/node/22.11.0");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let archive = downloads.join(&name);
+    for (cached, expected) in [(false, "offline artifact cache miss"), (true, "zip open")] {
+        if cached {
+            std::fs::write(&archive, b"incomplete").unwrap();
+        }
+        let output = run_isolated(root, &["--offline", "-v", "install"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains("node@22.11.0 (fixture.zip)"), "{error}");
+        assert!(!error.contains("private-"), "{error}");
+        assert!(!downloads.join("fixture.zip").exists());
+        assert_eq!(archive.exists(), cached);
+    }
+    assert_eq!(std::fs::read(archive).unwrap(), b"incomplete");
 }
 
 #[test]
@@ -16010,6 +16169,121 @@ fn a_broken_manifest_inside_a_root_fails_closed() {
 }
 
 #[test]
+fn doctor_verifies_remaining_files_and_versions_after_a_directory_becomes_a_file() {
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    // Obstruct the version-local npm inventory as well as the manifest check.
+    let parent = if cfg!(windows) { "node_modules" } else { "lib" };
+    for version in ["1.0.0", "2.0.0", "3.0.0"] {
+        let root = temp.path().join("installs/node").join(version);
+        let dir = root.join(parent);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x.js"), b"original").unwrap();
+        std::fs::write(root.join("other"), b"original").unwrap();
+        Manifest::record_tree(&root, "node", version).unwrap();
+        std::fs::write(root.join(".osdk-complete"), b"").unwrap();
+        std::fs::write(root.join("other"), b"changed").unwrap();
+        if version == "2.0.0" {
+            std::fs::remove_file(dir.join("x.js")).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            std::fs::write(dir, b"replacement").unwrap();
+        }
+    }
+
+    let output = run_isolated(temp.path(), &["doctor", "--verify", "--tool", "node"]);
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(&format!("{parent}: file type changed")),
+        "{report}"
+    );
+    assert!(
+        report.contains(&format!("{parent}/x.js: missing")),
+        "{report}"
+    );
+    assert_eq!(
+        report.matches("other: contents changed").count(),
+        3,
+        "{report}"
+    );
+    assert!(
+        report.contains("checked 3 install(s), 3 changed"),
+        "{report}"
+    );
+    // On Unix the version-local inventory fails with ENOTDIR. Only --verify
+    // downgrades that error to a warning to show the full drift report.
+    #[cfg(unix)]
+    {
+        assert!(report.contains("lib/node_modules"), "{report}");
+        let plain = run_isolated(temp.path(), &["doctor"]);
+        assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("lib/node_modules"));
+    }
+}
+
+#[test]
+fn doctor_verifies_manifest_identity_even_when_recorded_files_match() {
+    use osdk_core::store::manifest::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let installs = temp.path().join("installs/node");
+    let root = installs.join("99.0.0");
+    let version = "Release/2026";
+    let encoded = installs.join(osdk_core::dirs::sanitize_version_component(version));
+    for install in [&root, &encoded, &installs.join("1.0.0")] {
+        std::fs::create_dir_all(install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), b"").unwrap();
+    }
+    std::fs::write(root.join("node"), b"original").unwrap();
+    Manifest::record_tree(&root, "node", "99.0.0").unwrap();
+    Manifest::record_tree(&encoded, "nodejs", version).unwrap();
+    std::fs::write(root.join("runtime-cache"), b"generated").unwrap();
+    let verify = || {
+        let output = run_isolated(temp.path(), &["doctor", "--verify", "--tool", "nodejs"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let clean = verify();
+    assert!(clean.contains("checked 2 install(s), 0 changed"), "{clean}");
+    assert!(clean.contains("node@Release/2026 ... ok"), "{clean}");
+    assert!(
+        clean.contains("node@1.0.0 : no manifest recorded"),
+        "{clean}"
+    );
+
+    let mut manifest = Manifest::load(&root).unwrap();
+    manifest.version = "99.0.1".into();
+    manifest.save(&root).unwrap();
+    let report = verify();
+    assert!(
+        report.contains("checked 2 install(s), 1 changed"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            r#".osdk-manifest.json: version mismatch (expected "99.0.0", found "99.0.1")"#
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("osdk install --force node@99.0.0"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("osdk install --force node@99.0.1"),
+        "{report}"
+    );
+
+    manifest.files[0].path = "node-renamed".into();
+    manifest.save(&root).unwrap();
+    let report = verify();
+    assert!(report.contains("node@99.0.0 ... 2 changed"), "{report}");
+    assert!(report.contains("version mismatch"), "{report}");
+    assert!(report.contains("node-renamed: missing"), "{report}");
+}
+
+#[test]
 fn doctor_verifies_all_dynamic_identity_roots() {
     use osdk_core::{
         dirs::{Dirs, InstallLocator},
@@ -16082,6 +16356,30 @@ fn doctor_verifies_all_dynamic_identity_roots() {
         "{report}"
     );
     assert!(report.contains("payload.py: contents changed"), "{report}");
+
+    let mut manifest = Manifest::load(&roots[0]).unwrap();
+    manifest.tool = "pypi:other".into();
+    manifest.version = "6.2".into();
+    manifest.save(&roots[0]).unwrap();
+    let report = verify();
+    assert!(
+        report.contains("checked 2 install(s), 2 changed"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            r#".osdk-manifest.json: tool mismatch (expected "pypi:cowsay", found "pypi:other")"#
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains(r#"version mismatch (expected "6.1", found "6.2")"#),
+        "{report}"
+    );
+    assert!(
+        report.contains("osdk install --force pypi:cowsay@6.1"),
+        "{report}"
+    );
 }
 
 /// An install extracted by osdk 0.0.9 holds each zip symlink as a plain file

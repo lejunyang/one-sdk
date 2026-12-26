@@ -20,4 +20,7 @@ osdk trust prune [--dry-run]
 `pkg apply` 只看在本机适用的 `[sys.pkg]` 条目；`models` 不要求信任。受管内容变化后
 旧摘要不再授权新内容。不可访问路径不会被 prune，因为它可能只是未挂载磁盘。
 
+`osdk config list` 遇到未知顶层键或配置段时会警告并忽略。先检查拼写，尤其是
+`[toolz]` 这类近似名称。需要检查信任的命令仍会要求批准未知键和配置段。
+
 CLI 与 shim 共用同一份批准。在 macOS 和 Windows 上，新增仅含 Linux 软件包的 `[sys.pkg]` 段后，原有 registry 批准仍可用于启动工具。

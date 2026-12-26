@@ -503,8 +503,8 @@ pub enum Command {
 
     /// Diagnostics: dirs, mirrors, same-fs, link mode.
     Doctor {
-        /// Also re-hash every installed file and report what no longer matches
-        /// what osdk installed.
+        /// Check each manifest's tool and version against the install, then
+        /// re-hash the listed files and report changes.
         ///
         /// osdk verifies downloads, but nothing re-checks them afterwards, so a
         /// tool that updates itself in place, a manual edit, or a partially

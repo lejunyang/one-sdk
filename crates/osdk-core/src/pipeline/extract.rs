@@ -44,10 +44,10 @@ impl ArchiveKind {
             }
             #[cfg(not(feature = "install"))]
             {
-                Err(Error::UnsupportedArchive(name.to_string()))
+                Err(Error::UnsupportedArchive(super::diagnostic_filename(name)))
             }
         } else {
-            Err(Error::UnsupportedArchive(name.to_string()))
+            Err(Error::UnsupportedArchive(super::diagnostic_filename(name)))
         }
     }
 }

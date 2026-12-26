@@ -142,7 +142,7 @@ osdk use -g node@20
 # Pin a version for the current project.
 osdk use python@3.12
 
-# See what this directory will use.
+# Check the selected runtimes. [not installed] marks a missing version.
 osdk current
 
 # Enable automatic per-directory switching.
@@ -1097,6 +1097,8 @@ osdk --require-checksums install github:sharkdp/fd
 osdk --attestations required install github:cli/cli@latest
 ```
 
+If an offline SDK install cannot find or extract an archive, the error names the file. See [offline mode](site/en/guide/sources/offline.md) for recovery steps.
+
 Each command asks for review only on what it can do: `install`/`use`/`upgrade`
 cover verification settings and download sources, `osdk run` covers `[task]`, and
 `pkg apply` covers the `[sys.pkg]` entries that apply on this machine -- model
@@ -1293,12 +1295,11 @@ osdk doctor --verify --tool node
 osdk install --force node@20.11.1
 ```
 
-`doctor --verify` re-hashes every installed file and names the ones that changed
-after installation, which is what a tool's own self-update, a manual edit or a
-half-restored backup leaves behind. A plain `install` treats an existing install
-as done and will not repair it; `--force` reinstalls the pinned version over it.
-Verification reads every file, so it is opt-in — plain `doctor` stays fast and
-nothing on the execution path hashes anything.
+`doctor --verify` checks the tool and version in the install manifest, then
+re-hashes the files it lists. It reports mismatches caused by a self-update,
+a manual edit or an incomplete restore. Plain `install` skips existing installs.
+Use `--force` to reinstall the affected version. Only `--verify` reads every
+listed file, so ordinary diagnostics and tool startup stay fast.
 
 Dynamic installs are checked at each identity-specific root. Newly installed PyPI tools record an integrity baseline; reinstall older PyPI installs with `--force` to create one. Python bytecode caches are excluded.
 

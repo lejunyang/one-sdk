@@ -120,12 +120,17 @@ impl Manifest {
 /// What a manifest check found wrong with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftKind {
+    /// The manifest describes a different tool or version.
+    ManifestMismatch {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
     /// The file the manifest recorded is gone.
     Missing,
     /// The bytes on disk hash to something else.
     Modified { expected: String, actual: String },
-    /// A regular file was replaced by a link, or a link by a file. Worth
-    /// separating from `Modified`: a link can point outside the install.
+    /// A file, link or directory has been replaced with a different kind.
     KindChanged,
     /// The recorded symlink now points elsewhere.
     TargetChanged { expected: String, actual: String },
@@ -145,6 +150,21 @@ pub struct Drift {
 impl std::fmt::Display for Drift {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.kind {
+            DriftKind::ManifestMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{}: {}",
+                self.path,
+                crate::t!(
+                    "doctor.verify_manifest_mismatch",
+                    field = field,
+                    expected = format_args!("{expected:?}"),
+                    actual = format_args!("{actual:?}")
+                )
+            ),
             DriftKind::Missing => write!(f, "{}: missing", self.path),
             DriftKind::Modified { .. } => write!(f, "{}: contents changed", self.path),
             DriftKind::KindChanged => write!(f, "{}: file type changed", self.path),
@@ -163,8 +183,8 @@ impl std::fmt::Display for Drift {
 }
 
 impl Manifest {
-    /// Re-hash everything this manifest recorded and report what no longer
-    /// matches.
+    /// Check recorded files only. Use [`Self::verify_install`] when the
+    /// installed tool and version are known independently.
     ///
     /// osdk verifies bytes as they are downloaded, but nothing re-checked them
     /// afterwards, so anything that rewrote an install in place -- a tool's own
@@ -176,9 +196,49 @@ impl Manifest {
     /// Reads every file, so it belongs behind an explicit command rather than
     /// on the execution path.
     pub fn verify(&self, install_dir: &Path) -> Result<Vec<Drift>> {
+        self.verify_files(install_dir, &self.tool, Vec::new())
+    }
+
+    /// Compare against the backend and version discovered independently of
+    /// this manifest. The install directory itself may be a fingerprint.
+    pub fn verify_install(
+        &self,
+        install_dir: &Path,
+        tool: &str,
+        version: &str,
+        aliases: &[&str],
+    ) -> Result<Vec<Drift>> {
         let mut drift = Vec::new();
+        let mut mismatch = |field, expected: &str, actual: &str| {
+            drift.push(Drift {
+                path: MANIFEST_FILE.into(),
+                kind: DriftKind::ManifestMismatch {
+                    field,
+                    expected: expected.into(),
+                    actual: actual.into(),
+                },
+            });
+        };
+        if self.tool != tool && !aliases.contains(&self.tool.as_str()) {
+            mismatch("tool", tool, &self.tool);
+        }
+        if self.version != version {
+            mismatch("version", version, &self.version);
+        }
+        self.verify_files(install_dir, tool, drift)
+    }
+
+    fn verify_files(
+        &self,
+        install_dir: &Path,
+        tool: &str,
+        mut drift: Vec<Drift>,
+    ) -> Result<Vec<Drift>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+
         for entry in &self.files {
-            if is_python_runtime_cache(&self.tool, &entry.path) {
+            // A changed manifest must not change which files we ignore.
+            if is_python_runtime_cache(tool, &entry.path) {
                 continue;
             }
             // The manifest stores forward slashes; rebuild the path component
@@ -192,7 +252,9 @@ impl Manifest {
             }
             let metadata = match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A file replacing a parent can yield either error depending
+                // on the platform. The recorded child is absent in both cases.
+                Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
                     drift.push(Drift {
                         path: entry.path.clone(),
                         kind: DriftKind::Missing,
@@ -243,8 +305,10 @@ impl Manifest {
                         });
                     }
                 }
-                // Directories carry neither a hash nor a target; existence is
-                // all the manifest claimed.
+                (None, None) if !metadata.is_dir() => drift.push(Drift {
+                    path: entry.path.clone(),
+                    kind: DriftKind::KindChanged,
+                }),
                 (None, None) => {}
             }
         }
@@ -307,10 +371,19 @@ mod tests {
 
     #[test]
     fn bytecode_named_files_remain_strict_for_non_python_tools() {
-        let (dir, manifest) = install_with(&[("lib/__pycache__/tool.pyc", b"initial")]);
+        let (dir, mut manifest) = install_with(&[("lib/__pycache__/tool.pyc", b"initial")]);
         std::fs::write(dir.path().join("lib/__pycache__/tool.pyc"), b"tampered").unwrap();
         let drift = manifest.verify(dir.path()).unwrap();
         assert_eq!(drift.len(), 1, "{drift:?}");
+
+        // Changing the header must not grant a non-Python tool cache exclusions.
+        manifest.tool = "python".into();
+        let drift = manifest
+            .verify_install(dir.path(), "demo", "1.0.0", &[])
+            .unwrap();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        assert_eq!(drift[0].path, MANIFEST_FILE);
+        assert!(matches!(drift[1].kind, DriftKind::Modified { .. }));
     }
 
     #[test]
@@ -378,6 +451,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unlisted_parent_replaced_by_a_file_makes_its_children_missing() {
+        let (dir, manifest) = install_with(&[("lib/x.js", b"x"), ("other", b"original")]);
+        let lib = dir.path().join("lib");
+        std::fs::remove_file(lib.join("x.js")).unwrap();
+        std::fs::remove_dir(&lib).unwrap();
+        std::fs::write(lib, b"replacement").unwrap();
+        std::fs::write(dir.path().join("other"), b"changed").unwrap();
+
+        let drift = manifest.verify(dir.path()).unwrap();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        assert_eq!(drift[0].path, "lib/x.js");
+        assert_eq!(drift[0].kind, DriftKind::Missing);
+        assert!(matches!(drift[1].kind, DriftKind::Modified { .. }));
+    }
+
+    #[test]
     fn a_file_swapped_for_a_link_is_caught_as_a_kind_change() {
         // Reported separately from a content change because a link can point
         // outside the install entirely, which content hashing would follow.
@@ -434,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_entries_only_need_to_exist() {
+    fn directory_entries_must_still_be_directories() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("empty")).unwrap();
         let manifest = Manifest {

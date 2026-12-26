@@ -45,6 +45,11 @@ sibling stage，其中包含私有 `home`、`cargo-home`、`target` 与 `tmp` �
 
 锁覆盖下载、验证、解压、CAS 写入、物化和完成标记。固定 backend 串行化**相同 tool/version**；动态 backend 只串行化相同完整安装身份，因此兄弟身份可以独立执行。锁由 [`FileLock`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 持有至函数返回并在 drop 时释放。委托给外部管理器的 backend 不一定经过这条共享归档管线，不能把该锁描述为所有 backend 的无条件保证。
 
+`doctor --verify` 核对 `.osdk-manifest.json` 中的 `tool` 和 `version`。固定工具以
+backend ID 和解码后的目录版本为准，也接受已登记的别名。动态工具逐个核对经目录校验的
+`.osdk-install.json` 身份，避免把安装根的指纹当作版本。发现差异后，文件检查仍按实际
+工具的规则执行。未登记的新增文件不计入变化。
+
 ## CAS 写入与物化
 
 每个普通文件以 BLAKE3 内容 hash 定位到两级 fan-out 路径。SDK 的 `ingest_file` 优先把解压源 rename 到最终对象；跨文件系统时复制到 `.tmp` 后 rename。并发 ingest 依靠最终对象存在性与 rename 竞争，但没有每对象锁。一个细节是 SDK 路径的共享临时名是 `<hash>.tmp`，失败的最终 rename 被忽略；如果最终对象仍不存在，当前实现仍会继续物化并在稍后报缺失/IO 错误，而不是在 ingest 点给出专门的竞争错误。

@@ -62,7 +62,11 @@ A request restored from the lockfile first uses [`locked_install_plan`](https://
 1. Acquire `<tool>/<version>.lock` for a fixed backend. A dynamic backend instead holds an identity-qualified lock through post-processing, `.osdk-install.json` publication, and the completion marker.
 2. If the pipeline is invoked directly and `.osdk-complete` exists, it returns early; when that invocation carries attestation, it reverifies and merges evidence. Normal CLI install usually short-circuits earlier in `install_one_without_shims` and runs only `ensure_post_install`.
 3. Remove a stale install directory that has no completion marker.
-4. Use a stable artifact-cache path; fail immediately on an offline cache miss.
+4. Check the exact artifact-cache path. An offline miss reports the tool, version,
+   filename and how to fetch it online. Partial downloads stay available for resume.
+   A filename derived from a URL can contain a signed query or fragment. The
+   diagnostic omits those suffixes and escapes control characters. Cache lookups
+   and receipts still use the original filename.
 5. Download URLs in plan order. A single URL gets up to three transient-error attempts before the pipeline advances to the next source.
 6. Verify the supplied or previously persisted checksum, and verify attestation plus its authenticated digest when present. Fail when `require_checksums=true` and neither is available.
 7. Extract into a scratch directory under the cache. An optional subdirectory must be relative, contain no `..` or platform prefix, and remain beneath scratch.
@@ -100,6 +104,11 @@ that no empty progress line escapes, multiple transfer updates are visible,
 
 ## Failure semantics and caveats
 
+- An offline extraction failure retains the archive and reports its tool,
+  version and filename alongside the underlying error. The pipeline suggests
+  fetching another copy only when a source is available and no checksum or
+  attestation has already verified the bytes. A failed verification stops
+  before extraction and keeps its own diagnostic.
 - Each source candidate must complete download, checksum/attestation,
   extraction, and required-directory validation before it is accepted. Failure
   in those stages cleans up that attempt and advances to the next source. CAS

@@ -605,6 +605,7 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         "msg.no_matching_versions",
         ("(no matching versions)", "（没有匹配的版本）"),
     );
+    m.insert("label.not_installed", ("not installed", "未安装"));
     m.insert(
         "msg.no_active",
         (
@@ -1959,6 +1960,13 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
     );
     m.insert("doctor.verify_item_ok", ("ok", "正常"));
     m.insert(
+        "doctor.verify_manifest_mismatch",
+        (
+            "{field} mismatch (expected {expected}, found {actual})",
+            "{field} 不匹配（安装值为 {expected}，清单中为 {actual}）",
+        ),
+    );
+    m.insert(
         "doctor.verify_item_drift",
         ("{count} changed", "{count} 处变化"),
     );
@@ -2009,6 +2017,27 @@ pub fn build() -> HashMap<&'static str, (&'static str, &'static str)> {
         (
             "no usable source for `{tool}`: all {tried} candidate(s) failed or were unreachable",
             "`{tool}` 没有可用的源：全部 {tried} 个候选源均失败或不可达",
+        ),
+    );
+    m.insert(
+        "err.offline_artifact_cache_miss",
+        (
+            "offline artifact cache miss for {name}. To fetch it, run once without --offline (set OSDK_OFFLINE=false if needed).",
+            "离线缓存中缺少 {name}。联网后去掉 --offline 再运行一次，必要时设置 OSDK_OFFLINE=false。",
+        ),
+    );
+    m.insert(
+        "err.offline_archive_retry",
+        (
+            "Could not extract cached archive {name}. Offline mode kept the file and did not download it again. If damaged, retry online without --offline (OSDK_OFFLINE=false).",
+            "无法解压缓存归档 {name}。离线模式保留原文件，不会重新下载。如果归档损坏，联网后去掉 --offline 重试，必要时设置 OSDK_OFFLINE=false。",
+        ),
+    );
+    m.insert(
+        "err.offline_archive_check",
+        (
+            "Could not extract cached archive {name}. No replacement was downloaded. Check the archive, disk space and permissions.",
+            "无法解压缓存归档 {name}。未重新下载，请检查归档内容、磁盘空间和写入权限。",
         ),
     );
     m.insert(

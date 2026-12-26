@@ -177,6 +177,22 @@ pub fn locked_artifact(version: &ToolVersion) -> Result<Option<ArtifactReceipt>>
 /// Marker file written at the install root once an install is complete.
 const COMPLETE_MARKER: &str = ".osdk-complete";
 
+/// Some backends derive the filename from the end of a URL. Never display
+/// signed queries or fragments, and keep control characters out of logs.
+/// Use the original name for cache keys, verification and receipts.
+pub(crate) fn diagnostic_filename(value: &str) -> String {
+    let name = value.split(['?', '#']).next().unwrap_or_default();
+    if name.is_empty() {
+        return "[redacted]".into();
+    }
+    name.escape_debug().to_string()
+}
+
+/// Identify the local artifact, never the candidate URL or its credentials.
+pub(crate) fn offline_artifact_cache_miss(name: impl std::fmt::Display) -> Error {
+    Error::other(crate::t!("err.offline_artifact_cache_miss", name = name))
+}
+
 /// Run the full pipeline for one plan. Returns the install directory.
 pub async fn run(plan: &InstallPlan, ctx: &PipelineCtx<'_>) -> Result<PathBuf> {
     run_with_attestation(plan, ctx, None).await
@@ -264,10 +280,11 @@ async fn run_with_attestation_inner_at(
     // usable merely because its probe and HTTP request succeeded: mirrors can
     // lag, serve an error page with status 200, or contain a corrupt artifact.
     let label = format!("{}@{}", plan.tool, plan.version);
-    if ctx.offline && !archive_path.exists() {
-        return Err(Error::other(format!(
-            "offline artifact cache miss for {}@{}",
-            plan.tool, plan.version
+    let cached = archive_path.exists();
+    if ctx.offline && !cached {
+        return Err(offline_artifact_cache_miss(format_args!(
+            "{label} ({})",
+            diagnostic_filename(&plan.file_name)
         )));
     }
     // A checksum discovered during an earlier online install remains the
@@ -289,7 +306,7 @@ async fn run_with_attestation_inner_at(
     let mut selected: Option<(String, ArtifactVerification)> = None;
     let mut last_err: Option<Error> = None;
 
-    if archive_path.exists() {
+    if cached {
         match prepare_archive_candidate(
             plan,
             ctx,
@@ -304,7 +321,8 @@ async fn run_with_attestation_inner_at(
             Err(error) if ctx.offline => return Err(error),
             Err(error) => {
                 tracing::warn!(
-                    url = %cached_url,
+                    tool = %label,
+                    file = %diagnostic_filename(&plan.file_name),
                     error = %error,
                     "cached artifact failed validation; retrying candidate sources"
                 );
@@ -365,11 +383,11 @@ async fn run_with_attestation_inner_at(
     write_cached_source_url(&archive_path, &selected_url);
     if let Some(checksum) = verified_checksum {
         write_cached_checksum(&archive_path, checksum);
-        tracing::info!(file = %plan.file_name, "{}", crate::i18n::tr("log.checksum_verified"));
+        tracing::info!(file = %diagnostic_filename(&plan.file_name), "{}", crate::i18n::tr("log.checksum_verified"));
     } else if let Some(checksum) = verification.authenticated_checksum.as_ref() {
         write_cached_checksum(&archive_path, checksum);
     } else {
-        tracing::debug!(file = %plan.file_name, "no checksum available; skipping verification");
+        tracing::debug!(file = %diagnostic_filename(&plan.file_name), "no checksum available; skipping verification");
     }
 
     let materialize_root = match plan.subdir.as_deref() {
@@ -426,9 +444,15 @@ async fn prepare_archive_candidate(
     scratch: &Path,
     expected_checksum: Option<&Checksum>,
 ) -> Result<ArtifactVerification> {
+    let name = format!(
+        "{}@{} ({})",
+        plan.tool,
+        plan.version,
+        diagnostic_filename(&plan.file_name)
+    );
     let verification = verify_artifact(
         archive_path,
-        &format!("{}@{} ({})", plan.tool, plan.version, plan.file_name),
+        &name,
         expected_checksum,
         &ArtifactVerifier {
             client: ctx.client,
@@ -443,11 +467,45 @@ async fn prepare_archive_candidate(
         let _ = std::fs::remove_dir_all(scratch);
     }
     create_dir_all(scratch)?;
-    extract::extract(archive_path, scratch, plan.kind, plan.strip_root)?;
+    if let Err(error) = extract::extract(archive_path, scratch, plan.kind, plan.strip_root) {
+        if !ctx.offline {
+            return Err(error);
+        }
+        // A replacement must have the same verified digest. Fetching those
+        // same bytes again would not resolve an extraction failure.
+        let can_refresh = !plan.urls.is_empty()
+            && expected_checksum.is_none()
+            && verification.authenticated_checksum.is_none();
+        return Err(offline_extraction_error(error, &name, can_refresh));
+    }
     if let Some(subdir) = plan.subdir.as_deref() {
         safe_subdir(scratch, subdir)?;
     }
     Ok(verification)
+}
+
+fn offline_extraction_error(error: Error, name: &str, can_refresh: bool) -> Error {
+    // Keep the failing path, I/O kind and original cause available to callers.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{source}\n{hint}")]
+    struct ExtractionFailure {
+        source: std::io::Error,
+        hint: String,
+    }
+
+    let hint = if can_refresh {
+        crate::t!("err.offline_archive_retry", name = name)
+    } else {
+        crate::t!("err.offline_archive_check", name = name)
+    };
+    match error {
+        Error::Io { path, source } => Error::io(
+            path,
+            std::io::Error::new(source.kind(), ExtractionFailure { source, hint }),
+        ),
+        Error::Other(message) => Error::other(format!("{message}\n{hint}")),
+        other => other,
+    }
 }
 
 fn discard_cached_artifact(path: &Path) {
@@ -765,10 +823,10 @@ async fn install_single_binary_inner_at(
     let bin_dir = install_dir.join("bin");
     create_dir_all(&bin_dir)?;
 
+    let file = diagnostic_filename(download_name);
+    let name = format!("{tool}@{version} ({file})");
     if offline && !cached.exists() {
-        return Err(Error::other(format!(
-            "offline artifact cache miss for {tool}@{version}"
-        )));
+        return Err(offline_artifact_cache_miss(name));
     }
     let persisted_checksum = if checksum.is_none() {
         read_cached_checksum(&cached)
@@ -785,7 +843,7 @@ async fn install_single_binary_inner_at(
             .unwrap_or_default();
         let verification = verify_artifact(
             &cached,
-            &format!("{tool}@{version} ({download_name})"),
+            &name,
             verified_checksum,
             &ArtifactVerifier {
                 client,
@@ -815,7 +873,7 @@ async fn install_single_binary_inner_at(
                 .await?;
                 verify_artifact(
                     &cached,
-                    &format!("{tool}@{version} ({download_name})"),
+                    &name,
                     verified_checksum,
                     &ArtifactVerifier {
                         client,
@@ -860,7 +918,7 @@ async fn install_single_binary_inner_at(
     write_cached_source_url(&cached, &selected_url);
     if let Some(checksum) = verified_checksum {
         write_cached_checksum(&cached, checksum);
-        tracing::info!(file = %download_name, "{}", crate::i18n::tr("log.checksum_verified"));
+        tracing::info!(%file, "{}", crate::i18n::tr("log.checksum_verified"));
     } else if let Some(checksum) = verification.authenticated_checksum.as_ref() {
         write_cached_checksum(&cached, checksum);
     }
@@ -988,7 +1046,10 @@ pub fn validate_safe_filename(label: &str, value: &str) -> Result<()> {
         || path.components().count() != 1
         || !matches!(path.components().next(), Some(Component::Normal(_)))
     {
-        return Err(Error::config(format!("unsafe {label} `{value}`")));
+        return Err(Error::config(format!(
+            "unsafe {label} `{}`",
+            diagnostic_filename(value)
+        )));
     }
     Ok(())
 }
@@ -1223,6 +1284,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_single_binary_cache_miss_names_the_download_without_its_url() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = test_dirs(&temp);
+        dirs.ensure().unwrap();
+        let error = install_single_binary(
+            &reqwest::Client::new(),
+            &dirs,
+            "fixture",
+            "1.0.0",
+            &["https://example.test/download?token=secret".into()],
+            "tool",
+            "tool.bin#secret",
+            crate::platform::Os::Linux,
+            None,
+            false,
+            true,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fixture@1.0.0 (tool.bin)"), "{message}");
+        assert!(message.contains("without --offline"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+        assert!(!is_installed(&dirs, "fixture", "1.0.0"));
+    }
+
+    #[tokio::test]
     async fn single_binary_falls_back_when_a_source_serves_the_wrong_checksum() {
         let good = b"verified executable".to_vec();
         let temp = tempfile::tempdir().unwrap();
@@ -1269,6 +1359,14 @@ mod tests {
                 .url,
             successful_url
         );
+    }
+
+    #[test]
+    fn diagnostic_filenames_hide_url_suffixes_and_escape_control_characters() {
+        assert_eq!(diagnostic_filename("sdk.zip?key=secret#v"), "sdk.zip");
+        assert_eq!(diagnostic_filename("sdk.zip#secret"), "sdk.zip");
+        assert_eq!(diagnostic_filename("sdk\n.zip"), r"sdk\n.zip");
+        assert_eq!(diagnostic_filename("?key=secret"), "[redacted]");
     }
 
     #[test]
@@ -1479,13 +1577,44 @@ mod tests {
         };
         let error = run(&plan, &strict).await.unwrap_err();
         assert!(error.to_string().contains("checksum required"));
+        assert!(!error.to_string().contains("--offline"));
 
         let permissive = PipelineCtx {
             require_checksums: false,
             ..strict
         };
         let error = run(&plan, &permissive).await.unwrap_err();
-        assert!(!error.to_string().contains("checksum required"));
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("fixture@2.0.0 (fixture.tgz)"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("--offline"), "{error}");
+
+        let expected = Checksum {
+            algo: HashAlgo::Sha256,
+            hex: "0".repeat(64),
+        };
+        write_cached_checksum(&archive, &expected);
+        let error = run(&plan, &permissive).await.unwrap_err();
+        assert!(matches!(error, Error::ChecksumMismatch { .. }), "{error:?}");
+        assert!(!error.to_string().contains("--offline"));
+        assert_eq!(read_cached_checksum(&archive), Some(expected));
+
+        // Re-fetching identical, digest-matching bytes will not repair the archive.
+        let checked = Checksum {
+            algo: HashAlgo::Sha256,
+            hex: verify::hash_file(&archive, HashAlgo::Sha256).unwrap(),
+        };
+        write_cached_checksum(&archive, &checked);
+        let error = run(&plan, &permissive).await.unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("fixture@2.0.0 (fixture.tgz)"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("without --offline"));
+        assert_eq!(read_cached_checksum(&archive), Some(checked));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -18,6 +18,147 @@ fn source<'a>(report: &'a Value, kind: &str) -> &'a Value {
 }
 
 #[test]
+fn current_marks_a_missing_lock_pin_without_changing_source_diagnostics() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let old = root.join("installs/node/99.0.0");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join("osdk.toml"), "[tools]\nnode='99'\n").unwrap();
+    let key = osdk_core::version::lock_pin::platform_key(osdk_core::platform::Platform::current());
+    std::fs::write(
+        root.join("osdk.lock"),
+        format!("schema = 4\n[platforms.{key}.tools.node]\nrequest='99'\nversion='99.9.9'\n"),
+    )
+    .unwrap();
+
+    let selected = root.join("installs/node/99.9.9");
+    let current = |args: &[&str]| {
+        let out = run_isolated(root, args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for args in [&["current"][..], &["current", "node"]] {
+        let text = current(args);
+        assert!(text.starts_with("node 99.9.9 (project "), "{text}");
+        assert!(
+            text.trim_end().ends_with("osdk.toml) [not installed]"),
+            "{text}"
+        );
+    }
+    assert!(!selected.exists());
+    let (out, report) = diagnose(root, "node");
+    assert!(out.status.success());
+    assert_eq!(report["resolution_status"], "selected");
+    assert_eq!(
+        report["selected"],
+        json!({"kind":"managed","value":"99.9.9","executable":null})
+    );
+    assert!(report["error"].is_null());
+
+    std::fs::create_dir_all(&selected).unwrap();
+    let incomplete = current(&["--lang", "zh", "current", "node"]);
+    assert!(incomplete.trim_end().ends_with("[未安装]"), "{incomplete}");
+    std::fs::write(selected.join(".osdk-complete"), "").unwrap();
+    let installed = current(&["current", "node"]);
+    assert!(installed.trim_end().ends_with("osdk.toml)"), "{installed}");
+    assert_eq!(diagnose(root, "node").1, report);
+}
+
+#[test]
+fn current_checks_aliases_and_fallbacks_without_requiring_a_launcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for tool in ["node/20.11.1", "android-platforms/android-36"] {
+        let install = root.join("installs").join(tool);
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join(".osdk-complete"), "").unwrap();
+    }
+    std::fs::write(
+        root.join("osdk.toml"),
+        r#"[tools]
+android-platforms = "=android-36"
+go = "npm:demo@1.2.3"
+"npm:format" = "2.0.0"
+python = "3.99"
+[alias.tools.node]
+local = "20"
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join(".tool-versions"), "nodejs 21 local\n").unwrap();
+    let out = run_isolated(root, &["current"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("android-platforms =android-36 ("), "{text}");
+    assert!(text.contains("npm:demo 1.2.3 (config value)"), "{text}");
+    assert!(text.contains("node local (.tool-versions "), "{text}");
+    assert!(text.contains("npm:format 2.0.0 (project "), "{text}");
+    let missing: Vec<_> = text
+        .lines()
+        .filter(|line| line.ends_with("[not installed]"))
+        .collect();
+    assert_eq!(missing.len(), 1, "{text}");
+    assert!(missing[0].starts_with("python 3.99 (project "), "{text}");
+}
+
+#[test]
+fn current_and_where_prefer_a_literal_rust_registration_over_asdf_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    for name in ["lts-local", "nightly"] {
+        let marker = root.join("installs/rust").join(name);
+        let target = root.join("toolchains").join(name);
+        std::fs::create_dir_all(&marker).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+        std::fs::write(marker.join(".osdk-linked"), target.display().to_string()).unwrap();
+    }
+    std::fs::write(root.join(".tool-versions"), "rust lts-local nightly\n").unwrap();
+    let path = run_isolated(root, &["where", "rust"]);
+    assert!(path.status.success(), "{path:?}");
+    assert!(String::from_utf8(path.stdout)
+        .unwrap()
+        .trim_end()
+        .ends_with("lts-local"));
+    let out = run_isolated(root, &["current", "rust"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with("rust lts-local (.tool-versions "),
+        "{text}"
+    );
+    assert!(!text.contains("[not installed]"), "{text}");
+}
+
+#[test]
+fn current_and_where_look_up_an_abbreviated_rust_toolchain_only_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let Some(_) = write_fake_rustup(root, root, "stable") else {
+        return;
+    };
+    let marker = root.join("installs/rust/stable");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(".osdk-complete"), "").unwrap();
+    std::fs::write(root.join(".tool-versions"), "rust stable-gnu other\n").unwrap();
+    let log = root.join("rustup-calls.log");
+    for command in ["current", "where"] {
+        let out = run_isolated(root, &[command, "rust"]);
+        assert_eq!(out.status.success(), command == "current", "{out:?}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{command}: {calls}");
+        assert!(
+            calls
+                .trim_end()
+                .ends_with("|which --toolchain stable-gnu rustc"),
+            "{calls}"
+        );
+        std::fs::remove_file(&log).unwrap();
+    }
+}
+
+#[test]
 fn source_diagnostics_separates_capabilities_files_and_evidence() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path();
