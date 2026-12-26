@@ -5567,6 +5567,34 @@ fn cache_env_lists_both_pnpm_store_variable_generations() {
 }
 
 #[test]
+fn prune_keeps_objects_used_by_staged_skills() {
+    use osdk_core::skills::install::{read_skill_dir, stage};
+    use osdk_core::store::{hash_file, link::LinkMode, Cas};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let dirs = osdk_core::dirs::Dirs {
+        data: root.join("data"),
+        store: root.join("store"),
+        installs: root.join("installs"),
+        cache: root.join("cache"),
+        config: root.join("config"),
+    };
+    let skill = root.join("skill");
+    std::fs::create_dir(&skill).unwrap();
+    let file = skill.join("SKILL.md");
+    std::fs::write(&file, "---\nname: demo\ndescription: example\n---\n").unwrap();
+    let package = read_skill_dir(&skill).unwrap();
+    stage(&dirs, "local:demo", &package, LinkMode::Copy).unwrap();
+    let cas = Cas::new(dirs.store);
+    let hash = hash_file(&file).unwrap();
+    assert!(cas.has_object(&hash));
+    let output = run_isolated(root, &["--yes", "prune"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(cas.has_object(&hash));
+}
+
+#[test]
 fn yes_environment_confirms_prune() {
     let temp = tempfile::tempdir().unwrap();
     let output = run_isolated_in_with_env(

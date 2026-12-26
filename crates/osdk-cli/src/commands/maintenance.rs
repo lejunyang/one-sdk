@@ -1701,6 +1701,15 @@ pub fn untrust(app: &App, path: Option<std::path::PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// All automatic cleanup paths must protect the same manifests as prune.
+pub(super) fn gc_store(app: &App) -> Result<(usize, u64)> {
+    let dirs = &app.ctx.dirs;
+    Ok(app
+        .ctx
+        .cas
+        .gc_roots(&[&dirs.installs, &dirs.models(), &dirs.skills()])?)
+}
+
 pub fn prune(app: &App, dry_run: bool) -> Result<()> {
     if dry_run {
         println!("{}", t!("msg.prune_dry_run"));
@@ -1710,8 +1719,7 @@ pub fn prune(app: &App, dry_run: bool) -> Result<()> {
         println!("{}", t!("msg.cancelled"));
         return Ok(());
     }
-    let models = app.ctx.dirs.models();
-    let (removed, bytes) = app.ctx.cas.gc_roots(&[&app.ctx.dirs.installs, &models])?;
+    let (removed, bytes) = gc_store(app)?;
     println!(
         "{}",
         t!("msg.pruned", count = removed, size = human_bytes(bytes))

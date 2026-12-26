@@ -116,7 +116,9 @@ uv 0.8.19 起在安装时持有 `<cache>/pkg/uv/.lock` 的共享锁。原生 `ca
 
 ## GC、卸载与并发 caveat
 
-[`Cas::gc_roots`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/mod.rs#L207) 是一次 mark-and-sweep：先递归扫描 installs 与 models 下所有 `.osdk-manifest.json`，把 hash 加入 live set，再遍历 store 删除不在集合中的普通文件。manifest 无法解析时整个 GC fail closed，不删除任何对象；目录遍历错误则被跳过。名称恰好以 `.tmp` 结尾的文件会在 liveness 检查前被尽力删除；`.tmp-<pid>` 等其他临时命名没有特殊保护，会按普通未引用文件处理。
+`Cas::gc_roots` 扫描 SDK 安装、模型快照和暂存技能下的 `.osdk-manifest.json` 和 `.osdk-model.json`。遇到清单损坏、哈希格式错误、根目录或清单是链接、存储目录与清单目录重叠或遍历出错时，扫描会在删除前停止。
+
+只有 `<store>/<aa>/<bb>/<hash>` 下的普通文件才可能被回收。文件名必须是 64 位小写十六进制哈希，前四位与两级目录名 `aabb` 一致。GC 跳过链接、临时文件（包括 `.tmp` 和 `.tmp-<pid>`）及其他路径。扫描核对文件名和引用，不重新计算文件内容的哈希。
 
 `osdk prune`、SDK `uninstall` 后和 `model remove` 后都会直接调用该函数。`uninstall` 先删除安装目录，之后才 GC；model remove 同理。当前实现**没有 claim/lease 机制，也没有获取全局 GC 锁**。尽管 [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) 的模块注释提到 guard store GC，实际 GC 调用点没有使用 `FileLock`。因此不能宣称 claim GC 是全局串行的，也不能宣称 GC 与正在进行的不同版本安装/模型发布互斥。
 
@@ -131,4 +133,4 @@ uv 0.8.19 起在安装时持有 `<cache>/pkg/uv/.lock` 的共享锁。原生 `ca
 
 这会留下实际竞争窗口：GC 的 live-set 扫描与删除之间，另一个进程可能新建引用；安装也可能先产生 CAS 对象、后写 manifest，此时并发 GC 可把尚未被 manifest 声明的对象视为不可达。per-version/per-snapshot 锁无法关闭这个全局窗口。生产文档和运维流程应把并发 `prune`/卸载与安装视为未协调操作。
 
-另外，GC 只删除对象文件，不清空空的 fan-out 目录。单个删除失败不会增加 removed-object 数量并会被静默跳过，但其大小可能已经计入返回的 byte 总数。
+GC 保留空的分片目录。删除文件失败时命令报错并停止，已删除的对象不会恢复。

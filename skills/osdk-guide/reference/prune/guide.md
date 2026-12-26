@@ -1,6 +1,6 @@
 # `osdk prune`
 
-以 SDK 安装和模型快照的 manifest 为根，回收 osdk CAS 中没有引用的对象。清理当前项目已弃用的模型快照用 `osdk model sync --prune`。
+仅回收 SDK 安装、模型快照和暂存技能都未引用的 CAS 对象。保留其他文件和临时文件。遇到扫描失败、清单损坏或目录重叠时停止。等安装和模型发布结束后再清理。清理当前项目已弃用的模型快照用 `osdk model sync --prune`。
 
 ```bash
 osdk prune [--dry-run]

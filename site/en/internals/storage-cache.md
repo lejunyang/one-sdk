@@ -128,7 +128,9 @@ Both commands preserve alternate cache directories chosen by users, model-client
 
 ## GC, removal, and the concurrency caveat
 
-[`Cas::gc_roots`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/store/mod.rs#L207) is a mark-and-sweep pass. It recursively scans every `.osdk-manifest.json` under installs and models, collects hashes into a live set, then walks the store and removes regular files outside that set. A corrupt manifest fails the entire GC closed before deletion. Directory traversal errors are skipped. Files whose names end exactly in `.tmp` are opportunistically deleted before liveness checking; other temporary forms such as `.tmp-<pid>` receive no special protection and are handled as ordinary unreferenced files.
+`Cas::gc_roots` scans SDK installations, model snapshots and staged skills for `.osdk-manifest.json` and `.osdk-model.json`. A malformed manifest, invalid hash, linked root or manifest, overlapping store and manifest roots, or traversal error stops the scan before deletion.
+
+Only regular files at `<store>/<aa>/<bb>/<hash>` qualify. The hash must have 64 lowercase hex digits and start with `aabb`. GC skips links, temporary files (including `.tmp` and `.tmp-<pid>`) and paths outside this layout. It checks names and references without rehashing file contents.
 
 `osdk prune`, post-SDK-uninstall cleanup, and post-model-remove cleanup call this function directly. Uninstall removes the install tree before GC, and model removal does the same for its model tree. The current implementation has **no claim/lease mechanism and acquires no global GC lock**. Although the module comment in [`lock.rs`](https://github.com/lejunyang/one-sdk/blob/main/crates/osdk-core/src/lock.rs) mentions guarding store GC, no GC call site actually uses `FileLock`. It is therefore incorrect to claim that claim GC is globally serialized, or that GC is mutually exclusive with installation/publication of a different version or model.
 
@@ -147,4 +149,4 @@ the record when it removes the directory.
 
 This leaves a real race window: another process can create a reference between GC's live-set scan and deletion, and an installer can create CAS objects before writing its manifest, allowing concurrent GC to regard those objects as unreachable. Per-version and per-snapshot locks do not close that global window. Production guidance should treat concurrent `prune`/removal and installation as uncoordinated operations.
 
-Finally, GC removes object files only, leaving empty fan-out directories. Individual deletion failures are silently skipped and do not increase the removed-object count, but their sizes may already be included in the reported byte total.
+GC leaves empty shard directories in place. A failed removal stops the command with an error. Earlier removals are not rolled back.

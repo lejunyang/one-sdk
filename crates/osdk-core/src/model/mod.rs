@@ -22,7 +22,7 @@ pub mod refs;
 pub mod source;
 pub mod view;
 
-const MODEL_MANIFEST_FILE: &str = ".osdk-model.json";
+pub(crate) const MODEL_MANIFEST_FILE: &str = ".osdk-model.json";
 const KEPT_SNAPSHOTS_FILE: &str = ".osdk-kept.json";
 const CURRENT_FILE: &str = "current.json";
 /// Stable directory name resolving to the current snapshot.
@@ -1078,6 +1078,10 @@ mod tests {
             .unwrap();
         assert_eq!(removed, 0);
         assert!(store.cas.object_path(&hash).is_file());
+        // A model still records the object independently of its CAS manifest.
+        std::fs::remove_file(Manifest::manifest_path(&installed.path)).unwrap();
+        assert_eq!(store.cas.gc(&store.dirs.models()).unwrap(), (0, 0));
+        assert!(store.cas.has_object(&hash));
         store.remove("fixture").unwrap();
         let (removed, _) = store
             .cas
