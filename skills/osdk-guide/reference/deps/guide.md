@@ -61,6 +61,7 @@ npm 锁时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声�
 成员只有空锁时冻结检查失败。无子工作区的独立项目用 `--workspaces=false` 就地安装。
 先装共享工作区，再单独安装自带锁成员。两者混选会报错。重装工作区前先移走含独立收据的
 成员 `node_modules`。嵌套根不能整根安装时，改选内层成员或解除外层工作区声明。
+工作区根安装前会离线执行 `npm prefix` 确认实际根目录。预览不执行这个检查。
 单选借锁成员时，在成员目录执行 `npm ci`，用 `--workspace=.` 指定范围，优先于环境变量
 或 `.npmrc` 的成员选择。选中整个工作区时，先取消 npm 环境变量和 `.npmrc` 中的
 `workspace`、`workspaces` 筛选。判定在规划期静态解析祖先清单，不起进程，
@@ -75,7 +76,7 @@ npm 锁时，使用最近的、在祖先 `package.json` 的 `workspaces` 里声�
 也一样，升级后第一次在根目录运行会重装一次）。执行配置包含 npm 实际生效的
 omit 策略（继承的 `NODE_ENV`、`npm_config_omit`/`production`/`include`/`only` 叠加 `[deps].env`
 和 `.npmrc`，按 npm 的覆盖顺序得出是否省略 `devDependencies`；用户级 `.npmrc` 的位置也按这份
-有效环境解析，`[deps].env` 的 `npm_config_userconfig`、`HOME` 或 `USERPROFILE` 会覆盖继承值。
+有效环境解析，`[deps].env` 的 `npm_config_userconfig`、`npm_config_globalconfig`、`HOME` 或 `USERPROFILE` 会覆盖继承值。
 Windows 上 `UserProfile` 与 `USERPROFILE` 同名，Unix 上区分大小写。相对路径按 npm
 子进程的工作目录解析并换成绝对路径；同一次选中的多个成员写了同一个相对值却落到不同文件时，
 合并安装报错并点名这两个文件，落到同一文件则可以合并），所以设置或取消

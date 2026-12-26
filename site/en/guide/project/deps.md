@@ -228,6 +228,10 @@ independent member has a local receipt, move its `node_modules` aside before
 reinstalling the workspace. For a nested workspace, select its members directly
 or remove the nested root from the outer workspace before installing it in full.
 
+Before installing from a workspace root, osdk runs the selected npm’s
+`npm prefix` offline. If it points to another workspace, installation stops
+without clearing the existing files. A dry run only previews the plan.
+
 An npm member without a local lock uses the root lock of the nearest ancestor
 that lists it under `workspaces`. Selecting one such member runs `npm ci` in its
 directory with `--workspace=.`. This selects the requested member even if the
@@ -248,7 +252,7 @@ environment, sources, tool versions (including native files such as `.nvmrc`)
 and timeout; a mismatch is an error asking for identical settings, never one
 member's build scripts or runtime applied to another.
 
-osdk resolves relative `npm_config_userconfig`, `HOME` and `USERPROFILE` values
+osdk resolves relative `npm_config_userconfig`, `npm_config_globalconfig`, `HOME` and `USERPROFILE` values
 from each member directory, including values inherited from the shell. If
 `../policy.npmrc` points to different files, osdk stops before any prerequisite
 runs. Equivalent paths and case variants of the same npm config key can share

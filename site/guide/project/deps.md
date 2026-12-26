@@ -193,6 +193,9 @@ osdk 自己检查原生 lockfile 在不在，而不是传一个 flag 就当作�
 先把它的 `node_modules` 移到别处。若独立成员本身也是工作区根，请直接选它的子成员，
 或将它从外层工作区声明中移除后再装整个内层工作区。
 
+从工作区根目录安装前，osdk 用已选的 npm 离线运行 `npm prefix`。如果 npm 指向另一个
+工作区，安装会停止，保留原有产物。`--dry-run` 只展示计划，不启动 npm。
+
 没有本地锁的 npm 成员沿用最近的、在 `workspaces` 里声明了它的祖先的根锁。
 单选这样的成员时，osdk 在成员目录用 `--workspace=.` 指定安装范围。即使环境变量
 或 `.npmrc` 里选了别的成员，仍按命令里指定的成员安装。
@@ -206,7 +209,7 @@ osdk 自己检查原生 lockfile 在不在，而不是传一个 flag 就当作�
 源、工具版本（含 `.nvmrc` 等原生文件解析出的 Node 版本）与超时；设置冲突时报错并要求
 统一配置，不会把某个成员的构建脚本权限或运行时套用到其他成员。
 
-osdk 从各成员目录解析相对的 `npm_config_userconfig`、`HOME` 和 `USERPROFILE`，
+osdk 从各成员目录解析相对的 `npm_config_userconfig`、`npm_config_globalconfig`、`HOME` 和 `USERPROFILE`，
 包括从终端继承的值。两个成员的 `../policy.npmrc` 若指向不同文件，osdk 会在执行前置任务前
 报错。指向同一文件时，路径里的 `./` 和 npm 配置键的大小写差异不影响合并。
 

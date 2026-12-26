@@ -751,18 +751,13 @@ async fn run_unit(
     if options.explain {
         println!("    sources: {evidence}");
     }
-    if shared_npm {
-        // Failure leaves this invalid for both a member and an entire group.
-        clear_npm_scope(app, &lock_root)?;
-    }
     run_plan_parts(
         app,
         &plan,
-        resolved[first].config.timeout,
+        &resolved[first],
         &tools,
         &command,
         options.no_install_tools,
-        &unit_display(&resolved[first], &plan),
     )?;
     plan.env = planned_env;
 
@@ -911,6 +906,7 @@ fn relative_config_note(
 ) -> Option<String> {
     first.iter().find_map(|(key, value)| {
         let is_location = key.eq_ignore_ascii_case("npm_config_userconfig")
+            || key.eq_ignore_ascii_case("npm_config_globalconfig")
             || key.eq_ignore_ascii_case("HOME")
             || key.eq_ignore_ascii_case("USERPROFILE");
         (is_location && member.get(key).is_some_and(|other| other != value)).then(|| {
@@ -972,9 +968,12 @@ fn unit_plan(resolved: &[Resolved], unit: &ExecutionUnit) -> anyhow::Result<RunP
         .project_config
         .as_deref()
         .and_then(Path::parent);
-    // npm in a nested root redirects to its parent. Start in a borrowing
-    // member and resolve the filters from that cwd instead.
-    let prefix = if deps::workspace::declaring_npm_workspace_root(owner_root, ceiling)?.is_some() {
+    // A nested root would redirect npm to its parent. Configured workspace
+    // filters also make npm prefix unavailable at the root. In either case
+    // start in a borrowing member and resolve the explicit filters there.
+    let prefix = if deps::workspace::declaring_npm_workspace_root(owner_root, ceiling)?.is_some()
+        || npm_install_policy(&plan, owner_root).has_workspace_filter()
+    {
         "../".repeat(plan.cwd.strip_prefix(owner_root)?.components().count())
     } else {
         plan.cwd = owner_root.clone();
@@ -1093,6 +1092,8 @@ fn plan_project(
             // npm otherwise climbs even above the config ceiling and ignores
             // a local lock. --prefix=. would also relocate the global config.
             plan.args.push("--workspaces=false".into());
+        } else if options.explain && !options.verify {
+            println!("    npm prefix: workspace root checked before installation");
         }
     }
     if let Some(owner) = &native_lock {
@@ -1924,11 +1925,10 @@ impl ProviderCommand {
 fn run_plan_parts(
     app: &App,
     plan: &RunPlan,
-    timeout: Option<std::time::Duration>,
+    item: &Resolved,
     tools: &[ReadyTool],
     prepared: &ProviderCommand,
     no_install_tools: bool,
-    display: &str,
 ) -> anyhow::Result<()> {
     for tool in tools {
         if let Some(target) = &tool.system {
@@ -1939,7 +1939,6 @@ fn run_plan_parts(
     // root. Joining again would be a no-op for an absolute path but would quietly
     // change meaning if a provider ever returned a relative one.
     let cwd = &plan.cwd;
-    let mut command = std::process::Command::new(&prepared.program);
     let mut external_env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
     for tool in tools {
         if let Some(target) = &tool.system {
@@ -1955,33 +1954,85 @@ fn run_plan_parts(
         external_env.remove(key);
     }
     let system = tools.iter().any(|t| t.system.is_some());
-    apply_inherited_environment(&mut command, &external_env, &shadowed, system);
     let child_env = child_env(&plan.env, tools);
-    command
-        .args(&plan.args)
-        .current_dir(cwd)
-        .env("PATH", &prepared.path)
-        .envs(&child_env);
-    prepared.configure_cargo_proxy(&mut command, no_install_tools);
-
-    println!("{display}");
+    let command = |args: &[String]| {
+        let mut command = std::process::Command::new(&prepared.program);
+        apply_inherited_environment(&mut command, &external_env, &shadowed, system);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", &prepared.path)
+            .envs(&child_env);
+        prepared.configure_cargo_proxy(&mut command, no_install_tools);
+        command
+    };
+    let timeout = item.config.timeout;
+    if let Some(owner) = npm_shared_root(item) {
+        if *cwd == owner && !plan.args.iter().any(|arg| arg == "--workspaces=false") {
+            check_npm_prefix(command(&[]), &owner, timeout)?;
+        }
+        // An install failure leaves this invalid for both a member and a group.
+        clear_npm_scope(app, &owner)?;
+    }
+    println!("{}", unit_display(item, plan));
 
     // Prelude steps run first, with the same program, cwd and environment. A
     // failure here stops the run: continuing would hand the main command an
     // environment the tool already said it could not build.
     for step in &plan.prelude {
-        let mut prelude = std::process::Command::new(&prepared.program);
-        apply_inherited_environment(&mut prelude, &external_env, &shadowed, system);
-        prelude
-            .args(step)
-            .current_dir(cwd)
-            .env("PATH", &prepared.path)
-            .envs(&child_env);
-        prepared.configure_cargo_proxy(&mut prelude, no_install_tools);
-        run_bounded(prelude, timeout)?;
+        run_bounded(command(step), timeout)?;
     }
-    run_bounded(command, timeout)?;
+    run_bounded(command(&plan.args), timeout)?;
     Ok(())
+}
+
+/// npm may find an outer workspace above the configured search ceiling.
+/// Ask the selected executable only on an authorized install, before npm can
+/// clean the wrong tree. Never print its output or use it to access a path.
+fn check_npm_prefix(
+    mut command: std::process::Command,
+    owner: &Path,
+    timeout: Option<std::time::Duration>,
+) -> anyhow::Result<()> {
+    let limit = std::time::Duration::from_secs(15);
+    command.args([
+        "prefix",
+        "--offline",
+        "--ignore-scripts",
+        "--no-update-notifier",
+        "--logs-max=0",
+        "--no-color",
+        "--no-json",
+        "--silent",
+    ]);
+    let output = osdk_core::tasks::tree::run_captured(
+        &mut command,
+        Some(timeout.unwrap_or(limit).min(limit)),
+        None,
+        128 * 1024,
+    )?
+    .ok_or_else(|| anyhow!("npm prefix timed out before installation"))?;
+    if output.code != 0 || output.stdout_truncated || !npm_prefix_matches(&output.stdout, owner) {
+        anyhow::bail!(
+            "npm prefix did not confirm the workspace root at {}. Check the selected npm, select a member explicitly, or remove the nested root from the outer workspace",
+            owner.display()
+        );
+    }
+    Ok(())
+}
+
+fn npm_prefix_matches(stdout: &[u8], owner: &Path) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(line) = lines.next() else {
+        return false;
+    };
+    let prefix = Path::new(line);
+    lines.next().is_none()
+        && prefix.is_absolute()
+        && dunce::simplified(prefix) == dunce::simplified(owner)
 }
 
 /// Give a child the inherited environment, minus the spellings the plan
@@ -2556,8 +2607,10 @@ fn npm_execution_fingerprint(
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     let prelude: Vec<String> = plan.prelude.iter().map(|step| step.join(" ")).collect();
+    // Earlier rounds could have installed an ancestor or a different member.
+    // A matching root command alone cannot establish their actual scope.
     let command = format!(
-        "tool={}\nprogram={}\ncandidates={}\nargs={}\nenv={}\npolicy={}\nprelude={}\nfrozen={}\noffline={}\nscripts={}\nversions={}",
+        "npm_scope=explicit\ntool={}\nprogram={}\ncandidates={}\nargs={}\nenv={}\npolicy={}\nprelude={}\nfrozen={}\noffline={}\nscripts={}\nversions={}",
         plan.tool,
         plan.program,
         plan.program_candidates.join(" "),
@@ -2645,7 +2698,12 @@ fn anchor_npm_config_paths(
     inherited: impl Iterator<Item = (String, String)>,
 ) {
     let effective = effective_npm_environment(inherited, env);
-    for key in ["npm_config_userconfig", "HOME", "USERPROFILE"] {
+    for key in [
+        "npm_config_userconfig",
+        "npm_config_globalconfig",
+        "HOME",
+        "USERPROFILE",
+    ] {
         let Some(value) = effective.get(key) else {
             continue;
         };
@@ -2663,7 +2721,7 @@ fn anchor_npm_config_paths(
 }
 
 /// The `.npmrc` files npm reads for this ownership root, lowest precedence
-/// first: the user config, then the project/workspace-root config.
+/// first: explicit global config, user config, then the project config.
 ///
 /// `env` must already be the effective child environment: a declared
 /// `npm_config_userconfig`, `HOME` or `USERPROFILE` in `[deps].env` overrides
@@ -2683,6 +2741,9 @@ fn npm_config_files(owner_root: &Path, cwd: &Path, env: &BTreeMap<String, String
             .filter(|value| !value.is_empty())
     };
     let mut files = Vec::new();
+    if let Some(global) = lookup("npm_config_globalconfig") {
+        files.push(cwd.join(global));
+    }
     let user = lookup("npm_config_userconfig")
         .map(|value| cwd.join(value))
         .or_else(|| {
@@ -3446,6 +3507,54 @@ mod tests {
             super::run_bounded(command, Some(std::time::Duration::from_millis(100))).unwrap_err();
         assert!(error.to_string().contains("timed out"));
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn npm_prefix_accepts_only_the_planned_directory() {
+        let temp = tempfile::Builder::new()
+            .prefix("npm workspace 空格 ")
+            .tempdir()
+            .unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let local = dunce::simplified(&root).display().to_string();
+        for ending in ["", "\n", "\r\n"] {
+            assert!(super::npm_prefix_matches(
+                format!("{local}{ending}").as_bytes(),
+                &root
+            ));
+        }
+        for invalid in [
+            "",
+            ".",
+            "relative",
+            "\n",
+            &format!("{local}\nother"),
+            &format!("{local}/child"),
+        ] {
+            assert!(!super::npm_prefix_matches(invalid.as_bytes(), &root));
+        }
+        assert!(!super::npm_prefix_matches(b"\xff", &root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn npm_prefix_refuses_failed_or_slow_wrappers_without_printing_their_output() {
+        let root = std::env::current_dir().unwrap();
+        for script in ["echo secret; exit 1", "echo secret", "sleep 10"] {
+            let mut command = std::process::Command::new("sh");
+            command.args(["-c", script]);
+            let error = super::check_npm_prefix(
+                command,
+                &root,
+                Some(std::time::Duration::from_millis(120)),
+            )
+            .unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+            assert_eq!(
+                error.to_string().contains("timed out"),
+                script.starts_with("sleep")
+            );
+        }
     }
 
     #[test]

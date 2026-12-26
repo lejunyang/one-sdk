@@ -690,6 +690,14 @@ the root and independently locked members in path order, then checks for local
 receipts. The default outputs track `node_modules/.package-lock.json` once seen
 so an empty directory after a cleanup cannot count as fresh.
 
+An install started in a workspace root could still climb above the config
+ceiling. After authorization, osdk runs `npm prefix` offline with scripts off,
+using the same executable and environment. It must return only the expected
+absolute path within 15 seconds or the configured timeout, whichever is shorter.
+Failure leaves previous evidence untouched. Listing, previews, verification and
+cache hits skip this check. Earlier records cannot prove their actual scope, so
+the first install after an upgrade refreshes them.
+
 The result is carried on the same `NativeLockOwner` channel Cargo uses, dispatched
 by provider. Freshness inputs are the member manifest, the root manifest and the
 root lock: the provider's default `package-lock.json` is dropped (the member
@@ -736,7 +744,7 @@ under the new policy instead of treating a tree that omitted dev dependencies as
 up to date. An empty environment value is skipped the way npm skips it (falling
 back to `.npmrc` or the default); only an explicit `.npmrc omit=` overrides the
 `NODE_ENV` default. The user `.npmrc` location comes from that same effective
-environment: a `npm_config_userconfig`, `HOME` or `USERPROFILE` declared in
+environment: a `npm_config_userconfig`, `npm_config_globalconfig`, `HOME` or `USERPROFILE` declared in
 `[deps].env` replaces the inherited one, so execution, the ownership-root
 fingerprint and `--verify` read one config file. Windows treats `UserProfile`
 and `USERPROFILE` as the same variable. Unix distinguishes them. A relative path is resolved

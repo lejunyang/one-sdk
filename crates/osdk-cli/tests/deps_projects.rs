@@ -27,6 +27,8 @@ fn run_with_env(root: &Path, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) 
         "NPM_CONFIG_WORKSPACES",
         "npm_config_userconfig",
         "NPM_CONFIG_USERCONFIG",
+        "npm_config_globalconfig",
+        "NPM_CONFIG_GLOBALCONFIG",
         "npm_config_omit",
         "NPM_CONFIG_OMIT",
         "npm_config_production",
@@ -1603,6 +1605,18 @@ fn npm_workspace_member_frozen_preview_uses_the_native_root_lock() {
         );
     }
     write(root, ".npmrc", "");
+    write(root, "global.npmrc", "workspace=another\n");
+    let global = run_with_env(
+        root,
+        root,
+        &["deps", "//:npm", "--dry-run"],
+        &[("NPM_CONFIG_GLOBALCONFIG", "global.npmrc")],
+    );
+    assert!(!global.status.success(), "{global:?}");
+    assert!(
+        String::from_utf8_lossy(&global.stderr).contains("workspace filter"),
+        "{global:?}"
+    );
     let output = run_with_env(
         root,
         root,
